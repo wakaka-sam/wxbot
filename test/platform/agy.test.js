@@ -1,0 +1,227 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, writeFile, readFile, stat, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { syncAgyAuth } from '../../src/platform/adapters/agy-auth.js';
+import { AgyClient } from '../../src/agy-client.js';
+import { AgyHarness } from '../../src/platform/adapters/agy.js';
+import { PlatformStore } from '../../src/platform/store.js';
+import { Engine } from '../../src/platform/engine.js';
+import { mocks, until } from './helpers.js';
+
+const agyAuth = (expiry, { email = 'user@example.com', refresh = 'r-tok' } = {}) => JSON.stringify({
+  token: { access_token: `tok-${expiry}`, token_type: 'Bearer', ...(refresh ? { refresh_token: refresh } : {}), expiry, expires_in: 3600 },
+  auth_method: 'oauth-personal',
+  id_token_email: email,
+});
+
+const fakeAcpScript = `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let activePrompt = null;
+const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", line => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    return send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  }
+  if (m.method === "session/new") {
+    return send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "agy-sess-1", models: { currentModelId: "gemini-4-neon-high", availableModels: [{ modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" }] } } });
+  }
+  if (m.method === "session/resume") {
+    if (m.params.sessionId === "bad-id") {
+      return send({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "not found" } });
+    }
+    return send({ jsonrpc: "2.0", id: m.id, result: { sessionId: m.params.sessionId, models: { currentModelId: "gemini-4-neon-medium", availableModels: [] } } });
+  }
+  if (m.method === "session/set_model") {
+    return send({ jsonrpc: "2.0", id: m.id, result: {} });
+  }
+  if (m.method === "session/cancel") {
+    if (activePrompt) {
+      const id = activePrompt;
+      activePrompt = null;
+      send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+    }
+    return;
+  }
+  if (m.method === "session/prompt") {
+    const sid = m.params.sessionId;
+    const text = m.params.prompt[0]?.text || "";
+    if (text.includes("FAIL_TOOLS")) {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "t1", kind: "execute" } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed", rawOutput: { output: "Command exited with code 1." } } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "t2", kind: "execute" } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "t2", status: "failed" } } });
+      return;
+    }
+    if (text.includes("HANG")) {
+      activePrompt = m.id;
+      return;
+    }
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "SECRET_THOUGHT" } } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "先查一下…" } } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "c1", kind: "execute" } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "c1", status: "completed", rawOutput: { output: "Command exited with code 0." } } } });
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "完成！" } } } });
+    send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+  }
+});
+`;
+
+test('syncAgyAuth 同步同账号更新凭据，拒绝不同账号替换，无 refresh_token 且过期时报错', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wxbot-agy-auth-'));
+  try {
+    const root = join(dir, 'canonical'), target = join(dir, 'assistant'), source = join(dir, 'source');
+    await writeFile(root, agyAuth('2026-11-25T10:00:00Z'));
+    await writeFile(target, agyAuth('2026-11-25T10:00:00Z'));
+    await writeFile(source, agyAuth('2026-11-25T12:00:00Z'));
+    await syncAgyAuth(root, target, { sourceFile: source, now: Date.parse('2026-11-25T11:00:00Z') });
+    assert.equal(await readFile(target, 'utf8'), agyAuth('2026-11-25T12:00:00Z'));
+    assert.equal(await readFile(root, 'utf8'), agyAuth('2026-11-25T12:00:00Z'));
+    assert.equal((await stat(target)).mode & 0o777, 0o600);
+
+    // Different email must not override
+    await writeFile(source, agyAuth('2026-11-25T20:00:00Z', { email: 'other@example.com' }));
+    await syncAgyAuth(root, target, { sourceFile: source, now: Date.parse('2026-11-25T11:00:00Z') });
+    assert.equal(await readFile(target, 'utf8'), agyAuth('2026-11-25T12:00:00Z'));
+
+    // Expired without refresh_token fails cleanly without leaking secret
+    await writeFile(root, agyAuth('2026-11-25T09:00:00Z', { refresh: '' }));
+    await writeFile(target, agyAuth('2026-11-25T09:00:00Z', { refresh: '' }));
+    await assert.rejects(
+      syncAgyAuth(root, target, { now: Date.parse('2026-11-25T11:00:00Z') }),
+      e => e.message.includes('已过期') && !e.message.includes('tok-')
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('AgyClient 流式分段、隐藏思考、工具失败熔断与中断取消', async () => {
+  const client = new AgyClient({
+    command: process.execPath,
+    args: ['-e', fakeAcpScript],
+    maxToolFailures: 2,
+    stallTimeout: 5000,
+  });
+  try {
+    await client.initialize();
+    const s = await client.newSession({ cwd: '/workspace', systemPrompt: 'test', model: 'gemini-4-neon-medium' });
+    assert.equal(s.sessionId, 'agy-sess-1');
+
+    const events = [];
+    const res = await client.run({
+      sessionId: s.sessionId,
+      prompt: [{ type: 'text', text: 'hi' }],
+      onEvent: e => events.push(e),
+    });
+    assert.equal(res.text, '完成！');
+    assert(!JSON.stringify(events).includes('SECRET_THOUGHT'));
+    const messages = events.filter(e => e.type === 'message');
+    assert.equal(messages.length, 2);
+    assert.equal(messages[0].phase, 'commentary');
+    assert.equal(messages[0].text, '先查一下…');
+    assert.equal(messages[1].phase, 'final_answer');
+    assert.equal(messages[1].text, '完成！');
+
+    // Consecutive tool failure circuit breaker
+    await assert.rejects(
+      client.run({ sessionId: s.sessionId, prompt: [{ type: 'text', text: 'FAIL_TOOLS' }] }),
+      /连续 2 次工具执行失败/
+    );
+
+    // Interrupt via session/cancel
+    const hanging = client.run({ sessionId: s.sessionId, prompt: [{ type: 'text', text: 'HANG' }] });
+    await delay(50);
+    await client.interrupt();
+    await assert.rejects(hanging, e => e.code === 'interrupted');
+  } finally {
+    await client.close();
+  }
+});
+
+test('AgyHarness 空闲超时自动 close()，且正确编码图片输入', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wxbot-agy-harness-'));
+  try {
+    let closed = 0, receivedPrompt = null;
+    const h = new AgyHarness({ dir, idleTimeoutMs: 60, goMemLimit: '192MiB' });
+    h.cwd = '/workspace';
+    h.threadId = 'agy-s1';
+    h.client = {
+      dead: false,
+      run: async ({ prompt }) => { receivedPrompt = prompt; return { text: 'ok' }; },
+      close: async () => { closed++; },
+    };
+    const img = Buffer.from('89504e470d0a1a0a', 'hex');
+    await h.run({ text: '看图', images: [{ id: randomUUID(), name: 'a.png', mime: 'image/png', bytes: img }], onEvent: () => {} });
+    assert.equal(receivedPrompt.length, 2);
+    assert.equal(receivedPrompt[1].type, 'image');
+    assert.equal(receivedPrompt[1].mimeType, 'image/png');
+    assert.equal(receivedPrompt[1].data, img.toString('base64'));
+    assert.equal(closed, 0);
+    await until(() => closed === 1, 1500);
+    assert.equal(h.client, null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Engine 从 codex 切到 agy 时忽略旧 thread_id、注入近期对话历史并更新 harness 字段', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wxbot-agy-migrate-'));
+  const m = mocks();
+  const store = new PlatformStore(dir);
+  const seenPrepares = [], seenPrompts = [];
+  const engine = new Engine(store, dir, {
+    channelFactory: m.options.channelFactory,
+    harnessFactory: o => ({
+      kind: 'agy',
+      model: 'gemini-4-neon-high',
+      async prepare({ threadId, onThread }) { seenPrepares.push(threadId); onThread('agy-new-session'); },
+      async stageAttachment() { return { path: '/workspace/incoming/a' }; },
+      async run({ text, onEvent }) {
+        seenPrompts.push(text);
+        onEvent({ type: 'started', turnId: 't1' });
+        onEvent({ type: 'message', itemId: 'm1', text: '已衔接', phase: 'final_answer' });
+        return { text: '已衔接' };
+      },
+      async interrupt() {},
+      async close() {},
+    }),
+  });
+  try {
+    const user = store.addUser('alice', 'hash');
+    const a = store.assistants(user.id)[0];
+    // Simulate existing Codex assistant with thread_id and chat history
+    store.thread(a.id, 'codex-old-thread-999');
+    store.addMessage(a.id, { role: 'user', kind: 'chat', text: '帮我记住项目代号：蓝鲸', source: 'wechat' });
+    store.addMessage(a.id, { role: 'assistant', kind: 'chat', text: '好的，已记住项目代号蓝鲸。', source: 'harness' });
+
+    await engine.init();
+    const ch = engine.runtimes.get(a.id).channel;
+    await ch.pair({ id: 'wx1', userId: 'u1' });
+
+    engine.submit(a.id, '刚才说的项目代号是什么？', 'web', 'k1');
+    await until(() => seenPrompts.length === 1, 3000);
+    await until(() => store.assistant(a.id).harness === 'agy', 3000);
+
+    assert.equal(seenPrepares[0], null);
+    assert.match(seenPrompts[0], /切换.*近期历史对话记录/);
+    assert.match(seenPrompts[0], /蓝鲸/);
+    assert.equal(store.assistant(a.id).thread_id, 'agy-new-session');
+
+    // Second turn should resume agy-new-session without re-injecting migrated history
+    engine.submit(a.id, '第二轮测试', 'web', 'k2');
+    await until(() => seenPrompts.length === 2, 3000);
+    assert.equal(seenPrepares[1], 'agy-new-session');
+    assert(!seenPrompts[1].includes('近期历史对话记录'));
+  } finally {
+    await engine.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

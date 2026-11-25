@@ -11,13 +11,35 @@ import { Schedules } from './schedules.js';
 import { migrateSingleAssistant } from './single-assistant.js';
 import { WechatChannel } from './adapters/wechat.js';
 import { CodexHarness } from './adapters/codex.js';
+import { AgyHarness } from './adapters/agy.js';
 import { normalizeAttachments, prepareAttachments } from './attachments.js';
 import { validateSend, sendHash } from '../send-client.js';
 // Also discard tool-status notifications queued by older deployments.
 const TOOL_STATUS_TEXTS=new Set(['正在执行命令…','正在修改工作文件…','正在查询网页…','正在与子代理协作…','正在调用工具…']);
 const uuidFor=value=>{const h=createHash('sha256').update(value).digest('hex');return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20,32)}`;};
+function buildMigratedHistory(messages,excludeIds,maxBytes=24576){
+  const lines=[];
+  for(const m of messages){
+    if(excludeIds.has(m.id))continue;
+    const role=m.role==='user'?'用户':'助手';
+    const files=(m.attachments||[]).map(a=>a.name).filter(Boolean);
+    const body=[m.text?.trim(),files.length?`[附件：${files.join(', ')}]`:""].filter(Boolean).join(' ');
+    if(!body)continue;
+    const ts=m.created_at?m.created_at.slice(0,19).replace('T',' '):'';
+    lines.push(`[${role}${ts?' '+ts:''}] ${body}`);
+  }
+  if(!lines.length)return '';
+  const kept=[];let used=0;
+  for(let i=lines.length-1;i>=0;i--){
+    const bytes=Buffer.byteLength(lines[i]+'\n');
+    if(kept.length&&used+bytes>maxBytes)break;
+    kept.push(lines[i]);used+=bytes;
+  }
+  kept.reverse();
+  return '以下是该助手切换到新执行器前的近期历史对话记录（仅作上下文衔接参考，以用户最新输入和 /workspace 记忆文件为准）：\n'+kept.join('\n')+'\n\n';
+}
 export class Engine extends EventEmitter {
-  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>new CodexHarness(o),publishDownload}={}){
+  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload}={}){
     super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);
   }
   publish(id,type,data){this.emit('event',{assistantId:id,type,data});}
@@ -276,7 +298,9 @@ export class Engine extends EventEmitter {
           const message=this.store.tx(()=>{const m=this.store.addMessage(id,{role:'assistant',text:job.reminder_text,source:'reminder',jobId:job.id});for(const d of this.textDeliveries(id,m.text,`reminder:${job.id}`))this.store.queueDelivery(d.id,id,d.payload,job.id);this.store.jobState(job.id,'done');return m;});
           this.publish(id,'message',message);this.deliver(id);continue;
         }
-        const a=this.store.assistant(id);await r.harness.prepare({threadId:a.thread_id,onThread:thread=>this.store.thread(id,thread)});
+        const a=this.store.assistant(id),targetHarness=r.harness.kind||a.harness,migrating=Boolean(r.harness.kind&&a.harness&&r.harness.kind!==a.harness);
+        const migratedHistory=migrating?buildMigratedHistory(this.store.recent(id,40),new Set(selected.map(j=>j.message_id).filter(Boolean))):"";
+        await r.harness.prepare({threadId:migrating?null:a.thread_id,onThread:thread=>migrating?this.store.setHarness(id,targetHarness,thread):this.store.thread(id,thread)});
         if(this.closed||!this.store.assistant(id)?.active||!this.connected(id))throw Object.assign(new Error('助手已停止'),{code:'interrupted'});
         const attachments=selected.flatMap(j=>this.store.message(j.message_id)?.attachments||[]);
         const prepared=await prepareAttachments(attachments,a=>this.readAttachment(id,a,r),{signal:run.inputAbort.signal,stage:(file,options)=>r.harness.stageAttachment(file,options)});
@@ -285,7 +309,7 @@ export class Engine extends EventEmitter {
           const m=this.store.addMessage(id,{role:'system',kind:'status',text:'附件处理提示：\n'+prepared.notices.join('\n'),jobId:job.id});
           this.publish(id,'message',m);this.enqueueText(id,m.text,`attachment-status:${job.id}`,job.id);
         }
-        const prompt=[selected.map(j=>j.prompt).join('\n\n[后续输入]\n'),prepared.text,prepared.notices.length?'附件预览说明（预览不等于完整内容，有原文件路径时可直接读取；不要编造未读取内容）：\n'+prepared.notices.join('\n'):''].filter(Boolean).join('\n\n');
+        const prompt=[migratedHistory,selected.map(j=>j.prompt).join('\n\n[后续输入]\n'),prepared.text,prepared.notices.length?'附件预览说明（预览不等于完整内容，有原文件路径时可直接读取；不要编造未读取内容）：\n'+prepared.notices.join('\n'):''].filter(Boolean).join('\n\n');
         run.submitted=true;
         const task=r.harness.run({text:prompt,images:prepared.images,onOrganize:request=>this.organizeFromTool(id,run,request),onSchedule:request=>this.scheduleFromTool(id,run,request),onSend:request=>this.sendFromTool(id,run,sendBinding,request),onEvent:event=>{
           if(r.active!==run)return;

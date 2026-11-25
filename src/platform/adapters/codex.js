@@ -24,7 +24,7 @@ import { stageWorkspaceAttachment } from '../workspace-attachments.js';
 import { GrokVideoJobs } from './grok-video.js';
 const exec=promisify(execFile);
 
-const INSTRUCTIONS=`你是用户创建的私人助手。网页与微信共用同一会话，直接用中文帮助用户。
+export const INSTRUCTIONS=`你是用户创建的私人助手。网页与微信共用同一会话，直接用中文帮助用户。
 每条 agentMessage 都会实时展示给用户，包括简短进度和最终回复。请分成清晰段落，不要重复发送整段最终答案。
 用户可在网页管理 /workspace/MEMORY.md、AGENTS.md 和 memory/ 下的记忆文件；每轮输入会附上最新记忆，必要时读取原文件。将用户要求长期记住的信息写入这些文件，不写入宿主或其他用户目录。
 用户的新输入会中断当前轮次并在同一会话继续，以最新意图为准，保留此前上下文。
@@ -39,7 +39,7 @@ const INSTRUCTIONS=`你是用户创建的私人助手。网页与微信共用同
 // Events only contain public assistant content: delta/message/started. Never reasoning/tool stdout.
 export class CodexHarness {
   constructor({dir,userId,model=process.env.PLATFORM_MODEL||'gpt-6.1-sol',command=process.env.PLATFORM_CODEX_BIN||'/usr/bin/codex',authFile=process.env.PLATFORM_CODEX_AUTH||'/root/.codex/auth.json',authSource=process.env.PLATFORM_CODEX_AUTH_SOURCE,isolated=true}){
-    Object.assign(this,{dir,userId,model,command,authFile,authSource,isolated});this.client=null;this.threadId=null;this.interrupted=false;
+    Object.assign(this,{kind:'codex',dir,userId,model,command,authFile,authSource,isolated});this.client=null;this.threadId=null;this.interrupted=false;
   }
   async prepare({threadId,onThread}){
     if(!this.isolated)throw new Error('启用工具的执行器必须使用隔离环境');
