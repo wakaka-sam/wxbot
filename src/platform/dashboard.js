@@ -1,0 +1,326 @@
+import os from 'node:os';
+import { readFileSync } from 'node:fs';
+
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+function shanghaiDayKey(ms) {
+  return new Date(ms + SHANGHAI_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+function shanghaiDayStartIso(dayKey) {
+  const utcMidnight = Date.parse(`${dayKey}T00:00:00.000Z`);
+  return new Date(utcMidnight - SHANGHAI_OFFSET_MS).toISOString();
+}
+
+function readMemInfo() {
+  const total = os.totalmem();
+  let available = os.freemem();
+  let swapTotal = 0;
+  let swapFree = 0;
+  try {
+    const raw = readFileSync('/proc/meminfo', 'utf8');
+    const map = {};
+    for (const line of raw.split('\n')) {
+      const m = line.match(/^(\w+):\s+(\d+)\s+kB/);
+      if (m) map[m[1]] = Number(m[2]) * 1024;
+    }
+    if (map.MemAvailable != null) available = map.MemAvailable;
+    if (map.SwapTotal != null) swapTotal = map.SwapTotal;
+    if (map.SwapFree != null) swapFree = map.SwapFree;
+  } catch {}
+  const used = Math.max(0, total - available);
+  const swapUsed = Math.max(0, swapTotal - swapFree);
+  return {
+    totalBytes: total,
+    usedBytes: used,
+    availableBytes: available,
+    usedPct: total ? Math.round((used / total) * 1000) / 10 : 0,
+    swapTotalBytes: swapTotal,
+    swapUsedBytes: swapUsed,
+  };
+}
+
+function countMap(rows, keyField = 'k', valField = 'n') {
+  const out = {};
+  for (const r of rows) out[r[keyField]] = Number(r[valField]) || 0;
+  return out;
+}
+
+function sanitizeError(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [已脱敏]')
+    .replace(/(?:sk-|ya29\.|eyJ)[A-Za-z0-9._-]{12,}/g, '[已脱敏]')
+    .slice(0, 180);
+}
+
+export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
+  const db = engine.store.db;
+  const adminUsers = engine.adminUsers();
+  const userByAssistant = new Map(adminUsers.filter(u => u.assistantId).map(u => [u.assistantId, u]));
+  const mailOwnerId = process.env.PLATFORM_MAIL_USER_ID || null;
+
+  const todayKey = shanghaiDayKey(now);
+  const todayStart = shanghaiDayStartIso(todayKey);
+  const day7Start = shanghaiDayStartIso(shanghaiDayKey(now - 6 * 86400000));
+  const day14Start = shanghaiDayStartIso(shanghaiDayKey(now - 13 * 86400000));
+  const day30Start = shanghaiDayStartIso(shanghaiDayKey(now - 29 * 86400000));
+
+  // 1. Users & WeChat status
+  const roles = { admin: 0, user: 0, guest: 0 };
+  let wechatConnected = 0, wechatLinked = 0, wechatProblem = 0;
+  let newToday = 0, new7d = 0;
+  for (const u of adminUsers) {
+    if (roles[u.role] != null) roles[u.role]++;
+    else roles[u.role] = 1;
+    if (u.wechat.connected) wechatConnected++;
+    if (u.wechat.linked) wechatLinked++;
+    if (['expired', 'error'].includes(u.wechat.phase)) wechatProblem++;
+    if (u.created_at >= todayStart) newToday++;
+    if (u.created_at >= day7Start) new7d++;
+  }
+
+  // 2. Active users (DAU / WAU / MAU)
+  const dau = db.prepare(
+    "SELECT COUNT(DISTINCT assistant_id) n FROM messages WHERE role='user' AND created_at>=?"
+  ).get(todayStart).n;
+  const wau = db.prepare(
+    "SELECT COUNT(DISTINCT assistant_id) n FROM messages WHERE role='user' AND created_at>=?"
+  ).get(day7Start).n;
+  const mau = db.prepare(
+    "SELECT COUNT(DISTINCT assistant_id) n FROM messages WHERE role='user' AND created_at>=?"
+  ).get(day30Start).n;
+
+  // 3. Messages breakdown
+  const msgTotal = db.prepare('SELECT COUNT(*) n FROM messages').get().n;
+  const msgUserTotal = db.prepare("SELECT COUNT(*) n FROM messages WHERE role='user'").get().n;
+  const msgAssistantTotal = db.prepare("SELECT COUNT(*) n FROM messages WHERE role='assistant'").get().n;
+  const msgTodayUser = db.prepare("SELECT COUNT(*) n FROM messages WHERE role='user' AND created_at>=?").get(todayStart).n;
+  const msgTodayTotal = db.prepare('SELECT COUNT(*) n FROM messages WHERE created_at>=?').get(todayStart).n;
+  const msg7dUser = db.prepare("SELECT COUNT(*) n FROM messages WHERE role='user' AND created_at>=?").get(day7Start).n;
+  const msgBySource = countMap(db.prepare(
+    "SELECT source k, COUNT(*) n FROM messages WHERE role='user' GROUP BY source"
+  ).all());
+  const msgByKind = countMap(db.prepare(
+    'SELECT kind k, COUNT(*) n FROM messages GROUP BY kind'
+  ).all());
+
+  // 4. Daily 14-day trend (Shanghai timezone)
+  const dailyMap = new Map();
+  for (let i = 13; i >= 0; i--) {
+    const day = shanghaiDayKey(now - i * 86400000);
+    dailyMap.set(day, { day, userMessages: 0, assistantMessages: 0, activeUsers: 0, _activeSet: new Set() });
+  }
+  const recentMsgs = db.prepare(
+    "SELECT assistant_id, role, created_at FROM messages WHERE role IN ('user','assistant') AND created_at>=?"
+  ).all(day14Start);
+  for (const row of recentMsgs) {
+    const ms = Date.parse(row.created_at);
+    if (!Number.isFinite(ms)) continue;
+    const bucket = dailyMap.get(shanghaiDayKey(ms));
+    if (!bucket) continue;
+    if (row.role === 'user') {
+      bucket.userMessages++;
+      bucket._activeSet.add(row.assistant_id);
+    } else if (row.role === 'assistant') {
+      bucket.assistantMessages++;
+    }
+  }
+  const daily = [...dailyMap.values()].map(({ _activeSet, ...rest }) => ({
+    ...rest,
+    activeUsers: _activeSet.size,
+  }));
+
+  // 5. Jobs & Outbox health
+  const jobsByState = countMap(db.prepare('SELECT state k, COUNT(*) n FROM jobs GROUP BY state').all());
+  const jobsDone = jobsByState.done || 0;
+  const jobsFailed = jobsByState.failed || 0;
+  const jobsInterrupted = jobsByState.interrupted || 0;
+  const jobsPending = (jobsByState.pending || 0) + (jobsByState.running || 0);
+  const jobsFinished = jobsDone + jobsFailed;
+  const jobsSuccessRate = jobsFinished ? Math.round((jobsDone / jobsFinished) * 1000) / 10 : 100;
+  const jobsToday = db.prepare('SELECT COUNT(*) n FROM jobs WHERE created_at>=?').get(todayStart).n;
+  const jobsTodayFailed = db.prepare("SELECT COUNT(*) n FROM jobs WHERE state='failed' AND created_at>=?").get(todayStart).n;
+
+  const outboxByState = countMap(db.prepare('SELECT state k, COUNT(*) n FROM outbox GROUP BY state').all());
+  const outboxSent = outboxByState.sent || 0;
+  const outboxFailed = outboxByState.failed || 0;
+  const outboxPending = (outboxByState.pending || 0) + (outboxByState.sending || 0);
+  const outboxUnknown = outboxByState.unknown || 0;
+  const outboxSettled = outboxSent + outboxFailed;
+  const outboxSuccessRate = outboxSettled ? Math.round((outboxSent / outboxSettled) * 1000) / 10 : 100;
+
+  // 6. Harness & Runtime status
+  const harnessCounts = countMap(db.prepare('SELECT harness k, COUNT(*) n FROM assistants GROUP BY harness').all());
+  const withThread = db.prepare('SELECT COUNT(*) n FROM assistants WHERE thread_id IS NOT NULL').get().n;
+  let runningCount = 0;
+  let liveProcesses = 0;
+  const liveByKind = {};
+  for (const r of engine.runtimes.values()) {
+    if (r.active) runningCount++;
+    const hasClient = Boolean(r.harness?.client && !r.harness.client.dead);
+    if (hasClient) {
+      liveProcesses++;
+      const k = r.harness.kind || 'unknown';
+      liveByKind[k] = (liveByKind[k] || 0) + 1;
+    }
+  }
+  const activeHarness = process.env.PLATFORM_HARNESS === 'agy' ? 'agy' : 'codex';
+  const activeModel = activeHarness === 'agy'
+    ? (process.env.PLATFORM_AGY_MODEL || 'gemini-4-neon-high')
+    : (process.env.PLATFORM_MODEL || 'gpt-6.1-sol');
+
+  // 7. Features usage
+  const schedulesByStatus = countMap(db.prepare('SELECT status k, COUNT(*) n FROM schedules GROUP BY status').all());
+  const todosByStatus = countMap(db.prepare('SELECT status k, COUNT(*) n FROM todos GROUP BY status').all());
+  const collectionsTotal = db.prepare('SELECT COUNT(*) n FROM collections').get().n;
+  const uploadsRow = db.prepare('SELECT COUNT(*) n, COALESCE(SUM(size), 0) bytes FROM uploads').get();
+
+  // 8. Top 10 active users
+  const msg7dByAssistant = countMap(db.prepare(
+    "SELECT assistant_id k, COUNT(*) n FROM messages WHERE role='user' AND created_at>=? GROUP BY assistant_id"
+  ).all(day7Start));
+  const harnessByAssistant = new Map(
+    db.prepare('SELECT id, harness FROM assistants').all().map(r => [r.id, r.harness])
+  );
+  const topUsers = [...adminUsers]
+    .sort((a, b) => (msg7dByAssistant[b.assistantId] || 0) - (msg7dByAssistant[a.assistantId] || 0)
+      || b.messageCount - a.messageCount
+      || (b.lastUsedAt || '').localeCompare(a.lastUsedAt || ''))
+    .slice(0, 10)
+    .map(u => ({
+      id: u.id,
+      username: u.username,
+      role: u.role,
+      assistantId: u.assistantId,
+      harness: harnessByAssistant.get(u.assistantId) || 'codex',
+      wechat: u.wechat,
+      running: u.running,
+      messageCount: u.messageCount,
+      messages7d: msg7dByAssistant[u.assistantId] || 0,
+      lastUsedAt: u.lastUsedAt,
+    }));
+
+  // 9. Recent failures (sanitized & privacy-safe)
+  const failedJobs = db.prepare(
+    "SELECT id, assistant_id, kind, error, created_at, finished_at FROM jobs WHERE state='failed' ORDER BY seq DESC LIMIT 8"
+  ).all().map(r => {
+    const u = userByAssistant.get(r.assistant_id);
+    const masked = mailOwnerId && u?.id === mailOwnerId;
+    return {
+      type: 'job',
+      id: r.id,
+      userId: masked ? null : (u?.id || null),
+      username: masked ? '受保护账号' : (u?.username || '未知用户'),
+      detail: r.kind === 'schedule' ? '定时任务失败' : '对话执行失败',
+      error: masked ? '详情已隐藏' : sanitizeError(r.error || '未知错误'),
+      at: r.finished_at || r.created_at,
+    };
+  });
+  const failedOutbox = db.prepare(
+    "SELECT id, assistant_id, error, created_at, updated_at FROM outbox WHERE state='failed' ORDER BY seq DESC LIMIT 8"
+  ).all().map(r => {
+    const u = userByAssistant.get(r.assistant_id);
+    const masked = mailOwnerId && u?.id === mailOwnerId;
+    return {
+      type: 'outbox',
+      id: r.id,
+      userId: masked ? null : (u?.id || null),
+      username: masked ? '受保护账号' : (u?.username || '未知用户'),
+      detail: '微信投递失败',
+      error: masked ? '详情已隐藏' : sanitizeError(r.error || '投递失败'),
+      at: r.updated_at || r.created_at,
+    };
+  });
+  const recentFailures = [...failedJobs, ...failedOutbox]
+    .sort((a, b) => (b.at || '').localeCompare(a.at || ''))
+    .slice(0, 10);
+
+  // 10. System & Node process metrics
+  const mem = readMemInfo();
+  const procMem = process.memoryUsage();
+
+  return {
+    generatedAt: new Date(now).toISOString(),
+    today: todayKey,
+    users: {
+      total: adminUsers.length,
+      registered: roles.user || 0,
+      guests: roles.guest || 0,
+      admins: roles.admin || 0,
+      newToday,
+      new7d,
+      dau,
+      wau,
+      mau,
+      wechatConnected,
+      wechatLinked,
+      wechatProblem,
+      wechatOffline: Math.max(0, adminUsers.length - wechatConnected),
+    },
+    messages: {
+      total: msgTotal,
+      userTotal: msgUserTotal,
+      assistantTotal: msgAssistantTotal,
+      todayTotal: msgTodayTotal,
+      todayUser: msgTodayUser,
+      last7dUser: msg7dUser,
+      bySource: {
+        wechat: msgBySource.wechat || 0,
+        web: msgBySource.web || 0,
+      },
+      byKind: msgByKind,
+    },
+    jobs: {
+      done: jobsDone,
+      failed: jobsFailed,
+      interrupted: jobsInterrupted,
+      pending: jobsPending,
+      today: jobsToday,
+      todayFailed: jobsTodayFailed,
+      successRate: jobsSuccessRate,
+    },
+    outbox: {
+      sent: outboxSent,
+      failed: outboxFailed,
+      pending: outboxPending,
+      unknown: outboxUnknown,
+      successRate: outboxSuccessRate,
+    },
+    runtime: {
+      defaultHarness: activeHarness,
+      defaultModel: activeModel,
+      idleTimeoutMs: activeHarness === 'agy' ? Number(process.env.PLATFORM_AGY_IDLE_MS ?? 300000) : 0,
+      goMemLimit: activeHarness === 'agy' ? (process.env.PLATFORM_AGY_GOMEMLIMIT || '192MiB') : null,
+      harnessCounts: {
+        agy: harnessCounts.agy || 0,
+        codex: harnessCounts.codex || 0,
+      },
+      withThread,
+      runningCount,
+      liveProcesses,
+      liveByKind,
+    },
+    features: {
+      schedulesActive: schedulesByStatus.active || 0,
+      schedulesCompleted: schedulesByStatus.completed || 0,
+      schedulesPaused: schedulesByStatus.paused || 0,
+      schedulesCancelled: schedulesByStatus.cancelled || 0,
+      todosOpen: todosByStatus.open || 0,
+      todosDone: todosByStatus.done || 0,
+      collectionsTotal,
+      uploadsCount: uploadsRow.n || 0,
+      uploadsBytes: uploadsRow.bytes || 0,
+    },
+    system: {
+      memory: mem,
+      loadAvg: os.loadavg().map(v => Math.round(v * 100) / 100),
+      cpuCount: os.cpus().length,
+      uptimeSeconds: Math.floor(process.uptime()),
+      nodeRssBytes: procMem.rss,
+    },
+    daily,
+    topUsers,
+    recentFailures,
+  };
+}
