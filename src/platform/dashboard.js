@@ -290,7 +290,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     runtime: {
       defaultHarness: activeHarness,
       defaultModel: activeModel,
-      idleTimeoutMs: activeHarness === 'agy' ? Number(process.env.PLATFORM_AGY_IDLE_MS ?? 300000) : 0,
+      idleTimeoutMs: activeHarness === 'agy' ? Number(process.env.PLATFORM_AGY_IDLE_MS ?? 1800000) : 0,
       goMemLimit: activeHarness === 'agy' ? (process.env.PLATFORM_AGY_GOMEMLIMIT || '192MiB') : null,
       harnessCounts: {
         agy: harnessCounts.agy || 0,

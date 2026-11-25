@@ -33,7 +33,7 @@ const MIME_BY_EXT = {
   '.bmp': 'image/bmp',
 };
 
-function parseIdleMs(value, fallback = 5 * 60 * 1000) {
+function parseIdleMs(value, fallback = 30 * 60 * 1000) {
   if (value == null || value === '') return fallback;
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? n : fallback;
