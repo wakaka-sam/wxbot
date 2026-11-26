@@ -21,7 +21,10 @@ export class PlatformStore {
       CREATE INDEX IF NOT EXISTS jobs_assistant ON jobs(assistant_id,state,seq);
       CREATE TABLE IF NOT EXISTS outbox(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,assistant_id TEXT NOT NULL REFERENCES assistants(id),payload TEXT NOT NULL,state TEXT NOT NULL,error TEXT,created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY AUTOINCREMENT,actor_id TEXT,action TEXT NOT NULL,target_id TEXT,created_at TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY AUTOINCREMENT,actor_id TEXT,action TEXT NOT NULL,target_id TEXT,created_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS token_usage(seq INTEGER PRIMARY KEY AUTOINCREMENT,assistant_id TEXT NOT NULL REFERENCES assistants(id),job_id TEXT,harness TEXT NOT NULL,model TEXT NOT NULL,input_tokens INTEGER NOT NULL DEFAULT 0,output_tokens INTEGER NOT NULL DEFAULT 0,cached_read_tokens INTEGER NOT NULL DEFAULT 0,cached_write_tokens INTEGER NOT NULL DEFAULT 0,thought_tokens INTEGER NOT NULL DEFAULT 0,total_tokens INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS token_usage_assistant ON token_usage(assistant_id,created_at);
+      CREATE INDEX IF NOT EXISTS token_usage_created ON token_usage(created_at);`);
     if(!this.db.prepare('PRAGMA table_info(messages)').all().some(c=>c.name==='attachments'))this.db.exec("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
     for(const [table,columns] of Object.entries({jobs:{started_at:'TEXT',finished_at:'TEXT',error:'TEXT',execution_mode:"TEXT NOT NULL DEFAULT 'agent'",reminder_text:'TEXT',manual:"INTEGER NOT NULL DEFAULT 0",request_id:'TEXT'},outbox:{job_id:'TEXT',updated_at:'TEXT'}})){
       const existing=new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map(c=>c.name));
@@ -111,5 +114,13 @@ export class PlatformStore {
   deliveries(a){return this.db.prepare("SELECT * FROM outbox WHERE assistant_id=? AND state='pending' ORDER BY seq").all(a);}
   deliveryState(id,state,error=null){this.db.prepare('UPDATE outbox SET state=?,error=?,updated_at=? WHERE id=?').run(state,error,now(),id);}
   deliveryErrors(a){return this.db.prepare("SELECT id,state,error,created_at FROM outbox WHERE assistant_id=? AND state IN ('failed','unknown') ORDER BY seq DESC LIMIT 10").all(a);}
+  recordTokenUsage(assistantId,{jobId=null,harness='agy',model='',inputTokens=0,outputTokens=0,cachedReadTokens=0,cachedWriteTokens=0,thoughtTokens=0,totalTokens=0,createdAt=now()}={}){
+    const n=v=>Math.max(0,Math.round(Number(v)||0));
+    const input=n(inputTokens),output=n(outputTokens),cachedRead=n(cachedReadTokens),cachedWrite=n(cachedWriteTokens),thought=n(thoughtTokens);
+    const total=n(totalTokens)||(input+output+cachedRead+cachedWrite);
+    if(!total&&!input&&!output&&!cachedRead&&!cachedWrite&&!thought)return false;
+    this.db.prepare('INSERT INTO token_usage(assistant_id,job_id,harness,model,input_tokens,output_tokens,cached_read_tokens,cached_write_tokens,thought_tokens,total_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(assistantId,jobId,String(harness||'agy'),String(model||'unknown'),input,output,cachedRead,cachedWrite,thought,total,createdAt);
+    return true;
+  }
   close(){this.db.close();}
 }

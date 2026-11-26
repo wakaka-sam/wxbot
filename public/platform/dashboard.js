@@ -24,6 +24,14 @@ function fmtBytes(bytes) {
   return `${val >= 100 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
 }
 
+function fmtTokens(count) {
+  const n = Math.max(0, Number(count) || 0);
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 1 : 2)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e5 ? 0 : 1)}K`;
+  return String(Math.round(n));
+}
+
 function fmtDuration(seconds) {
   const s = Math.max(0, Math.floor(seconds || 0));
   const d = Math.floor(s / 86400);
@@ -67,9 +75,10 @@ function buildChart(daily, metric, todayKey) {
   const width = 560, height = 166, padLeft = 10, padRight = 10, padTop = 26, padBottom = 26;
   const chartW = width - padLeft - padRight;
   const chartH = height - padTop - padBottom;
-  const values = daily.map(d => (metric === 'dau' ? d.activeUsers : d.userMessages));
+  const values = daily.map(d => (metric === 'dau' ? d.activeUsers : metric === 'tokens' ? (d.totalTokens || 0) : d.userMessages));
   const maxVal = Math.max(1, ...values);
-  const svg = svgEl('svg', { viewBox: `0 0 ${width} ${height}`, class: 'dash-chart-svg', role: 'img', 'aria-label': metric === 'dau' ? '近14天活跃用户趋势' : '近14天用户消息量趋势' });
+  const labelMap = { dau: '近14天活跃用户趋势', tokens: '近14天 Token 用量趋势', messages: '近14天用户消息量趋势' };
+  const svg = svgEl('svg', { viewBox: `0 0 ${width} ${height}`, class: 'dash-chart-svg', role: 'img', 'aria-label': labelMap[metric] || labelMap.messages });
 
   for (let g = 0; g <= 2; g++) {
     const y = padTop + (chartH * g) / 2;
@@ -88,7 +97,10 @@ function buildChart(daily, metric, todayKey) {
     const isToday = d.day === todayKey;
     const isPeak = val > 0 && val === maxVal;
     const grp = svgEl('g', { class: 'dash-bar-group' });
-    grp.append(svgEl('title', {}, `${d.day}${isToday ? '（今天）' : ''} · 用户消息 ${d.userMessages} 条 · 助手回复 ${d.assistantMessages} 条 · 活跃用户 ${d.activeUsers} 人`));
+    const titleText = metric === 'tokens'
+      ? `${d.day}${isToday ? '（今天）' : ''} · Token ${(d.totalTokens || 0).toLocaleString('zh-CN')}（输入 ${(d.inputTokens || 0).toLocaleString('zh-CN')} / 缓存 ${(d.cachedReadTokens || 0).toLocaleString('zh-CN')} / 输出 ${(d.outputTokens || 0).toLocaleString('zh-CN')}）`
+      : `${d.day}${isToday ? '（今天）' : ''} · 用户消息 ${d.userMessages} 条 · 助手回复 ${d.assistantMessages} 条 · 活跃用户 ${d.activeUsers} 人 · Token ${fmtTokens(d.totalTokens || 0)}`;
+    grp.append(svgEl('title', {}, titleText));
     grp.append(svgEl('rect', {
       x: x.toFixed(1),
       y: y.toFixed(1),
@@ -103,7 +115,7 @@ function buildChart(daily, metric, todayKey) {
         y: (y - 6).toFixed(1),
         'text-anchor': 'middle',
         class: `dash-chart-val${isPeak || isToday ? ' is-strong' : ''}`,
-      }, String(val)));
+      }, metric === 'tokens' ? fmtTokens(val) : String(val)));
     }
     grp.append(svgEl('text', {
       x: (x + barW / 2).toFixed(1),
@@ -120,6 +132,7 @@ export function createAdminDashboard({ container, api, onOpenUser }) {
   let data = null;
   let loading = false;
   let metric = 'messages';
+  let tokenWindow = 'total';
   let lastError = '';
 
   function render() {
@@ -156,6 +169,15 @@ export function createAdminDashboard({ container, api, onOpenUser }) {
     }
 
     const u = data.users, m = data.messages, j = data.jobs, o = data.outbox, rt = data.runtime, f = data.features, sys = data.system;
+    const tok = data.tokens || {
+      total: { totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, thoughtTokens: 0, turns: 0 },
+      today: { totalTokens: 0, turns: 0 },
+      last7d: { totalTokens: 0, turns: 0 },
+      last30d: { totalTokens: 0, turns: 0 },
+      cacheHitRate: 0,
+      byUser: [],
+      byModel: [],
+    };
 
     // 1. KPI Grid
     const kpiGrid = el('section', 'dash-kpi-grid');
@@ -197,6 +219,13 @@ export function createAdminDashboard({ container, api, onOpenUser }) {
         badge: j.todayFailed > 0 ? `今日失败 ${j.todayFailed}` : `今日执行 ${j.today}`,
         sub: `完成 ${j.done} · 失败 ${j.failed} · 中断 ${j.interrupted} · 排队 ${j.pending}`,
         tone: j.successRate < 95 ? 'warn' : 'green',
+      }),
+      kpiCard({
+        label: 'Token 总用量',
+        value: fmtTokens(tok.total.totalTokens),
+        badge: tok.today.totalTokens > 0 ? `今日 +${fmtTokens(tok.today.totalTokens)}` : `7日 ${fmtTokens(tok.last7d.totalTokens)}`,
+        sub: `输入 ${fmtTokens(tok.total.inputTokens)} · 缓存 ${fmtTokens(tok.total.cachedReadTokens)} (${tok.cacheHitRate}%) · 输出 ${fmtTokens(tok.total.outputTokens)}`,
+        tone: 'green',
       }),
       kpiCard({
         label: '微信投递送达率',
@@ -269,14 +298,18 @@ export function createAdminDashboard({ container, api, onOpenUser }) {
     const chartCard = el('article', 'dash-card');
     const chartHead = el('div', 'dash-card-head');
     const total14Msgs = data.daily.reduce((s, d) => s + d.userMessages, 0);
+    const total14Tokens = data.daily.reduce((s, d) => s + (d.totalTokens || 0), 0);
     const peakDay = data.daily.reduce((best, d) => (d.userMessages > (best?.userMessages || -1) ? d : best), null);
+    const peakTokenDay = data.daily.reduce((best, d) => ((d.totalTokens || 0) > (best?.totalTokens || -1) ? d : best), null);
     const chartTitleBox = el('div');
     chartTitleBox.append(
-      el('h3', '', '近 14 天活跃趋势（北京时间）'),
-      el('p', 'dash-card-sub', `14 日累计用户输入 ${total14Msgs} 条${peakDay && peakDay.userMessages > 0 ? ` · 峰值 ${peakDay.day.slice(5)}（${peakDay.userMessages} 条 / ${peakDay.activeUsers} 人）` : ''}`)
+      el('h3', '', '近 14 天活跃与 Token 趋势（北京时间）'),
+      el('p', 'dash-card-sub', metric === 'tokens'
+        ? `14 日累计 Token ${fmtTokens(total14Tokens)}（${total14Tokens.toLocaleString('zh-CN')}）${peakTokenDay && peakTokenDay.totalTokens > 0 ? ` · 峰值 ${peakTokenDay.day.slice(5)}（${fmtTokens(peakTokenDay.totalTokens)}）` : ''}`
+        : `14 日累计用户输入 ${total14Msgs} 条 · Token ${fmtTokens(total14Tokens)}${peakDay && peakDay.userMessages > 0 ? ` · 峰值 ${peakDay.day.slice(5)}（${peakDay.userMessages} 条 / ${peakDay.activeUsers} 人）` : ''}`)
     );
     const switcher = el('div', 'dash-switch');
-    for (const [key, label] of [['messages', '每日消息'], ['dau', '每日活跃人数']]) {
+    for (const [key, label] of [['messages', '每日消息'], ['dau', '每日活跃人数'], ['tokens', '每日 Token']]) {
       const b = el('button', `dash-switch-btn${metric === key ? ' selected' : ''}`, label);
       b.type = 'button';
       b.onclick = () => { metric = key; render(); };
@@ -300,6 +333,113 @@ export function createAdminDashboard({ container, api, onOpenUser }) {
     }
     chartCard.append(featStrip);
     wrap.append(chartCard);
+
+    // 3b. Token Analytics 2-col section: Per-user Token Ranking & Per-model Breakdown
+    const tokGrid = el('section', 'dash-two-col');
+
+    // Per-user Token Ranking
+    const tokUserCard = el('article', 'dash-card');
+    const tokUserHead = el('div', 'dash-card-head');
+    const tokUserTitle = el('div');
+    tokUserTitle.append(
+      el('h3', '', '用户 Token 用量排行'),
+      el('p', 'dash-card-sub', `累计 ${tok.total.turns} 轮对话 · 缓存命中率 ${tok.cacheHitRate}% · 点击查会话`)
+    );
+    const winSwitch = el('div', 'dash-switch');
+    for (const [key, label] of [['total', '累计'], ['7d', '近7日'], ['today', '今日']]) {
+      const b = el('button', `dash-switch-btn${tokenWindow === key ? ' selected' : ''}`, label);
+      b.type = 'button';
+      b.onclick = () => { tokenWindow = key; render(); };
+      winSwitch.append(b);
+    }
+    tokUserHead.append(tokUserTitle, winSwitch);
+    tokUserCard.append(tokUserHead);
+
+    const pickVal = row => tokenWindow === 'today' ? row.todayTokens : tokenWindow === '7d' ? row.last7dTokens : row.totalTokens;
+    const rankedUsers = [...tok.byUser]
+      .filter(row => tokenWindow === 'total' || pickVal(row) > 0)
+      .sort((a, b) => pickVal(b) - pickVal(a) || b.totalTokens - a.totalTokens)
+      .slice(0, 12);
+    const windowTotal = tokenWindow === 'today' ? tok.today.totalTokens : tokenWindow === '7d' ? tok.last7d.totalTokens : tok.total.totalTokens;
+
+    if (!rankedUsers.length) {
+      tokUserCard.append(el('p', 'muted', tok.byUser.length ? '所选时间范围内暂无 Token 消耗。' : '尚无 Token 统计记录（部署后的 agy 对话将自动累计）。'));
+    } else {
+      const list = el('div', 'dash-list');
+      rankedUsers.forEach((tu, idx) => {
+        const val = pickVal(tu);
+        const sharePct = windowTotal ? Math.round((val / windowTotal) * 1000) / 10 : 0;
+        const btn = el('button', 'dash-user-row dash-token-row');
+        btn.type = 'button';
+        btn.onclick = () => onOpenUser?.(tu);
+        const left = el('div', 'dash-user-main');
+        const nameRow = el('div', 'dash-user-name-row');
+        nameRow.append(
+          el('span', 'dash-rank', String(idx + 1)),
+          el('strong', '', tu.username),
+          el('span', 'dash-pill model', tu.model)
+        );
+        if (tu.role !== 'user') {
+          nameRow.append(el('span', 'dash-pill role', tu.role === 'admin' ? '管理员' : '游客'));
+        }
+        const meta = el('small', 'muted', `${tu.turns} 轮 · 输入 ${fmtTokens(tu.inputTokens)} / 缓存 ${fmtTokens(tu.cachedReadTokens)} / 输出 ${fmtTokens(tu.outputTokens)}`);
+        left.append(nameRow, meta, progressBar(sharePct, 'green'));
+
+        const right = el('div', 'dash-user-stats');
+        right.append(
+          el('strong', '', fmtTokens(val)),
+          el('small', 'muted', `占比 ${sharePct}%`),
+          el('small', 'muted', tokenWindow === 'total' ? `今日 ${fmtTokens(tu.todayTokens)}` : `总 ${fmtTokens(tu.totalTokens)}`)
+        );
+        btn.append(left, right);
+        list.append(btn);
+      });
+      tokUserCard.append(list);
+    }
+
+    // Per-model Token Breakdown
+    const tokModelCard = el('article', 'dash-card');
+    const tokModelHead = el('div', 'dash-card-head');
+    tokModelHead.append(
+      el('h3', '', '按模型 Token 分布'),
+      el('span', 'dash-tag tone-neutral', `今日 ${fmtTokens(tok.today.totalTokens)} · 7日 ${fmtTokens(tok.last7d.totalTokens)}`)
+    );
+    tokModelCard.append(tokModelHead);
+
+    const tokStrip = el('div', 'dash-token-summary');
+    for (const [k, v] of [
+      ['今日用量', fmtTokens(tok.today.totalTokens)],
+      ['近 7 日', fmtTokens(tok.last7d.totalTokens)],
+      ['近 30 日', fmtTokens(tok.last30d.totalTokens)],
+      ['思考 Token', fmtTokens(tok.total.thoughtTokens)],
+    ]) {
+      const box = el('div', 'dash-feature-item');
+      box.append(el('span', 'dash-kv-k', k), el('strong', '', v));
+      tokStrip.append(box);
+    }
+    tokModelCard.append(tokStrip);
+
+    if (!tok.byModel.length) {
+      tokModelCard.append(el('p', 'muted', '暂无按模型 Token 消耗记录。'));
+    } else {
+      const list = el('div', 'dash-list');
+      for (const bm of tok.byModel) {
+        const sharePct = tok.total.totalTokens ? Math.round((bm.totalTokens / tok.total.totalTokens) * 1000) / 10 : 0;
+        const row = el('div', 'dash-model-row');
+        const headRow = el('div', 'dash-meter-head');
+        headRow.append(
+          el('strong', '', bm.model),
+          el('span', '', `${fmtTokens(bm.totalTokens)}（${sharePct}%）`)
+        );
+        const subRow = el('small', 'muted', `${bm.turns} 轮 · 输入 ${fmtTokens(bm.inputTokens)} · 缓存 ${fmtTokens(bm.cachedReadTokens)} · 输出 ${fmtTokens(bm.outputTokens)}${bm.thoughtTokens ? ` · 思考 ${fmtTokens(bm.thoughtTokens)}` : ''}`);
+        row.append(headRow, progressBar(sharePct, 'green'), subRow);
+        list.append(row);
+      }
+      tokModelCard.append(list);
+    }
+
+    tokGrid.append(tokUserCard, tokModelCard);
+    wrap.append(tokGrid);
 
     // 4. Bottom 2-col: Top Users & Recent Failures
     const botGrid = el('section', 'dash-two-col');
@@ -334,7 +474,7 @@ export function createAdminDashboard({ container, api, onOpenUser }) {
         right.append(
           el('span', `dash-dot ${tu.wechat.connected ? 'online' : 'offline'}`, tu.wechat.connected ? '在线' : '离线'),
           el('strong', '', `7日 ${tu.messages7d}`),
-          el('small', 'muted', `总 ${tu.messageCount}`)
+          el('small', 'muted', `总 ${tu.messageCount}${tu.tokensTotal ? ` · ${fmtTokens(tu.tokensTotal)} tok` : ''}`)
         );
         btn.append(left, right);
         list.append(btn);

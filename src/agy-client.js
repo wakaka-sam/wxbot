@@ -226,7 +226,7 @@ export class AgyClient {
         if (active.settled) return;
         this.flushCurrentItem(active, 'final_answer');
         if (result?.stopReason === 'cancelled') {
-          active.reject(Object.assign(new Error('Agy 本轮已停止'), { code: 'interrupted' }));
+          active.reject(Object.assign(new Error('Agy 本轮已停止'), { code: 'interrupted', usage: result?.usage }));
           return;
         }
         const finals = active.items.filter(i => i.phase === 'final_answer' && i.text);

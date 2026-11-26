@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- 新增 `agy` 执行器每轮 Token 用量统计（记录输入、输出、缓存读取、思考与总 Token 及模型），并在管理员看板展示 Token 总览 KPI、近 14 天每日 Token 趋势、用户 Token 用量排行（累计/近 7 日/今日）与按模型 Token 分布。
 - 新增 `/modellist`（别名 `/models`）与 `/model` 斜杠命令：支持动态拉取当前执行器（Agy / Codex）可选模型列表并缓存 5 分钟（支持 `/modellist refresh` 强制刷新）；支持按模型 ID、显示名、编号或唯一前缀切换当前助手模型（`/model default` 恢复默认），按助手隔离持久化，不打断进行中的回复并从下一轮生效，同时保留会话上下文。
 
 - 因 `gpt-6.2-sol` 容量不足导致任务等待重试时超时，平台默认模型回切为 `gpt-6.1-sol`；保留专用 Codex CLI 0.169.1，同步部署示例和 `/settings` 默认显示，继续支持 `PLATFORM_MODEL` 覆盖。

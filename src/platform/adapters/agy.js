@@ -345,15 +345,25 @@ export class AgyHarness {
         }
       }
 
-      return await this.client.run({
-        sessionId: this.threadId,
-        prompt,
-        onEvent: e => {
-          if (e.type === 'started' && this.interrupted) void this.client.interrupt().catch(() => {});
-          if (e.phase === 'analysis') return;
-          onEvent(e);
-        },
-      });
+      const activeModel = this.appliedModel || this.model;
+      try {
+        const result = await this.client.run({
+          sessionId: this.threadId,
+          prompt,
+          onEvent: e => {
+            if (e.type === 'started' && this.interrupted) void this.client.interrupt().catch(() => {});
+            if (e.phase === 'analysis') return;
+            onEvent(e);
+          },
+        });
+        return { ...result, harness: this.kind, model: activeModel };
+      } catch (error) {
+        if (error && typeof error === 'object') {
+          if (!error.harness) error.harness = this.kind;
+          if (!error.model) error.model = activeModel;
+        }
+        throw error;
+      }
     } finally {
       this.running = false;
       await organizerRelay?.close(); if (this.organizerRelay === organizerRelay) this.organizerRelay = null;

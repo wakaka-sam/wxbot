@@ -1,5 +1,6 @@
 import os from 'node:os';
 import { readFileSync } from 'node:fs';
+import { assistantModel } from './models.js';
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
 
@@ -109,7 +110,17 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
   const dailyMap = new Map();
   for (let i = 13; i >= 0; i--) {
     const day = shanghaiDayKey(now - i * 86400000);
-    dailyMap.set(day, { day, userMessages: 0, assistantMessages: 0, activeUsers: 0, _activeSet: new Set() });
+    dailyMap.set(day, {
+      day,
+      userMessages: 0,
+      assistantMessages: 0,
+      activeUsers: 0,
+      totalTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedReadTokens: 0,
+      _activeSet: new Set(),
+    });
   }
   const recentMsgs = db.prepare(
     "SELECT assistant_id, role, created_at FROM messages WHERE role IN ('user','assistant') AND created_at>=?"
@@ -126,9 +137,106 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
       bucket.assistantMessages++;
     }
   }
+  const recentTokens = db.prepare(
+    'SELECT input_tokens, output_tokens, cached_read_tokens, total_tokens, created_at FROM token_usage WHERE created_at>=?'
+  ).all(day14Start);
+  for (const row of recentTokens) {
+    const ms = Date.parse(row.created_at);
+    if (!Number.isFinite(ms)) continue;
+    const bucket = dailyMap.get(shanghaiDayKey(ms));
+    if (!bucket) continue;
+    bucket.totalTokens += Number(row.total_tokens) || 0;
+    bucket.inputTokens += Number(row.input_tokens) || 0;
+    bucket.outputTokens += Number(row.output_tokens) || 0;
+    bucket.cachedReadTokens += Number(row.cached_read_tokens) || 0;
+  }
   const daily = [...dailyMap.values()].map(({ _activeSet, ...rest }) => ({
     ...rest,
     activeUsers: _activeSet.size,
+  }));
+
+  // 4b. Token usage summary, per-user and per-model breakdown
+  const sumTokens = (since = null) => {
+    const sql = since
+      ? `SELECT COUNT(*) turns,
+          COALESCE(SUM(input_tokens), 0) inputTokens,
+          COALESCE(SUM(output_tokens), 0) outputTokens,
+          COALESCE(SUM(cached_read_tokens), 0) cachedReadTokens,
+          COALESCE(SUM(cached_write_tokens), 0) cachedWriteTokens,
+          COALESCE(SUM(thought_tokens), 0) thoughtTokens,
+          COALESCE(SUM(total_tokens), 0) totalTokens
+         FROM token_usage WHERE created_at>=?`
+      : `SELECT COUNT(*) turns,
+          COALESCE(SUM(input_tokens), 0) inputTokens,
+          COALESCE(SUM(output_tokens), 0) outputTokens,
+          COALESCE(SUM(cached_read_tokens), 0) cachedReadTokens,
+          COALESCE(SUM(cached_write_tokens), 0) cachedWriteTokens,
+          COALESCE(SUM(thought_tokens), 0) thoughtTokens,
+          COALESCE(SUM(total_tokens), 0) totalTokens
+         FROM token_usage`;
+    const r = since ? db.prepare(sql).get(since) : db.prepare(sql).get();
+    return {
+      turns: Number(r.turns) || 0,
+      inputTokens: Number(r.inputTokens) || 0,
+      outputTokens: Number(r.outputTokens) || 0,
+      cachedReadTokens: Number(r.cachedReadTokens) || 0,
+      cachedWriteTokens: Number(r.cachedWriteTokens) || 0,
+      thoughtTokens: Number(r.thoughtTokens) || 0,
+      totalTokens: Number(r.totalTokens) || 0,
+    };
+  };
+  const tokensTotal = sumTokens();
+  const tokensToday = sumTokens(todayStart);
+  const tokens7d = sumTokens(day7Start);
+  const tokens30d = sumTokens(day30Start);
+  const cacheDenominator = tokensTotal.inputTokens + tokensTotal.cachedReadTokens;
+  const cacheHitRate = cacheDenominator
+    ? Math.round((tokensTotal.cachedReadTokens / cacheDenominator) * 1000) / 10
+    : 0;
+
+  const tokenRowsByAssistant = new Map(
+    db.prepare(`
+      SELECT assistant_id,
+        COUNT(*) turns,
+        COALESCE(SUM(input_tokens), 0) inputTokens,
+        COALESCE(SUM(output_tokens), 0) outputTokens,
+        COALESCE(SUM(cached_read_tokens), 0) cachedReadTokens,
+        COALESCE(SUM(cached_write_tokens), 0) cachedWriteTokens,
+        COALESCE(SUM(thought_tokens), 0) thoughtTokens,
+        COALESCE(SUM(total_tokens), 0) totalTokens,
+        COALESCE(SUM(CASE WHEN created_at>=? THEN total_tokens ELSE 0 END), 0) todayTokens,
+        COALESCE(SUM(CASE WHEN created_at>=? THEN total_tokens ELSE 0 END), 0) last7dTokens,
+        MAX(created_at) lastUsageAt
+      FROM token_usage
+      GROUP BY assistant_id
+    `).all(todayStart, day7Start).map(r => [r.assistant_id, r])
+  );
+
+  const tokensByModel = db.prepare(`
+    SELECT model,
+      COUNT(*) turns,
+      COALESCE(SUM(input_tokens), 0) inputTokens,
+      COALESCE(SUM(output_tokens), 0) outputTokens,
+      COALESCE(SUM(cached_read_tokens), 0) cachedReadTokens,
+      COALESCE(SUM(cached_write_tokens), 0) cachedWriteTokens,
+      COALESCE(SUM(thought_tokens), 0) thoughtTokens,
+      COALESCE(SUM(total_tokens), 0) totalTokens,
+      COALESCE(SUM(CASE WHEN created_at>=? THEN total_tokens ELSE 0 END), 0) todayTokens,
+      COALESCE(SUM(CASE WHEN created_at>=? THEN total_tokens ELSE 0 END), 0) last7dTokens
+    FROM token_usage
+    GROUP BY model
+    ORDER BY totalTokens DESC, turns DESC
+  `).all(todayStart, day7Start).map(r => ({
+    model: r.model,
+    turns: Number(r.turns) || 0,
+    inputTokens: Number(r.inputTokens) || 0,
+    outputTokens: Number(r.outputTokens) || 0,
+    cachedReadTokens: Number(r.cachedReadTokens) || 0,
+    cachedWriteTokens: Number(r.cachedWriteTokens) || 0,
+    thoughtTokens: Number(r.thoughtTokens) || 0,
+    totalTokens: Number(r.totalTokens) || 0,
+    todayTokens: Number(r.todayTokens) || 0,
+    last7dTokens: Number(r.last7dTokens) || 0,
   }));
 
   // 5. Jobs & Outbox health
@@ -188,18 +296,52 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
       || b.messageCount - a.messageCount
       || (b.lastUsedAt || '').localeCompare(a.lastUsedAt || ''))
     .slice(0, 10)
-    .map(u => ({
-      id: u.id,
-      username: u.username,
-      role: u.role,
-      assistantId: u.assistantId,
-      harness: harnessByAssistant.get(u.assistantId) || 'codex',
-      wechat: u.wechat,
-      running: u.running,
-      messageCount: u.messageCount,
-      messages7d: msg7dByAssistant[u.assistantId] || 0,
-      lastUsedAt: u.lastUsedAt,
-    }));
+    .map(u => {
+      const tu = tokenRowsByAssistant.get(u.assistantId);
+      return {
+        id: u.id,
+        username: u.username,
+        role: u.role,
+        assistantId: u.assistantId,
+        harness: harnessByAssistant.get(u.assistantId) || 'codex',
+        model: u.assistantId ? assistantModel(engine.store, u.assistantId, engine.runtimes.get(u.assistantId)) : activeModel,
+        wechat: u.wechat,
+        running: u.running,
+        messageCount: u.messageCount,
+        messages7d: msg7dByAssistant[u.assistantId] || 0,
+        tokens7d: Number(tu?.last7dTokens) || 0,
+        tokensTotal: Number(tu?.totalTokens) || 0,
+        lastUsedAt: u.lastUsedAt,
+      };
+    });
+
+  const tokensByUser = adminUsers
+    .filter(u => tokenRowsByAssistant.has(u.assistantId))
+    .map(u => {
+      const tu = tokenRowsByAssistant.get(u.assistantId);
+      return {
+        id: u.id,
+        username: u.username,
+        role: u.role,
+        assistantId: u.assistantId,
+        harness: harnessByAssistant.get(u.assistantId) || 'codex',
+        model: assistantModel(engine.store, u.assistantId, engine.runtimes.get(u.assistantId)),
+        wechat: u.wechat,
+        running: u.running,
+        turns: Number(tu.turns) || 0,
+        inputTokens: Number(tu.inputTokens) || 0,
+        outputTokens: Number(tu.outputTokens) || 0,
+        cachedReadTokens: Number(tu.cachedReadTokens) || 0,
+        cachedWriteTokens: Number(tu.cachedWriteTokens) || 0,
+        thoughtTokens: Number(tu.thoughtTokens) || 0,
+        totalTokens: Number(tu.totalTokens) || 0,
+        todayTokens: Number(tu.todayTokens) || 0,
+        last7dTokens: Number(tu.last7dTokens) || 0,
+        lastUsageAt: tu.lastUsageAt || null,
+      };
+    })
+    .sort((a, b) => b.totalTokens - a.totalTokens || b.last7dTokens - a.last7dTokens)
+    .slice(0, 20);
 
   // 9. Recent failures (sanitized & privacy-safe)
   const failedJobs = db.prepare(
@@ -320,6 +462,15 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
       nodeRssBytes: procMem.rss,
     },
     daily,
+    tokens: {
+      total: tokensTotal,
+      today: tokensToday,
+      last7d: tokens7d,
+      last30d: tokens30d,
+      cacheHitRate,
+      byUser: tokensByUser,
+      byModel: tokensByModel,
+    },
     topUsers,
     recentFailures,
   };

@@ -102,7 +102,12 @@ dialog{width:min(440px,calc(100vw - 32px));max-height:90dvh;overflow:auto;border
 .dash-pill{font-size:10px;font-weight:600;padding:2px 6px;border-radius:5px;text-transform:uppercase;letter-spacing:.3px}
 .dash-pill.harness-agy{background:#e7f4ec;color:#145c3f}
 .dash-pill.harness-codex{background:#efeee8;color:#62655d}
+.dash-pill.model{background:#eef3f1;color:#2f5c49;text-transform:none;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .dash-pill.role{background:#e9edf6;color:#3d5280;text-transform:none}
+.dash-token-row .dash-user-main{flex:1;gap:5px}
+.dash-token-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.dash-model-row{border:1px solid #ece9e2;background:#fcfbf8;border-radius:10px;padding:10px 12px;display:grid;gap:6px;font-size:12px}
+@media(max-width:600px){.dash-token-summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .dash-pill.fail-job{background:#fbecea;color:#a13f32;text-transform:none}
 .dash-pill.fail-outbox{background:#faf2df;color:#8a6219;text-transform:none}
 .dash-fail-row{border:1px solid #f0e6e4;background:#fffafa;border-radius:10px;padding:10px 12px;display:grid;gap:5px}

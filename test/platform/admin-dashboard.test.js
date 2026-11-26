@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fixture, register, create } from './helpers.js';
+import { fixture, register, create, until } from './helpers.js';
 
 test('admin dashboard enforces admin-only access and reports accurate platform metrics', async () => {
   const f = await fixture();
@@ -83,6 +83,110 @@ test('admin dashboard enforces admin-only access and reports accurate platform m
     const asset = await fetch(`${f.base}/dashboard.js`);
     assert.equal(asset.status, 200);
     assert.match(asset.headers.get('content-type') || '', /text\/javascript/);
+  } finally {
+    await f.close();
+  }
+});
+
+test('agy 对话自动记录每轮 token 用量并在管理员看板按用户、模型和日期准确汇总', async () => {
+  const f = await fixture();
+  try {
+    const alice = await register(f, 'alice');
+    const aid = await create(alice, 'Alice助手');
+    const bob = await register(f, 'bob');
+    const bid = await create(bob, 'Bob助手');
+    const admin = f.client();
+    assert.equal((await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' })).status, 200);
+
+    // Pair Alice and mock agy harness returning usage
+    const rAlice = f.app.engine.runtimes.get(aid);
+    rAlice.harness.kind = 'agy';
+    rAlice.harness.model = 'gemini-4-neon-high';
+    const origRun = rAlice.harness.run.bind(rAlice.harness);
+    rAlice.harness.run = async opts => {
+      const res = await origRun(opts);
+      return {
+        ...res,
+        harness: 'agy',
+        model: 'gemini-4-neon-high',
+        usage: {
+          inputTokens: 2000,
+          outputTokens: 300,
+          cachedReadTokens: 6000,
+          cachedWriteTokens: 0,
+          thoughtTokens: 120,
+          totalTokens: 8300,
+        },
+      };
+    };
+    await rAlice.channel.pair({ id: 'wx-alice', userId: 'u-alice' });
+    await alice.request(`/api/assistants/${aid}/messages`, { text: '测试 token 统计' });
+    await until(() => f.fake.runs.length === 1 && !rAlice.draining);
+
+    // Also record a second turn on a different model for Bob & an older turn 10 days ago for Alice
+    const tenDaysAgo = new Date(Date.now() - 10 * 86400000).toISOString();
+    f.app.store.recordTokenUsage(aid, {
+      harness: 'agy',
+      model: 'claude-opus-5-5-high',
+      inputTokens: 1000,
+      outputTokens: 500,
+      cachedReadTokens: 1000,
+      thoughtTokens: 200,
+      totalTokens: 2500,
+      createdAt: tenDaysAgo,
+    });
+    f.app.store.recordTokenUsage(bid, {
+      harness: 'agy',
+      model: 'claude-opus-5-5-high',
+      inputTokens: 4000,
+      outputTokens: 1000,
+      cachedReadTokens: 0,
+      thoughtTokens: 0,
+      totalTokens: 5000,
+    });
+
+    const res = await admin.request('/api/admin/dashboard');
+    assert.equal(res.status, 200);
+    const { tokens, daily, topUsers } = res.data;
+
+    assert.equal(tokens.total.turns, 3);
+    assert.equal(tokens.total.totalTokens, 15800);
+    assert.equal(tokens.total.inputTokens, 7000);
+    assert.equal(tokens.total.outputTokens, 1800);
+    assert.equal(tokens.total.cachedReadTokens, 7000);
+    assert.equal(tokens.total.thoughtTokens, 320);
+    assert.equal(tokens.cacheHitRate, 50); // 7000 / (7000 + 7000)
+
+    assert.equal(tokens.today.totalTokens, 13300); // 8300 + 5000
+    assert.equal(tokens.last7d.totalTokens, 13300);
+    assert.equal(tokens.last30d.totalTokens, 15800);
+
+    // Daily series includes today's tokens
+    assert.equal(daily.at(-1).totalTokens, 13300);
+    assert.equal(daily.at(-1).inputTokens, 6000);
+    assert.equal(daily.at(-1).outputTokens, 1300);
+
+    // Per-user breakdown sorted by totalTokens DESC: Alice (10800) > Bob (5000)
+    assert.equal(tokens.byUser.length, 2);
+    assert.equal(tokens.byUser[0].username, 'alice');
+    assert.equal(tokens.byUser[0].totalTokens, 10800);
+    assert.equal(tokens.byUser[0].todayTokens, 8300);
+    assert.equal(tokens.byUser[0].turns, 2);
+    assert.equal(tokens.byUser[1].username, 'bob');
+    assert.equal(tokens.byUser[1].totalTokens, 5000);
+
+    // Per-model breakdown sorted by totalTokens DESC: gemini-4-neon-high (8300) > claude-opus-5-5-high (7500)
+    assert.equal(tokens.byModel.length, 2);
+    assert.equal(tokens.byModel[0].model, 'gemini-4-neon-high');
+    assert.equal(tokens.byModel[0].totalTokens, 8300);
+    assert.equal(tokens.byModel[1].model, 'claude-opus-5-5-high');
+    assert.equal(tokens.byModel[1].totalTokens, 7500);
+    assert.equal(tokens.byModel[1].turns, 2);
+
+    // topUsers also surfaces tokensTotal
+    const aliceTop = topUsers.find(u => u.username === 'alice');
+    assert.equal(aliceTop.tokensTotal, 10800);
+    assert.equal(aliceTop.tokens7d, 8300);
   } finally {
     await f.close();
   }

@@ -329,9 +329,12 @@ export class Engine extends EventEmitter {
           const message=this.store.updateMessage(item.id,item.text,event.type==='message'?'complete':'streaming');
           this.publish(id,'message',message);sendMessage(item,event.type==='message');
         }});
-        await task;if(run.interrupted||!this.connected(id))throw Object.assign(new Error('微信连接已断开'),{code:'interrupted'});for(const item of run.items.values()){sendMessage(item,true);this.publish(id,'message',this.store.updateMessage(item.id,item.text,'complete'));}
+        const runResult=await task;
+        if(runResult?.usage){try{this.store.recordTokenUsage(id,{jobId:job.id,harness:runResult.harness||r.harness.kind||a.harness||'agy',model:runResult.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r),...runResult.usage});}catch{}}
+        if(run.interrupted||!this.connected(id))throw Object.assign(new Error('微信连接已断开'),{code:'interrupted'});for(const item of run.items.values()){sendMessage(item,true);this.publish(id,'message',this.store.updateMessage(item.id,item.text,'complete'));}
         for(const j of selected)this.store.jobState(j.id,'done');
       }catch(error){
+        if(error?.usage){try{this.store.recordTokenUsage(id,{jobId:job.id,harness:error.harness||r.harness.kind||'agy',model:error.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r),...error.usage});}catch{}}
         const interrupted=run.interrupted||this.closed||error.code==='interrupted';
         for(const item of run.items.values()){sendMessage(item,true);this.publish(id,'message',this.store.updateMessage(item.id,item.text,interrupted?'interrupted':'error'));}
         const requeue=run.superseded&&!run.submitted&&!this.closed&&this.store.assistant(id)?.active;
