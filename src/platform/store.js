@@ -50,6 +50,7 @@ export class PlatformStore {
   audit(actor,action,target) { this.db.prepare('INSERT INTO audit(actor_id,action,target_id,created_at) VALUES(?,?,?,?)').run(actor,action,target,now()); }
   set(key,value) { this.db.prepare('INSERT OR REPLACE INTO settings VALUES(?,?)').run(key,JSON.stringify(value)); }
   get(key) { const row=this.db.prepare('SELECT value FROM settings WHERE key=?').get(key); return row?JSON.parse(row.value):null; }
+  delete(key) { this.db.prepare('DELETE FROM settings WHERE key=?').run(key); }
   assistant(id) { return this.db.prepare('SELECT * FROM assistants WHERE id=?').get(id); }
   owned(id,user,readOnly=false) {
     const a=this.assistant(id);

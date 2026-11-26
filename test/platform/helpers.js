@@ -27,11 +27,12 @@ export function mocks(){
   async close(){}
  }
  class Harness{
-  constructor(options){this.options=options;this.threadId=null;this.pending=null;this.closed=false;harnesses.push(this);}
+  constructor(options){this.options=options;this.model=options.model||null;this.threadId=null;this.pending=null;this.closed=false;harnesses.push(this);}
+  setModel(model){this.model=model;}
   async prepare({threadId,onThread}){this.closed=false;this.threadId=threadId||'thread-'+count++;onThread(this.threadId);await delay(5);}
   async stageAttachment(file,options){const staged=await stageWorkspaceAttachment(join(this.options.dir,'workspace'),file,options);return {path:'/workspace/'+staged.relativePath};}
   async run({text,images=[],onEvent}){
-   runs.push({threadId:this.threadId,text,images,dir:this.options.dir});
+   runs.push({threadId:this.threadId,text,images,dir:this.options.dir,model:this.model});
    let resolve,reject;const held=new Promise((r,j)=>{resolve=r;reject=j;});held.catch(()=>{});this.pending={resolve,reject};
    onEvent({type:'started',turnId:'turn-'+count++});
    onEvent({type:'delta',itemId:'one',delta:'先确认你的问题。\n\n',phase:'commentary'});

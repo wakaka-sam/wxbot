@@ -1,0 +1,275 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { fixture, register, create, until } from './helpers.js';
+import {
+  clearModelCache,
+  parseAgyModelsOutput,
+  parseConfiguredModels,
+  resolveModelChoice,
+} from '../../src/platform/models.js';
+import { AgyClient } from '../../src/agy-client.js';
+import { AgyHarness } from '../../src/platform/adapters/agy.js';
+
+const post = (c, id, text, requestId = randomUUID()) =>
+  c.request(`/api/assistants/${id}/messages`, { text, requestId });
+
+const SAMPLE_MODELS = [
+  { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+  { id: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+  { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
+  { id: 'claude-sonnet-5-5-high', name: 'Claude Sonnet 5.5 (High)' },
+  { id: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
+];
+
+test('解析 agy models 输出与 PLATFORM_MODELS 配置，以及模型名称/编号/模糊匹配', () => {
+  const parsed = parseAgyModelsOutput(
+    'Fetching available models...\n'
+    + 'gemini-4-neon-high\tGemini 4 Neon (High)\n'
+    + 'claude-opus-5-5-high\tClaude Opus 5.5 (High)\n'
+    + 'gemini-4-neon-high\tDuplicate Should Ignore\n'
+  );
+  assert.deepEqual(parsed, [
+    { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+    { id: 'claude-opus-5-5-high', name: 'Claude Opus 5.5 (High)' },
+  ]);
+
+  const configured = parseConfiguredModels('model-a:Model A, model-b=Model B\nmodel-c');
+  assert.deepEqual(configured, [
+    { id: 'model-a', name: 'Model A' },
+    { id: 'model-b', name: 'Model B' },
+    { id: 'model-c', name: 'model-c' },
+  ]);
+
+  assert.equal(resolveModelChoice('claude-opus-5-5-high', SAMPLE_MODELS).id, 'claude-opus-5-5-high');
+  assert.equal(resolveModelChoice('CLAUDE-OPUS-5-5-HIGH', SAMPLE_MODELS).id, 'claude-opus-5-5-high');
+  assert.equal(resolveModelChoice('Claude Sonnet 5.5 (High)', SAMPLE_MODELS).id, 'claude-sonnet-5-5-high');
+  assert.equal(resolveModelChoice('3', SAMPLE_MODELS).id, 'claude-opus-5-5-high');
+  assert.equal(resolveModelChoice('gpt-oss', SAMPLE_MODELS).id, 'gpt-oss-120b-medium');
+  assert.equal(resolveModelChoice('sonnet', SAMPLE_MODELS).id, 'claude-sonnet-5-5-high');
+  assert.throws(() => resolveModelChoice('99', SAMPLE_MODELS), /超出范围/);
+  assert.throws(() => resolveModelChoice('gemini-4-neon', SAMPLE_MODELS), /匹配到多个模型/);
+  assert.throws(() => resolveModelChoice('nonexistent-xyz', SAMPLE_MODELS), /未找到模型/);
+});
+
+test('/modellist 与 /model 切换、跨重启持久化、用户隔离、不打断当前回复且支持恢复默认', async () => {
+  clearModelCache();
+  const prevHarness = process.env.PLATFORM_HARNESS;
+  const prevAgyModel = process.env.PLATFORM_AGY_MODEL;
+  process.env.PLATFORM_HARNESS = 'agy';
+  process.env.PLATFORM_AGY_MODEL = 'gemini-4-neon-high';
+  const f = await fixture();
+  let fetchCount = 0;
+  const attachList = () => {
+    f.app.engine.listModels = async () => {
+      fetchCount++;
+      return SAMPLE_MODELS;
+    };
+  };
+  attachList();
+  try {
+    const alice = await register(f, 'alice');
+    const aid = await create(alice, 'Alice助手');
+    const bob = await register(f, 'bob');
+    const bid = await create(bob, 'Bob助手');
+
+    // /modellist & /models alias work before WeChat pairing
+    const listRes = await post(alice, aid, '/modellist');
+    assert.equal(listRes.status, 202);
+    assert.match(listRes.data.reply.text, /可选模型（共 5 个）/);
+    assert.match(listRes.data.reply.text, /1\. gemini-4-neon-high — Gemini 4 Neon \(High\) \[当前·默认\]/);
+    assert.match(listRes.data.reply.text, /3\. claude-opus-5-5-high — Claude Opus 5\.5 \(High\)/);
+
+    const aliasRes = await post(alice, aid, '/models refresh');
+    assert.equal(aliasRes.status, 202);
+    assert.match(aliasRes.data.reply.text, /可选模型（共 5 个）/);
+    assert.equal(fetchCount, 2);
+
+    // /model with no args shows current default
+    const showDefault = await post(alice, aid, '/model');
+    assert.match(showDefault.data.reply.text, /gemini-4-neon-high/);
+    assert.match(showDefault.data.reply.text, /默认/);
+
+    // Switch Alice by model ID
+    const switchRes = await post(alice, aid, '/model claude-opus-5-5-high');
+    assert.equal(switchRes.status, 202);
+    assert.match(switchRes.data.reply.text, /已切换模型为：claude-opus-5-5-high/);
+    assert.equal(f.app.engine.runtimes.get(aid).harness.model, 'claude-opus-5-5-high');
+    assert.equal(f.app.engine.snapshot(aid).model, 'claude-opus-5-5-high');
+
+    // /settings reflects updated model; Bob remains unaffected
+    assert.match((await post(alice, aid, '/settings')).data.reply.text, /claude-opus-5-5-high/);
+    assert.match((await post(bob, bid, '/settings')).data.reply.text, /gemini-4-neon-high/);
+
+    // Switch by index number while a turn is running does not interrupt current turn
+    const r = f.app.engine.runtimes.get(aid);
+    await r.channel.pair({ id: 'wx-alice', userId: 'u-alice' });
+    r.channel.input('WAIT 第一轮');
+    await until(() => r.harness.pending);
+    const interruptsBefore = f.fake.interrupts.length;
+
+    const midSwitch = await post(alice, aid, '/model 4');
+    assert.match(midSwitch.data.reply.text, /已切换模型为：claude-sonnet-5-5-high/);
+    assert.match(midSwitch.data.reply.text, /当前回复不受影响/);
+    assert.equal(f.fake.interrupts.length, interruptsBefore);
+    assert.equal(f.fake.runs[0].model, 'claude-opus-5-5-high');
+
+    r.harness.pending.resolve();
+    await until(() => !r.draining && !r.delivering);
+
+    // Next turn uses newly selected model
+    await post(alice, aid, '第二轮');
+    await until(() => f.fake.runs.length === 2 && !r.draining);
+    assert.equal(f.fake.runs[1].model, 'claude-sonnet-5-5-high');
+
+    // Persists across restart
+    await f.restart();
+    attachList();
+    assert.equal(f.app.engine.runtimes.get(aid).harness.model, 'claude-sonnet-5-5-high');
+    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /4\. claude-sonnet-5-5-high — Claude Sonnet 5\.5 \(High\) \[当前\]/);
+
+    // Unknown model & invalid args return helpful error without changing model
+    const badRes = await post(alice, aid, '/model does-not-exist');
+    assert.match(badRes.data.reply.text, /命令未执行：未找到模型/);
+    assert.equal(f.app.engine.runtimes.get(aid).harness.model, 'claude-sonnet-5-5-high');
+
+    // Reset to default
+    const resetRes = await post(alice, aid, '/model default');
+    assert.match(resetRes.data.reply.text, /已恢复默认模型：gemini-4-neon-high/);
+    assert.equal(f.app.engine.runtimes.get(aid).harness.model, 'gemini-4-neon-high');
+  } finally {
+    await f.close();
+    if (prevHarness === undefined) delete process.env.PLATFORM_HARNESS;
+    else process.env.PLATFORM_HARNESS = prevHarness;
+    if (prevAgyModel === undefined) delete process.env.PLATFORM_AGY_MODEL;
+    else process.env.PLATFORM_AGY_MODEL = prevAgyModel;
+    clearModelCache();
+  }
+});
+
+test('/model 事务失败回滚且重放幂等，带附件不执行', async () => {
+  clearModelCache();
+  const f = await fixture();
+  f.app.engine.listModels = async () => SAMPLE_MODELS;
+  try {
+    const c = await register(f);
+    const id = await create(c);
+    const r = f.app.engine.runtimes.get(id);
+    await r.channel.pair();
+
+    // Rollback when outbox write fails
+    const original = f.app.store.queueDelivery.bind(f.app.store);
+    f.app.store.queueDelivery = () => { throw new Error('模拟 outbox 故障'); };
+    await assert.rejects(
+      () => f.app.engine.submit(id, '/model claude-opus-5-5-high', 'wechat', 'model-rb'),
+      /outbox/
+    );
+    assert.equal(f.app.store.get(`assistant-model:${id}`), null);
+    assert.equal(r.harness.model, null);
+    assert.equal(f.app.store.transactionDepth, 0);
+
+    // Retry succeeds and duplicate replay is idempotent
+    f.app.store.queueDelivery = original;
+    const first = await f.app.engine.submit(id, '/model claude-opus-5-5-high', 'wechat', 'model-rb');
+    assert.equal(first.duplicate, false);
+    assert.equal(f.app.store.get(`assistant-model:${id}`), 'claude-opus-5-5-high');
+    assert.equal(r.harness.model, 'claude-opus-5-5-high');
+
+    // Attachment on /model does not change model
+    await f.app.engine.submit(id, '/model gpt-oss-120b-medium', 'wechat', 'model-att', [
+      { id: randomUUID(), name: 'a.txt', size: 1, kind: 'file' },
+    ]);
+    assert.equal(f.app.store.get(`assistant-model:${id}`), 'claude-opus-5-5-high');
+    assert.match(f.app.store.messages(id).at(-1).text, /不要携带附件/);
+  } finally {
+    await f.close();
+    clearModelCache();
+  }
+});
+
+test('AgyClient 与 AgyHarness 在线切换模型（A -> B -> A）调用 session/set_model 并更新 settings.json', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wxbot-agy-model-switch-'));
+  const setModelCalls = [];
+  const fakeAcp = `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", line => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === "initialize") return send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+  if (m.method === "session/new") return send({ jsonrpc: "2.0", id: m.id, result: {
+    sessionId: "s1",
+    models: {
+      currentModelId: "gemini-4-neon-high",
+      availableModels: [
+        { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+        { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+      ],
+    },
+  } });
+  if (m.method === "session/set_model") {
+    return send({ jsonrpc: "2.0", id: m.id, result: { echoed: m.params.modelId } });
+  }
+});
+`;
+  const client = new AgyClient({ command: process.execPath, args: ['-e', fakeAcp] });
+  try {
+    await client.initialize();
+    const sess = await client.newSession({ cwd: '/workspace', model: 'gemini-4-neon-high' });
+    assert.equal(sess.appliedModel, 'gemini-4-neon-high');
+
+    const origRequest = client.request.bind(client);
+    client.request = async (method, params, opts) => {
+      if (method === 'session/set_model') setModelCalls.push(params.modelId);
+      return origRequest(method, params, opts);
+    };
+
+    // Switch A -> B
+    const appliedB = await client.applyModel(sess.sessionId, 'claude-opus-5-5-high', sess.models);
+    assert.equal(appliedB, 'claude-opus-5-5-high');
+    assert.equal(sess.models.currentModelId, 'claude-opus-5-5-high');
+    // Switch B -> A (must still emit session/set_model!)
+    const appliedA = await client.applyModel(sess.sessionId, 'gemini-4-neon-high', sess.models);
+    assert.equal(appliedA, 'gemini-4-neon-high');
+    assert.deepEqual(setModelCalls, ['claude-opus-5-5-high', 'gemini-4-neon-high']);
+
+    // AgyHarness live prepare() applies changed model without closing client
+    const authFile = join(dir, 'auth.json');
+    await writeFile(authFile, JSON.stringify({
+      token: { access_token: 'tok', expiry: '2099-01-01T00:00:00Z', refresh_token: 'ref' },
+      id_token_email: 'u@example.com',
+    }));
+    const h = new AgyHarness({ dir, authFile, model: 'gemini-4-neon-high', isolated: true });
+    h.client = client;
+    h.threadId = sess.sessionId;
+    h.appliedModel = 'gemini-4-neon-high';
+    h.modelsInfo = sess.models;
+    // Sync auth version once by running prepare with same model
+    h.prepareScheduleTools = async () => {};
+    h.authVersion = await (await import('../../src/platform/adapters/agy-auth.js')).syncAgyAuth(
+      authFile,
+      join(dir, 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+    ).catch(async () => {
+      await import('node:fs/promises').then(fs => fs.mkdir(join(dir, 'home', '.gemini', 'antigravity-cli'), { recursive: true }));
+      return (await import('../../src/platform/adapters/agy-auth.js')).syncAgyAuth(
+        authFile,
+        join(dir, 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+      );
+    });
+    h.setModel('claude-opus-5-5-high');
+    await h.prepare({ threadId: sess.sessionId, onThread: () => {} });
+    assert.equal(h.appliedModel, 'claude-opus-5-5-high');
+    assert.equal(h.client, client);
+    assert.deepEqual(setModelCalls, ['claude-opus-5-5-high', 'gemini-4-neon-high', 'claude-opus-5-5-high']);
+    const savedSettings = JSON.parse(await readFile(join(dir, 'home', '.gemini', 'antigravity-cli', 'settings.json'), 'utf8'));
+    assert.equal(savedSettings.model, 'claude-opus-5-5-high');
+    h.clearIdleTimer();
+  } finally {
+    await client.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

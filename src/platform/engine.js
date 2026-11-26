@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { AppError } from './store.js';
 import { parseCommand,submitCommand } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
+import {submitModelCommand,assistantModel,savedAssistantModel} from './models.js';
 import {notificationPreferences,isQuiet,notificationKind,buildDigests} from './notification-preferences.js';
 import {Organizer} from './organizer.js';
 import { Schedules } from './schedules.js';
@@ -39,8 +40,8 @@ function buildMigratedHistory(messages,excludeIds,maxBytes=24576){
   return '以下是该助手切换到新执行器前的近期历史对话记录（仅作上下文衔接参考，以用户最新输入和 /workspace 记忆文件为准）：\n'+kept.join('\n')+'\n\n';
 }
 export class Engine extends EventEmitter {
-  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload}={}){
-    super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);
+  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels}={}){
+    super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);
   }
   publish(id,type,data){this.emit('event',{assistantId:id,type,data});}
   async init(){await migrateSingleAssistant(this.store,this.dir);this.store.recover();this.schedules.settle();for(const a of this.store.assistants()){const r=await this.runtime(a);if(a.active){await r.channel.start();this.reconcile(a.id,r);this.wake(a.id);this.deliver(a.id);}}this.tickSchedules();this.scheduleTimer=setInterval(()=>this.tickSchedules(),10000);this.scheduleTimer.unref();}
@@ -100,7 +101,8 @@ export class Engine extends EventEmitter {
           this.store.set(key,a.id);this.store.set(`assistant-binding:${a.id}`,{id:account.id,userId:account.userId});
         });
       }});
-      const r={channel,harness:this.harnessFactory({dir:join(dir,'harness'),userId:a.user_id}),draining:null,delivering:null,active:null,command:Promise.resolve(),stateStamp:'',lastPhase:null,connectionStop:null};
+      const savedModel=savedAssistantModel(this.store,a.id);
+      const r={channel,harness:this.harnessFactory({dir:join(dir,'harness'),userId:a.user_id,...(savedModel?{model:savedModel}:{})}),draining:null,delivering:null,active:null,command:Promise.resolve(),stateStamp:'',lastPhase:null,connectionStop:null};
       this.runtimes.set(a.id,r);
       channel.on('input',input=>{try{Promise.resolve(this.submit(a.id,input.text,'wechat',input.id,input.attachments)).catch(error=>this.publish(a.id,'error',{message:error.message}));}catch(error){this.publish(a.id,'error',{message:error.message});}});
       channel.on('state',state=>{
@@ -123,7 +125,7 @@ export class Engine extends EventEmitter {
     r.connectionStop=stopping.finally(()=>{r.connectionStop=null;if(!this.closed&&this.connected(id))this.wake(id);});
     return r.connectionStop;
   }
-  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id);return {...a,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
+  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id);return {...a,model:assistantModel(this.store,id,r),active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
   list(userId){return this.store.assistants(userId).map(a=>{const s=this.snapshot(a.id);return {...s,connection:{...s.connection,qr:undefined}};});}
   adminUsers(){
     const assistants=new Map(this.store.assistants().map(a=>[a.user_id,a]));
@@ -158,7 +160,10 @@ export class Engine extends EventEmitter {
     this.requireActive(id);attachments=source==='wechat'?normalizeAttachments(attachments):this.uploads?.resolve(id,attachments)||[];
     if(typeof text!=='string'||(!text.trim()&&!attachments.length)||text.length>20000)throw new AppError(400,'消息须为 1–20000 个字符');
     if(typeof key!=='string'||key.length>500)throw new AppError(400,'请求标识无效');
-    const command=parseCommand(text);if(command)return (command.name==='memory'?submitMemoryCommand:submitCommand)(this,id,text.trim(),source,key,command,attachments);
+    const command=parseCommand(text);if(command){
+      const handler=command.name==='memory'?submitMemoryCommand:['model','modellist'].includes(command.name)?submitModelCommand:submitCommand;
+      return handler(this,id,text.trim(),source,key,command,attachments);
+    }
     if(source==='web')this.requireConnected(id);
     if(text.trimStart().startsWith('//'))text=text.trimStart().slice(1);
     const messageId=randomUUID();

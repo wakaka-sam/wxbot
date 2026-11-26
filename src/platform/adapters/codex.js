@@ -39,14 +39,15 @@ export const INSTRUCTIONS=`你是用户创建的私人助手。网页与微信�
 // Events only contain public assistant content: delta/message/started. Never reasoning/tool stdout.
 export class CodexHarness {
   constructor({dir,userId,model=process.env.PLATFORM_MODEL||'gpt-6.1-sol',command=process.env.PLATFORM_CODEX_BIN||'/usr/bin/codex',authFile=process.env.PLATFORM_CODEX_AUTH||'/root/.codex/auth.json',authSource=process.env.PLATFORM_CODEX_AUTH_SOURCE,isolated=true}){
-    Object.assign(this,{kind:'codex',dir,userId,model,command,authFile,authSource,isolated});this.client=null;this.threadId=null;this.interrupted=false;
+    Object.assign(this,{kind:'codex',dir,userId,model,command,authFile,authSource,isolated});this.client=null;this.threadId=null;this.appliedModel=null;this.interrupted=false;
   }
+  setModel(model){if(model)this.model=model;}
   async prepare({threadId,onThread}){
     if(!this.isolated)throw new Error('启用工具的执行器必须使用隔离环境');
     const home=join(this.dir,'home'),workspace=join(this.dir,'workspace');
     await mkdir(join(home,'.codex'),{recursive:true,mode:0o700});await mkdir(workspace,{recursive:true,mode:0o700});
     const authVersion=await syncCodexAuth(this.authFile,join(home,'.codex','auth.json'),{sourceFile:this.authSource});
-    if(this.client&&!this.client.dead&&this.threadId===threadId&&this.authVersion===authVersion){await this.prepareScheduleTools(home);return;}
+    if(this.client&&!this.client.dead&&this.threadId===threadId&&this.authVersion===authVersion&&this.appliedModel===this.model){await this.prepareScheduleTools(home);return;}
     await this.close();
     // A closing CLI may have persisted a refresh; reconcile once more before spawn.
     this.authVersion=await syncCodexAuth(this.authFile,join(home,'.codex','auth.json'),{sourceFile:this.authSource});
@@ -79,7 +80,7 @@ export class CodexHarness {
     this.client=new CodexClient({command,args,cwd,env,...RUNTIME_LIMITS});await this.client.initialize();
     const params={cwd:this.cwd,model:this.model,approvalPolicy:'never',config:{default_permissions:'assistant'},developerInstructions:INSTRUCTIONS+'\n'+SEND_INSTRUCTIONS+'\n'+SCHEDULE_INSTRUCTIONS};
     const result=threadId?await this.client.request('thread/resume',{...params,threadId,excludeTurns:true}):await this.client.request('thread/start',{...params,ephemeral:false});
-    this.threadId=result.thread?.id||threadId;if(!this.threadId)throw new Error('Codex 未返回会话 ID');onThread(this.threadId);
+    this.threadId=result.thread?.id||threadId;if(!this.threadId)throw new Error('Codex 未返回会话 ID');this.appliedModel=this.model;onThread(this.threadId);
   }
   async prepareScheduleTools(home){try{await installScheduleTools(home);await installOrganizerTools(home);}catch{throw new Error('任务和资料管理工具安装或自检失败，已停止本轮；请联系管理员检查工具目录');}}
   async stageAttachment(attachment,options){
@@ -134,7 +135,7 @@ export class CodexHarness {
   async interrupt(){this.interrupted=true;await this.client?.interrupt();}
   async close(){
     this.interrupted=true;
-    const client=this.client,scope=this.scope;this.client=null;this.scope=null;
+    const client=this.client,scope=this.scope;this.client=null;this.scope=null;this.appliedModel=null;
     const closing=client?.close();
     if(scope)await exec('/usr/bin/systemctl',['stop',scope],{timeout:10000}).catch(()=>{});
     await closing;

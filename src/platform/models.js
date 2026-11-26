@@ -1,0 +1,317 @@
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
+import { AppError } from './store.js';
+import { CodexClient } from '../codex-client.js';
+import { submitCommand } from './commands.js';
+
+const exec = promisify(execFile);
+const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+const modelCache = new Map(); // kind -> { models, fetchedAt }
+const inFlight = new Map(); // kind -> Promise<Array<{id, name}>>
+
+export function clearModelCache() {
+  modelCache.clear();
+  inFlight.clear();
+}
+
+export function harnessKindFor(runtime) {
+  if (runtime?.harness?.kind) return runtime.harness.kind;
+  return process.env.PLATFORM_HARNESS === 'agy' ? 'agy' : 'codex';
+}
+
+export function defaultModel(kind) {
+  return kind === 'agy'
+    ? (process.env.PLATFORM_AGY_MODEL || 'gemini-4-neon-high')
+    : (process.env.PLATFORM_MODEL || 'gpt-6.1-sol');
+}
+
+export function savedAssistantModel(store, id) {
+  const value = store.get(`assistant-model:${id}`);
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+export function assistantModel(store, id, runtime) {
+  return savedAssistantModel(store, id) || runtime?.harness?.model || defaultModel(harnessKindFor(runtime));
+}
+
+export function normalizeModelList(items) {
+  const list = [];
+  const seen = new Set();
+  for (const item of items || []) {
+    if (!item) continue;
+    const id = typeof item === 'string'
+      ? item.trim()
+      : String(item.id || item.modelId || item.model || '').trim();
+    if (!id || seen.has(id.toLowerCase())) continue;
+    seen.add(id.toLowerCase());
+    const name = typeof item === 'string'
+      ? id
+      : String(item.name || item.displayName || id).trim() || id;
+    list.push({ id, name });
+  }
+  return list;
+}
+
+export function parseConfiguredModels(raw) {
+  if (!raw || !String(raw).trim()) return [];
+  const items = [];
+  for (const part of String(raw).split(/[\n,]+/)) {
+    const entry = part.trim();
+    if (!entry) continue;
+    const sep = entry.search(/[:=]/);
+    if (sep > 0) {
+      items.push({ id: entry.slice(0, sep).trim(), name: entry.slice(sep + 1).trim() });
+    } else {
+      items.push({ id: entry, name: entry });
+    }
+  }
+  return normalizeModelList(items);
+}
+
+export function parseAgyModelsOutput(output) {
+  const items = [];
+  for (const raw of String(output || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || !line.includes('\t')) continue;
+    const [idPart, ...rest] = line.split('\t');
+    const id = idPart.trim();
+    if (!id || /\s/.test(id)) continue;
+    const name = rest.join(' ').trim() || id;
+    items.push({ id, name });
+  }
+  return normalizeModelList(items);
+}
+
+function deriveAgyHome(authFile) {
+  if (!authFile) return null;
+  const suffix = join('.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+  if (authFile.endsWith(suffix)) {
+    const root = authFile.slice(0, -suffix.length).replace(/\/+$/, '');
+    return root || '/';
+  }
+  return null;
+}
+
+async function fetchAgyModels(runtime) {
+  const bin = runtime?.harness?.command || process.env.PLATFORM_AGY_BIN || '/root/.local/bin/agy';
+  const authFile = runtime?.harness?.authFile || process.env.PLATFORM_AGY_AUTH || '/root/.gemini/antigravity-cli/antigravity-oauth-token';
+  const derivedHome = deriveAgyHome(authFile);
+  const env = {
+    ...process.env,
+    ...(derivedHome ? { HOME: derivedHome } : {}),
+    ...(process.env.PLATFORM_AGY_GOMEMLIMIT ? { GOMEMLIMIT: process.env.PLATFORM_AGY_GOMEMLIMIT } : {}),
+    ...(process.env.PLATFORM_AGY_GOGC ? { GOGC: process.env.PLATFORM_AGY_GOGC } : {}),
+  };
+  try {
+    const { stdout } = await exec(bin, ['models'], { timeout: 15000, maxBuffer: 1024 * 1024, env });
+    const parsed = parseAgyModelsOutput(stdout);
+    if (parsed.length) return parsed;
+  } catch (error) {
+    const fromSession = normalizeModelList(runtime?.harness?.modelsInfo?.availableModels);
+    if (fromSession.length) return fromSession;
+    throw new AppError(503, `暂时无法获取模型列表，请稍后重试（${error.code === 'ENOENT' ? '未找到执行器' : '查询超时或失败'}）`);
+  }
+  const fromSession = normalizeModelList(runtime?.harness?.modelsInfo?.availableModels);
+  if (fromSession.length) return fromSession;
+  throw new AppError(503, '未获取到可用模型列表，请稍后重试。');
+}
+
+async function fetchCodexModels(runtime) {
+  const liveClient = runtime?.harness?.kind === 'codex' && runtime.harness.client && !runtime.harness.client.dead
+    ? runtime.harness.client
+    : null;
+  if (liveClient) {
+    const result = await liveClient.request('model/list', { includeHidden: false });
+    const parsed = normalizeModelList((result?.data || []).filter(m => !m.hidden));
+    if (parsed.length) return parsed;
+  }
+  const command = runtime?.harness?.command || process.env.PLATFORM_CODEX_BIN || '/usr/bin/codex';
+  const authFile = runtime?.harness?.authFile || process.env.PLATFORM_CODEX_AUTH || '/root/.codex/auth.json';
+  const codexHome = existsSync(authFile) ? dirname(authFile) : '/root/.codex';
+  const client = new CodexClient({
+    command,
+    requestTimeout: 15000,
+    env: { ...process.env, CODEX_HOME: codexHome },
+  });
+  try {
+    await client.initialize();
+    const result = await client.request('model/list', { includeHidden: false });
+    const parsed = normalizeModelList((result?.data || []).filter(m => !m.hidden));
+    if (parsed.length) return parsed;
+    throw new AppError(503, '未获取到可用模型列表，请稍后重试。');
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    throw new AppError(503, '暂时无法获取模型列表，请稍后重试。');
+  } finally {
+    await client.close().catch(() => {});
+  }
+}
+
+export async function listHarnessModels(engine, id, { forceRefresh = false } = {}) {
+  const runtime = engine.runtimes.get(id);
+  const kind = harnessKindFor(runtime);
+  if (typeof engine.listModels === 'function') {
+    const list = normalizeModelList(await engine.listModels({ assistantId: id, harnessKind: kind, runtime, forceRefresh }));
+    if (list.length) return list;
+    throw new AppError(503, '当前没有可用模型。');
+  }
+  if (typeof runtime?.harness?.listModels === 'function') {
+    const list = normalizeModelList(await runtime.harness.listModels({ forceRefresh }));
+    if (list.length) return list;
+    throw new AppError(503, '当前没有可用模型。');
+  }
+  const configured = parseConfiguredModels(process.env.PLATFORM_MODELS);
+  if (configured.length) return configured;
+
+  const cached = modelCache.get(kind);
+  if (!forceRefresh && cached && Date.now() - cached.fetchedAt < MODEL_CACHE_TTL_MS) {
+    return cached.models;
+  }
+  if (!forceRefresh && inFlight.has(kind)) {
+    return inFlight.get(kind);
+  }
+  const fetcher = (async () => {
+    try {
+      const models = kind === 'agy' ? await fetchAgyModels(runtime) : await fetchCodexModels(runtime);
+      modelCache.set(kind, { models, fetchedAt: Date.now() });
+      return models;
+    } catch (error) {
+      if (cached?.models?.length) return cached.models;
+      throw error;
+    }
+  })();
+  inFlight.set(kind, fetcher);
+  try {
+    return await fetcher;
+  } finally {
+    if (inFlight.get(kind) === fetcher) inFlight.delete(kind);
+  }
+}
+
+function shortQuery(value, max = 40) {
+  const cleaned = String(value || '').replace(/[\x00-\x1f\x7f]/g, ' ');
+  return cleaned.length > max ? cleaned.slice(0, max) + '…' : cleaned;
+}
+
+export function resolveModelChoice(query, models) {
+  const raw = String(query || '').trim();
+  if (!raw || raw.length > 120 || /[\x00-\x1f\x7f]/.test(raw)) {
+    throw new AppError(400, '模型名称无效。请发送 /modellist 查看可用模型列表。');
+  }
+  const needle = raw.toLowerCase();
+  const exactId = models.find(m => m.id.toLowerCase() === needle);
+  if (exactId) return exactId;
+  const exactName = models.find(m => m.name.toLowerCase() === needle);
+  if (exactName) return exactName;
+
+  if (/^[1-9]\d*$/.test(raw)) {
+    const idx = Number(raw);
+    if (!Number.isSafeInteger(idx) || idx < 1 || idx > models.length) {
+      throw new AppError(400, `模型编号超出范围（1–${models.length}），请发送 /modellist 查看。`);
+    }
+    return models[idx - 1];
+  }
+
+  const prefix = models.filter(m => m.id.toLowerCase().startsWith(needle));
+  if (prefix.length === 1) return prefix[0];
+  if (prefix.length > 1) {
+    const preview = prefix.slice(0, 8).map(m => m.id).join('、') + (prefix.length > 8 ? ' 等' : '');
+    throw new AppError(400, `匹配到多个模型，请输入更完整的模型 ID 或编号：${preview}`);
+  }
+
+  const partial = models.filter(m => m.id.toLowerCase().includes(needle) || m.name.toLowerCase().includes(needle));
+  if (partial.length === 1) return partial[0];
+  if (partial.length > 1) {
+    const preview = partial.slice(0, 8).map(m => m.id).join('、') + (partial.length > 8 ? ' 等' : '');
+    throw new AppError(400, `匹配到多个模型，请输入更完整的模型 ID 或编号：${preview}`);
+  }
+
+  throw new AppError(400, `未找到模型「${shortQuery(raw)}」。请发送 /modellist 查看可用模型列表。`);
+}
+
+function formatModelLabel(model) {
+  return model.name && model.name !== model.id ? `${model.id} — ${model.name}` : model.id;
+}
+
+export function formatModelList(models, { current, defaultModelId }) {
+  const currentLower = String(current || '').toLowerCase();
+  const defaultLower = String(defaultModelId || '').toLowerCase();
+  const lines = models.map((m, i) => {
+    const idLower = m.id.toLowerCase();
+    const isCurrent = idLower === currentLower;
+    const isDefault = idLower === defaultLower;
+    const tag = isCurrent && isDefault ? ' [当前·默认]' : isCurrent ? ' [当前]' : isDefault ? ' [默认]' : '';
+    return `${i + 1}. ${formatModelLabel(m)}${tag}`;
+  });
+  const header = `可选模型（共 ${models.length} 个）\n当前模型：${current}${currentLower === defaultLower ? '（默认）' : `（自定义，默认：${defaultModelId}）`}`;
+  const footer = '切换：/model 模型ID 或 /model 编号（如 /model 1）；/model default 恢复默认。';
+  return `${header}\n${lines.join('\n')}\n${footer}`;
+}
+
+function applyRuntimeModel(runtime, modelId) {
+  if (!runtime?.harness) return;
+  if (typeof runtime.harness.setModel === 'function') runtime.harness.setModel(modelId);
+  else runtime.harness.model = modelId;
+}
+
+export function submitModelCommand(engine, id, text, source, key, command, attachments) {
+  return engine.lock(`model-command:${id}`, async () => {
+    const store = engine.store;
+    const sourceKey = `${source}:${key}`;
+    if (attachments.length || store.db.prepare('SELECT id FROM messages WHERE assistant_id=? AND source_key=?').get(id, sourceKey)) {
+      return submitCommand(engine, id, text, source, key, command, attachments);
+    }
+    const runtime = engine.runtimes.get(id);
+    const kind = harnessKindFor(runtime);
+    const def = defaultModel(kind);
+    const current = assistantModel(store, id, runtime);
+    const isCustom = Boolean(savedAssistantModel(store, id));
+    let outcome;
+    try {
+      if (command.name === 'modellist') {
+        const arg = command.args.trim().toLowerCase();
+        if (arg && arg !== 'refresh' && arg !== '刷新') {
+          throw new AppError(400, '用法：/modellist 或 /modellist refresh');
+        }
+        const models = await listHarnessModels(engine, id, { forceRefresh: Boolean(arg) });
+        outcome = { text: formatModelList(models, { current, defaultModelId: def }) };
+      } else {
+        const arg = command.args.trim();
+        if (!arg) {
+          const cached = modelCache.get(kind)?.models || [];
+          const info = cached.find(m => m.id.toLowerCase() === current.toLowerCase());
+          const label = info ? formatModelLabel(info) : current;
+          outcome = {
+            text: `当前模型：${label}${isCustom ? `（自定义，默认：${def}）` : '（默认）'}\n用法：/model <模型ID或编号> 切换模型；/model default 恢复默认；/modellist 查看全部可选模型。`,
+          };
+        } else if (/^(default|reset|默认)$/i.test(arg)) {
+          const alreadyDefault = !isCustom && current.toLowerCase() === def.toLowerCase();
+          outcome = {
+            text: alreadyDefault
+              ? `当前已在使用默认模型：${def}。`
+              : `已恢复默认模型：${def}。\n${runtime?.active ? '当前回复不受影响，新模型将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
+            mutate: () => store.delete(`assistant-model:${id}`),
+            afterCommit: () => applyRuntimeModel(engine.runtimes.get(id), def),
+          };
+        } else {
+          const models = await listHarnessModels(engine, id);
+          const chosen = resolveModelChoice(arg, models);
+          const alreadySame = current.toLowerCase() === chosen.id.toLowerCase() && isCustom;
+          outcome = {
+            text: alreadySame
+              ? `当前已在使用模型：${formatModelLabel(chosen)}。`
+              : `已切换模型为：${formatModelLabel(chosen)}。\n${runtime?.active ? '当前回复不受影响，新模型将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
+            mutate: () => store.set(`assistant-model:${id}`, chosen.id),
+            afterCommit: () => applyRuntimeModel(engine.runtimes.get(id), chosen.id),
+          };
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof AppError)) throw error;
+      outcome = { text: `命令未执行：${error.message}`, error: true };
+    }
+    return submitCommand(engine, id, text, source, key, command, attachments, outcome);
+  });
+}

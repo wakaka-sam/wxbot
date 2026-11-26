@@ -82,13 +82,15 @@ export class AgyClient {
   }
 
   async applyModel(sessionId, model, modelsInfo) {
-    if (!model) return;
+    if (!model) return modelsInfo?.currentModelId || null;
     const available = modelsInfo?.availableModels || [];
     const needle = String(model).trim().toLowerCase();
     const matched = available.find(m => m.modelId?.toLowerCase() === needle || m.name?.toLowerCase() === needle);
     const targetId = matched?.modelId || model;
-    if (modelsInfo?.currentModelId === targetId) return;
+    if (modelsInfo?.currentModelId === targetId) return targetId;
     await this.request('session/set_model', { sessionId, modelId: targetId });
+    if (modelsInfo) modelsInfo.currentModelId = targetId;
+    return targetId;
   }
 
   async newSession({ cwd, systemPrompt, model }) {
@@ -100,8 +102,8 @@ export class AgyClient {
     const result = await this.request('session/new', params);
     const sessionId = result?.sessionId;
     if (!sessionId) throw new Error('Agy 未返回会话 ID');
-    await this.applyModel(sessionId, model, result.models);
-    return { sessionId, models: result.models };
+    const appliedModel = await this.applyModel(sessionId, model, result.models);
+    return { sessionId, models: result.models, appliedModel };
   }
 
   async resumeSession({ sessionId, cwd, systemPrompt, model }) {
@@ -113,8 +115,8 @@ export class AgyClient {
     };
     const result = await this.request('session/resume', params);
     const resolvedId = result?.sessionId || sessionId;
-    await this.applyModel(resolvedId, model, result.models);
-    return { sessionId: resolvedId, models: result.models };
+    const appliedModel = await this.applyModel(resolvedId, model, result.models);
+    return { sessionId: resolvedId, models: result.models, appliedModel };
   }
 
   flushCurrentItem(active, phase) {

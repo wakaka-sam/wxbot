@@ -76,10 +76,16 @@ export class AgyHarness {
     });
     this.client = null;
     this.threadId = null;
+    this.appliedModel = null;
+    this.modelsInfo = null;
     this.interrupted = false;
     this.running = false;
     this.idleTimer = null;
     this.scope = null;
+  }
+
+  setModel(model) {
+    if (model) this.model = model;
   }
 
   clearIdleTimer() {
@@ -121,6 +127,15 @@ export class AgyHarness {
     const targetAuth = join(agyDir, 'antigravity-oauth-token');
     const authVersion = await syncAgyAuth(this.authFile, targetAuth, { sourceFile: this.authSource });
     if (this.client && !this.client.dead && this.threadId === threadId && this.authVersion === authVersion) {
+      if (this.appliedModel !== this.model) {
+        await writeFile(
+          join(agyDir, 'settings.json'),
+          JSON.stringify({ trustedWorkspaces: ['/workspace'], model: this.model }, null, 2) + '\n',
+          { mode: 0o600 }
+        );
+        const applied = await this.client.applyModel(this.threadId, this.model, this.modelsInfo);
+        this.appliedModel = applied || this.model;
+      }
       await this.prepareScheduleTools(home);
       this.scheduleIdleClose();
       return;
@@ -227,6 +242,8 @@ export class AgyHarness {
       session = await this.client.newSession({ cwd: this.cwd, systemPrompt, model: this.model });
     }
     this.threadId = session.sessionId;
+    this.modelsInfo = session.models || null;
+    this.appliedModel = session.appliedModel || this.model;
     if (!this.threadId) throw new Error('Agy 未返回会话 ID');
     onThread(this.threadId);
     this.scheduleIdleClose();
@@ -359,6 +376,8 @@ export class AgyHarness {
     const client = this.client, scope = this.scope;
     this.client = null;
     this.scope = null;
+    this.appliedModel = null;
+    this.modelsInfo = null;
     const closing = client?.close();
     if (scope) await exec('/usr/bin/systemctl', ['stop', scope], { timeout: 10000 }).catch(() => {});
     await closing;
