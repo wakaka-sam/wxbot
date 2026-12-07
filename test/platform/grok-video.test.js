@@ -98,17 +98,26 @@ test('Grok 视频 API 模式：经 GROK_MODELS_BASE_URL 提交、轮询、下载
    if(u==='https://sub2api.example.test/v1/videos/generations'){
     if(calls.at(-1).body.prompt==='bad-prompt')return new Response(JSON.stringify({error:{message:'blocked sk-secret1234567890'}}),{status:400});
     if(calls.at(-1).body.prompt==='upstream-fail')return new Response(JSON.stringify({request_id:'req-fail-1'}),{status:200});
+    if(calls.at(-1).body.prompt==='external-cdn')return new Response(JSON.stringify({request_id:'req-cdn-1'}),{status:200});
     return new Response(JSON.stringify({request_id:'req-ok-1'}),{status:200});
    }
    if(u==='https://sub2api.example.test/v1/videos/req-ok-1'){
     polls++;
     if(polls===1)return new Response(JSON.stringify({status:'pending'}),{status:200});
+    return new Response(JSON.stringify({status:'done',video:{url:'/v1/videos/req-ok-1/content'}}),{status:200});
+   }
+   if(u==='https://sub2api.example.test/v1/videos/req-ok-1/content'){
+    assert.equal(opts.headers.Authorization,'Bearer xai-test-key');
+    return new Response(MP4,{status:200,headers:{'Content-Type':'video/mp4'}});
+   }
+   if(u==='https://sub2api.example.test/v1/videos/req-cdn-1'){
     return new Response(JSON.stringify({status:'done',video:{url:'https://cdn.example.test/out.mp4'}}),{status:200});
    }
    if(u==='https://sub2api.example.test/v1/videos/req-fail-1'){
     return new Response(JSON.stringify({status:'failed',error:{message:'Invalid PNG image sk-leak999999999'}}),{status:200});
    }
    if(u==='https://cdn.example.test/out.mp4'){
+    assert.equal(opts.headers?.Authorization,undefined);
     return new Response(MP4,{status:200,headers:{'Content-Type':'video/mp4'}});
    }
    throw new Error('unexpected url: '+u);
@@ -142,5 +151,10 @@ test('Grok 视频 API 模式：经 GROK_MODELS_BASE_URL 提交、轮询、下载
   await jobs.request(req3);await until(()=>!jobs.running.size);
   const failed2=await jobs.request({action:'status',jobId:req3.jobId});
   assert.equal(failed2.status,'failed');assert.match(failed2.error,/HTTP 400/);assert.doesNotMatch(failed2.error,/sk-secret/);
+
+  // 4. External CDN download must not forward API key
+  const req4={action:'generate',jobId:randomUUID(),prompt:'external-cdn',duration:6,resolution:'480p'};
+  await jobs.request(req4);await until(()=>!jobs.running.size);
+  assert.equal((await jobs.request({action:'status',jobId:req4.jobId})).status,'complete');
  }finally{await jobs?.close();await rm(dir,{recursive:true,force:true});}
 });

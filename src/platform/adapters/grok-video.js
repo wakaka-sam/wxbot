@@ -68,9 +68,14 @@ function summarizeHttpError(status, rawText, prefix = 'Grok 视频服务返回')
   return clean ? `${prefix} HTTP ${status}（${clean}）` : `${prefix} HTTP ${status}`;
 }
 
-async function fetchVideoBytes(urlString, { fetchImpl, baseUrl, signal, timeoutMs }) {
+async function fetchVideoBytes(urlString, { fetchImpl, baseUrl, apiKey, signal, timeoutMs }) {
   const baseOrigin = baseUrl ? new URL(baseUrl).origin : null;
-  let currentUrl = new URL(urlString);
+  let currentUrl;
+  try {
+    currentUrl = baseOrigin ? new URL(urlString, baseOrigin) : new URL(urlString);
+  } catch {
+    throw Object.assign(new Error('invalid video url'), { uncertain: true, safeMessage: '上游返回的视频地址格式无效' });
+  }
   let response;
   for (let hop = 0; hop < 4; hop++) {
     const allowedProtocol = currentUrl.protocol === 'https:' || (currentUrl.protocol === 'http:' && currentUrl.origin === baseOrigin);
@@ -80,7 +85,12 @@ async function fetchVideoBytes(urlString, { fetchImpl, baseUrl, signal, timeoutM
     const reqSignal = signal
       ? AbortSignal.any([signal, AbortSignal.timeout(Math.min(timeoutMs, 120000))])
       : AbortSignal.timeout(Math.min(timeoutMs, 120000));
-    response = await fetchImpl(currentUrl, { method: 'GET', redirect: 'manual', signal: reqSignal });
+    const headers = { 'User-Agent': 'wxbot-video/1.0' };
+    // Only send API credentials back to the configured API origin, never to external CDNs.
+    if (apiKey && baseOrigin && currentUrl.origin === baseOrigin) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+    response = await fetchImpl(currentUrl, { method: 'GET', redirect: 'manual', signal: reqSignal, headers });
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const loc = response.headers.get('location');
       await response.body?.cancel().catch(() => {});
@@ -180,7 +190,7 @@ export async function runGrokVideoApi({
 
   const directUrl = created?.video?.url || created?.url || created?.data?.[0]?.url;
   if (typeof directUrl === 'string' && directUrl.trim()) {
-    return fetchVideoBytes(directUrl.trim(), { fetchImpl, baseUrl: apiConfig.baseUrl, signal, timeoutMs: Math.max(10000, deadline - Date.now()) });
+    return fetchVideoBytes(directUrl.trim(), { fetchImpl, baseUrl: apiConfig.baseUrl, apiKey: apiConfig.apiKey, signal, timeoutMs: Math.max(10000, deadline - Date.now()) });
   }
 
   const requestId = created?.request_id || created?.id;
@@ -268,6 +278,7 @@ export async function runGrokVideoApi({
       return fetchVideoBytes(String(videoUrl).trim(), {
         fetchImpl,
         baseUrl: apiConfig.baseUrl,
+        apiKey: apiConfig.apiKey,
         signal,
         timeoutMs: Math.max(15000, deadline - Date.now()),
       });
