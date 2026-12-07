@@ -1,8 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fixture, register, create, until } from './helpers.js';
 import { updateNotifications } from '../../src/platform/notification-preferences.js';
+import { WechatChannel } from '../../src/platform/adapters/wechat.js';
+import { PlatformStore } from '../../src/platform/store.js';
+import { Engine } from '../../src/platform/engine.js';
+
+const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aTfoAAAAASUVORK5CYII=', 'base64');
 
 test('运营平台站内信权限隔离、参数校验、单发幂等与免打扰直达', async () => {
   const f = await fixture();
@@ -201,5 +209,168 @@ test('运营平台全量站内信：在线直达、离线排队重连送达、�
     assert.equal(f.fake.runs.length, 0);
   } finally {
     await f.close();
+  }
+});
+
+test('运营平台站内信支持图片上传、图文同发、纯图发送、用户隔离预览与跨重启保留', async () => {
+  const f = await fixture();
+  try {
+    const alice = await register(f, 'alice');
+    const aid = await create(alice, 'Alice助手');
+    const bob = await register(f, 'bob');
+    const bid = await create(bob, 'Bob助手');
+    const admin = f.client();
+    assert.equal((await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' })).status, 200);
+
+    const rAlice = f.app.engine.runtimes.get(aid);
+    await rAlice.channel.pair({ id: 'bot-a', userId: 'wx-a' });
+    const aliceUser = f.app.store.userByName('alice');
+
+    const upload = (client, name, body, contentType = 'image/png') => fetch(
+      `${f.base}/api/admin/notices/images?name=${encodeURIComponent(name)}`,
+      {
+        method: 'POST',
+        headers: {
+          ...(client.cookie ? { Cookie: client.cookie } : {}),
+          'X-Wxbot-Platform': '1',
+          'Content-Type': contentType,
+        },
+        body,
+      }
+    );
+
+    // Access & validation checks on upload
+    assert.equal((await upload(f.client(), 'a.png', PNG_1X1)).status, 401);
+    assert.equal((await upload(alice, 'a.png', PNG_1X1)).status, 403);
+    assert.equal((await upload(admin, 'not-image.txt', Buffer.from('hello world'), 'text/plain')).status, 400);
+    assert.equal((await upload(admin, 'empty.png', Buffer.alloc(0))).status, 400);
+
+    // Valid PNG upload
+    const upRes = await upload(admin, 'banner.png', PNG_1X1);
+    assert.equal(upRes.status, 201);
+    const { image } = await upRes.json();
+    assert.equal(image.kind, 'image');
+    assert.equal(image.mime, 'image/png');
+    assert.equal(image.size, PNG_1X1.length);
+
+    // Admin preview works, regular user forbidden
+    const adminImg = await fetch(`${f.base}/api/admin/notices/images/${image.id}`, { headers: { Cookie: admin.cookie } });
+    assert.equal(adminImg.status, 200);
+    assert.equal(adminImg.headers.get('content-type'), 'image/png');
+    assert.deepEqual(Buffer.from(await adminImg.arrayBuffer()), PNG_1X1);
+    const aliceAdminImg = await fetch(`${f.base}/api/admin/notices/images/${image.id}`, { headers: { Cookie: alice.cookie } });
+    assert.equal(aliceAdminImg.status, 403);
+
+    // 1. Send text + image to Alice
+    const sendRes = await admin.request('/api/admin/notices', {
+      requestId: randomUUID(),
+      scope: 'user',
+      targetUserId: aliceUser.id,
+      title: '活动海报',
+      content: '欢迎扫码参加！',
+      imageIds: [image.id],
+    });
+    assert.equal(sendRes.status, 201);
+    assert.equal(sendRes.data.notice.images.length, 1);
+
+    await until(() => !rAlice.delivering && f.fake.sent.length === 2);
+    assert.equal(f.fake.sent[0].text, '【系统通知 · 活动海报】\n\n欢迎扫码参加！');
+    assert.equal(f.fake.sent[1].attachment.id, image.id);
+    assert.deepEqual(f.fake.sent[1].bytes, PNG_1X1);
+
+    // Alice can preview the image in her chat; Bob cannot access it
+    const aliceChatImg = await fetch(`${f.base}/api/assistants/${aid}/attachments/${image.id}`, { headers: { Cookie: alice.cookie } });
+    assert.equal(aliceChatImg.status, 200);
+    assert.deepEqual(Buffer.from(await aliceChatImg.arrayBuffer()), PNG_1X1);
+    const bobChatImg = await fetch(`${f.base}/api/assistants/${bid}/attachments/${image.id}`, { headers: { Cookie: bob.cookie } });
+    assert.equal(bobChatImg.status, 404);
+
+    // 2. Pure image-only notice (no title, no text)
+    const up2 = await upload(admin, 'only.png', PNG_1X1);
+    const img2 = (await up2.json()).image;
+    const pureRes = await admin.request('/api/admin/notices', {
+      requestId: randomUUID(),
+      scope: 'user',
+      targetUserId: aliceUser.id,
+      imageIds: [img2.id],
+    });
+    assert.equal(pureRes.status, 201);
+    await until(() => !rAlice.delivering && f.fake.sent.length === 3);
+    assert.equal(f.fake.sent[2].attachment.id, img2.id);
+    assert.equal(pureRes.data.notice.formattedText, '');
+
+    // Claimed images survive restart & cleanup
+    await f.restart();
+    const afterRestart = await fetch(`${f.base}/api/admin/notices/images/${image.id}`, { headers: { Cookie: admin.cookie } });
+    assert.equal(afterRestart.status, 200);
+    assert.deepEqual(Buffer.from(await afterRestart.arrayBuffer()), PNG_1X1);
+  } finally {
+    await f.close();
+  }
+});
+
+test('真实 WechatChannel 投递运营平台图片站内信：直接读取 ops-media 并经微信 CDN 上传发送', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wxbot-ops-wechat-img-'));
+  const uploaded = [];
+  const sentItems = [];
+  const account = { id: 'ops-bot', userId: 'ops-user', token: 'fake-token', baseUrl: 'https://ilinkai.weixin.qq.com' };
+  const api = {
+    async uploadMedia(a, bytes, attachment) {
+      uploaded.push({ bytes, attachment });
+      return { type: 2, image_item: { media: { encrypt_query_param: 'p', aes_key: 'k', encrypt_type: 1 } } };
+    },
+    async sendItem(a, item, clientId) {
+      sentItems.push({ item, clientId });
+      return { ret: 0 };
+    },
+    async sendText(a, text, clientId) {
+      sentItems.push({ text, clientId });
+      return { ret: 0 };
+    },
+  };
+  const store = new PlatformStore(dir);
+  const admin = store.addUser('admin', 'unused', 'admin');
+  const alice = store.addUser('alice', 'unused', 'user');
+  const assistant = store.assistants(alice.id)[0];
+  store.activate(assistant.id, alice);
+  const engine = new Engine(store, dir, {
+    channelFactory: ({ dir: chDir }) => {
+      const ch = new WechatChannel({ dir: chDir, api });
+      ch.store.set('account', account);
+      ch.bridge.state.phase = 'connected';
+      return ch;
+    },
+    harnessFactory: () => ({ async close() {} }),
+  });
+  engine.wake = () => {};
+  const r = await engine.runtime(assistant);
+  try {
+    // User has sent at least one inbound WeChat message so first-message gate is cleared
+    r.channel.store.ingest(
+      [{ id: `${account.id}:${account.userId}:m1`, sender: account.userId, receivedAt: new Date().toISOString(), text: 'hi', attachments: [] }],
+      'cursor',
+      'm1',
+      [[`context:${account.id}:${account.userId}`, 'ctx-1']]
+    );
+
+    const img = await engine.ops.receiveImage(admin, 'promo.png', (async function* () { yield PNG_1X1; })());
+    engine.ops.sendNotice(engine, admin, {
+      requestId: randomUUID(),
+      scope: 'user',
+      targetUserId: alice.id,
+      title: '海报',
+      content: '查看下方图片',
+      imageIds: [img.id],
+    });
+
+    await until(() => !r.delivering && sentItems.length === 2);
+    assert.equal(sentItems[0].text, '【系统通知 · 海报】\n\n查看下方图片');
+    assert.equal(uploaded.length, 1);
+    assert.deepEqual(uploaded[0].bytes, PNG_1X1);
+    assert.equal(sentItems[1].item.type, 2);
+  } finally {
+    await engine.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });

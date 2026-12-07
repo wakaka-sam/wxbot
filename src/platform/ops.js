@@ -1,19 +1,32 @@
 import { randomUUID, createHash } from 'node:crypto';
+import { mkdir, open, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import { MAX_MEDIA_SIZE, describeMedia } from '../media.js';
+import { normalizeAttachments, readChannelAttachment, MEDIA_ID } from './attachments.js';
 import { AppError } from './store.js';
 
 const requestIdValid = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{8,100}$/.test(id);
 const timestamp = () => new Date().toISOString();
+const uuidFor = value => {
+  const h = createHash('sha256').update(value).digest('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+};
+const MAX_NOTICE_IMAGES = 5;
 
-export function formatAdminNotice(title, content) {
-  const cleanTitle = title.trim();
-  const cleanContent = content.trim();
-  return cleanTitle ? `【系统通知 · ${cleanTitle}】\n\n${cleanContent}` : `【系统通知】\n\n${cleanContent}`;
+export function formatAdminNotice(title = '', content = '') {
+  const cleanTitle = String(title || '').trim();
+  const cleanContent = String(content || '').trim();
+  if (cleanTitle && cleanContent) return `【系统通知 · ${cleanTitle}】\n\n${cleanContent}`;
+  if (cleanContent) return `【系统通知】\n\n${cleanContent}`;
+  if (cleanTitle) return `【系统通知 · ${cleanTitle}】`;
+  return '';
 }
 
 export class Operations {
-  constructor(store) {
+  constructor(store, dir) {
     this.store = store;
     this.db = store.db;
+    this.mediaRoot = dir ? join(dir, 'ops-media') : null;
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS admin_notices(
         id TEXT PRIMARY KEY,
@@ -24,6 +37,7 @@ export class Operations {
         title TEXT NOT NULL DEFAULT '',
         content TEXT NOT NULL,
         formatted_text TEXT NOT NULL,
+        images TEXT NOT NULL DEFAULT '[]',
         only_connected INTEGER NOT NULL DEFAULT 0,
         total_targets INTEGER NOT NULL DEFAULT 0,
         queued_count INTEGER NOT NULL DEFAULT 0,
@@ -44,12 +58,138 @@ export class Operations {
         PRIMARY KEY(notice_id, user_id)
       );
       CREATE INDEX IF NOT EXISTS admin_notice_recipients_notice ON admin_notice_recipients(notice_id);
+      CREATE TABLE IF NOT EXISTS admin_notice_images(
+        id TEXT PRIMARY KEY,
+        uploader_id TEXT NOT NULL REFERENCES users(id),
+        name TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS admin_notice_images_state ON admin_notice_images(state, created_at);
     `);
+    const noticeCols = new Set(this.db.prepare('PRAGMA table_info(admin_notices)').all().map(c => c.name));
+    if (!noticeCols.has('images')) {
+      this.db.exec("ALTER TABLE admin_notices ADD COLUMN images TEXT NOT NULL DEFAULT '[]'");
+    }
   }
 
-  payloadHash({ scope, targetUserId, title, content, onlyConnected }) {
+  hasImage(imageId) {
+    if (typeof imageId !== 'string' || !MEDIA_ID.test(imageId)) return false;
+    return Boolean(this.db.prepare("SELECT 1 FROM admin_notice_images WHERE id=? AND state IN ('ready','claimed')").get(imageId));
+  }
+
+  getImageMeta(imageId) {
+    if (typeof imageId !== 'string' || !MEDIA_ID.test(imageId)) return null;
+    const row = this.db.prepare("SELECT id,name,mime,size,state,created_at FROM admin_notice_images WHERE id=? AND state IN ('ready','claimed')").get(imageId);
+    if (!row) return null;
+    return { id: row.id, kind: 'image', name: row.name, mime: row.mime, size: row.size };
+  }
+
+  async readImage(imageId) {
+    if (!this.mediaRoot || !this.hasImage(imageId)) throw new AppError(404, '图片不存在或已过期');
+    return readChannelAttachment(this.mediaRoot, imageId);
+  }
+
+  async receiveImage(adminUser, name, stream) {
+    if (!adminUser || adminUser.role !== 'admin') throw new AppError(403, '需要管理员权限');
+    if (!this.mediaRoot) throw new AppError(500, '图片存储目录未初始化');
+    const fileId = randomUUID();
+    const created = Date.now();
+    const max = MAX_MEDIA_SIZE;
+    this.store.tx(() => {
+      const pending = this.db.prepare(
+        "SELECT COALESCE(SUM(size),0) bytes, COUNT(*) count FROM admin_notice_images WHERE uploader_id=? AND state IN ('uploading','ready')"
+      ).get(adminUser.id);
+      if (pending.bytes + max > 100 * 1024 * 1024 || pending.count >= 20) {
+        throw new AppError(429, '待发送的图片过多，请先发送或移除部分图片后再上传');
+      }
+      this.db.prepare(
+        "INSERT INTO admin_notice_images(id,uploader_id,name,mime,size,state,created_at) VALUES(?,?,?,'application/octet-stream',?,'uploading',?)"
+      ).run(fileId, adminUser.id, 'upload', max, created);
+    });
+
+    const mediaDir = join(this.mediaRoot, 'media');
+    const filePath = join(mediaDir, fileId);
+    let file;
+    let size = 0;
+    let head = Buffer.alloc(0);
+    try {
+      await mkdir(mediaDir, { recursive: true, mode: 0o700 });
+      file = await open(filePath, 'wx', 0o600);
+      for await (const chunk of stream) {
+        size += chunk.length;
+        if (size > max) throw new AppError(413, '每张图片最多 20 MB');
+        if (head.length < 512) head = Buffer.concat([head, chunk.subarray(0, 512 - head.length)]);
+        await file.writeFile(chunk);
+      }
+      if (!size) throw new AppError(400, '不能上传空图片');
+      await file.close();
+      file = null;
+
+      const safeName = normalizeAttachments([{ id: fileId, name }])[0].name;
+      let description;
+      try {
+        description = describeMedia(head, safeName, 'image');
+      } catch (err) {
+        throw new AppError(400, err.message);
+      }
+      const metadata = normalizeAttachments([{ id: fileId, name: safeName, size, ...description }])[0];
+      this.db.prepare("UPDATE admin_notice_images SET name=?,mime=?,size=?,state='ready' WHERE id=?").run(
+        metadata.name,
+        metadata.mime,
+        size,
+        fileId
+      );
+      return metadata;
+    } catch (error) {
+      await file?.close();
+      await unlink(filePath).catch(() => {});
+      this.db.prepare('DELETE FROM admin_notice_images WHERE id=?').run(fileId);
+      throw error;
+    }
+  }
+
+  resolveImages(imageIds = []) {
+    if (!Array.isArray(imageIds) || imageIds.length > MAX_NOTICE_IMAGES) {
+      throw new AppError(400, `每条站内信最多附带 ${MAX_NOTICE_IMAGES} 张图片`);
+    }
+    if (new Set(imageIds).size !== imageIds.length) {
+      throw new AppError(400, '同一张图片不能重复添加');
+    }
+    const resolved = imageIds.map(id => {
+      if (typeof id !== 'string' || !MEDIA_ID.test(id)) throw new AppError(400, '图片标识无效');
+      const meta = this.getImageMeta(id);
+      if (!meta) throw new AppError(404, '图片不存在或已过期，请重新上传');
+      return meta;
+    });
+    if (resolved.reduce((sum, img) => sum + img.size, 0) > MAX_MEDIA_SIZE) {
+      throw new AppError(413, '单条站内信图片总大小不能超过 20 MB');
+    }
+    return resolved;
+  }
+
+  async cleanup({ recover = false } = {}) {
+    if (!this.mediaRoot) return;
+    const expired = this.db.prepare(
+      "DELETE FROM admin_notice_images WHERE (state IN ('ready','uploading') AND created_at<?) OR (state='uploading' AND ?) RETURNING id"
+    ).all(Date.now() - 86400000, recover ? 1 : 0);
+    for (const row of expired) {
+      await unlink(join(this.mediaRoot, 'media', row.id)).catch(() => {});
+    }
+  }
+
+  payloadHash({ scope, targetUserId, title, content, onlyConnected, imageIds = [] }) {
     return createHash('sha256')
-      .update(JSON.stringify({ scope, targetUserId: targetUserId || null, title, content, onlyConnected: Boolean(onlyConnected) }))
+      .update(JSON.stringify({
+        scope,
+        targetUserId: targetUserId || null,
+        title,
+        content,
+        onlyConnected: Boolean(onlyConnected),
+        imageIds,
+      }))
       .digest('hex');
   }
 
@@ -109,6 +249,7 @@ export class Operations {
       title: row.title,
       content: row.content,
       formattedText: row.formatted_text,
+      images: JSON.parse(row.images || '[]'),
       onlyConnected: Boolean(row.only_connected),
       createdAt: row.created_at,
       stats,
@@ -133,7 +274,7 @@ export class Operations {
     if (!adminUser || adminUser.role !== 'admin') throw new AppError(403, '需要管理员权限');
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new AppError(400, '请求格式无效');
 
-    const allowed = ['requestId', 'scope', 'targetUserId', 'title', 'content', 'onlyConnected'];
+    const allowed = ['requestId', 'scope', 'targetUserId', 'title', 'content', 'onlyConnected', 'imageIds'];
     if (Object.keys(request).some(k => !allowed.includes(k))) throw new AppError(400, '请求包含不支持的字段');
 
     const scope = request.scope;
@@ -142,10 +283,18 @@ export class Operations {
     const title = request.title == null ? '' : String(request.title).trim();
     if (title.length > 80) throw new AppError(400, '标题最多 80 个字符');
 
-    if (typeof request.content !== 'string' || !request.content.trim() || request.content.trim().length > 3000) {
-      throw new AppError(400, '正文须为 1–3000 个字符');
+    if (request.content != null && typeof request.content !== 'string') {
+      throw new AppError(400, '正文格式无效');
     }
-    const content = request.content.trim();
+    const content = String(request.content || '').trim();
+    if (content.length > 3000) throw new AppError(400, '正文最多 3000 个字符');
+
+    const imageIds = request.imageIds == null ? [] : request.imageIds;
+    const images = this.resolveImages(imageIds);
+
+    if (!content && !images.length) {
+      throw new AppError(400, '请输入正文或至少上传一张图片');
+    }
 
     if (request.onlyConnected !== undefined && typeof request.onlyConnected !== 'boolean') {
       throw new AppError(400, 'onlyConnected 须为布尔值');
@@ -167,18 +316,20 @@ export class Operations {
       throw new AppError(400, 'requestId 须为 8–100 位字母、数字、下划线或连字符');
     }
 
-    const incomingHash = this.payloadHash({ scope, targetUserId, title, content, onlyConnected });
+    const incomingHash = this.payloadHash({ scope, targetUserId, title, content, onlyConnected, imageIds });
     const prior = this.db.prepare('SELECT * FROM admin_notices WHERE request_id=?').get(requestId);
     if (prior) {
+      const priorImages = JSON.parse(prior.images || '[]').map(i => i.id);
       const priorHash = this.payloadHash({
         scope: prior.scope,
         targetUserId: prior.target_user_id,
         title: prior.title,
         content: prior.content,
         onlyConnected: Boolean(prior.only_connected),
+        imageIds: priorImages,
       });
       if (priorHash !== incomingHash) {
-        throw new AppError(409, '同一 requestId 不能修改站内信内容或发送对象');
+        throw new AppError(409, '同一 requestId 不能修改站内信内容、图片或发送对象');
       }
       return { notice: this.summarizeNotice(prior, { includeRecipients: true }), duplicate: true };
     }
@@ -240,11 +391,15 @@ export class Operations {
       const existing = this.db.prepare('SELECT * FROM admin_notices WHERE request_id=?').get(requestId);
       if (existing) return;
 
+      for (const img of images) {
+        this.db.prepare("UPDATE admin_notice_images SET state='claimed' WHERE id=? AND state='ready'").run(img.id);
+      }
+
       this.db.prepare(`
         INSERT INTO admin_notices(
-          id, request_id, sender_id, scope, target_user_id, title, content, formatted_text,
+          id, request_id, sender_id, scope, target_user_id, title, content, formatted_text, images,
           only_connected, total_targets, queued_count, skipped_count, created_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       `).run(
         noticeId,
         requestId,
@@ -254,6 +409,7 @@ export class Operations {
         title,
         content,
         formattedText,
+        JSON.stringify(images),
         onlyConnected ? 1 : 0,
         plan.length,
         queuedPlan.length,
@@ -272,21 +428,38 @@ export class Operations {
         }
 
         const sourceKey = `admin-notice:${noticeId}:${item.user.id}`;
-        const deliveries = engine.textDeliveries(item.assistant.id, formattedText, sourceKey);
+        const textDeliveries = formattedText ? engine.textDeliveries(item.assistant.id, formattedText, sourceKey) : [];
+        const imageDeliveries = images.map((img, idx) => ({
+          id: uuidFor(`${sourceKey}:img:${idx}:${img.id}`),
+          payload: {
+            text: '',
+            binding: item.binding,
+            attachment: img,
+            attachmentSource: 'ops',
+            notice: 'admin',
+            adminNoticeId: noticeId,
+          },
+        }));
+        const allDeliveryIds = [...textDeliveries.map(d => d.id), ...imageDeliveries.map(d => d.id)];
+
         const message = this.store.addMessage(item.assistant.id, {
           role: 'system',
           kind: 'notice',
           text: formattedText,
           source: 'admin-notice',
           sourceKey,
+          attachments: images,
         });
-        for (const d of deliveries) {
+        for (const d of textDeliveries) {
           this.store.queueDelivery(d.id, item.assistant.id, {
             ...d.payload,
             binding: item.binding,
             notice: 'admin',
             adminNoticeId: noticeId,
           });
+        }
+        for (const d of imageDeliveries) {
+          this.store.queueDelivery(d.id, item.assistant.id, d.payload);
         }
         this.db.prepare(`
           INSERT INTO admin_notice_recipients(
@@ -298,7 +471,7 @@ export class Operations {
           item.assistant.id,
           item.user.username,
           message.id,
-          JSON.stringify(deliveries.map(d => d.id)),
+          JSON.stringify(allDeliveryIds),
           'queued',
           null,
           createdAt

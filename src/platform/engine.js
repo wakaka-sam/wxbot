@@ -44,7 +44,7 @@ function buildMigratedHistory(messages,excludeIds,maxBytes=24576){
 }
 export class Engine extends EventEmitter {
   constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl}={}){
-    super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels,publicUrl:publicUrl||''});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);this.ops=new Operations(store);
+    super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels,publicUrl:publicUrl||''});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);this.ops=new Operations(store,dir);
   }
   publish(id,type,data){this.emit('event',{assistantId:id,type,data});}
   async init(){await migrateSingleAssistant(this.store,this.dir);this.store.recover();this.schedules.settle();for(const a of this.store.assistants()){const r=await this.runtime(a);if(a.active){await r.channel.start();this.reconcile(a.id,r);this.wake(a.id);this.deliver(a.id);}}this.tickSchedules();this.scheduleTimer=setInterval(()=>this.tickSchedules(),10000);this.scheduleTimer.unref();}
@@ -277,7 +277,7 @@ export class Engine extends EventEmitter {
         if((!['direct','window','admin'].includes(notice)&&isQuiet(prefs,now))||(notice==='task'&&!p.attachment&&prefs.digestMinutes)){r.notificationDeferred=true;continue;}
         if(!p.attachment&&TOOL_STATUS_TEXTS.has(p.text.trim())){this.store.deliveryState(row.id,'skipped');continue;}
         this.store.deliveryState(row.id,'sending');
-        try{const result=p.attachment?await r.channel.sendAttachment(p.attachment,row.id,p.binding):await r.channel.send(p.text,row.id,p.binding);
+        try{const result=p.attachment?await r.channel.sendAttachment(p.attachment,row.id,p.binding,p.attachmentSource==='ops'?await this.ops.readImage(p.attachment.id):undefined):await r.channel.send(p.text,row.id,p.binding);
           if(result.status==='blocked'){
             this.store.deliveryState(row.id,'pending',result.error);
             r.blockedQuotaEpoch=result.budgetEpoch??r.channel.snapshot().replyBudget?.epoch??0;
@@ -373,7 +373,7 @@ export class Engine extends EventEmitter {
       }finally{this.schedules.settle();r.active=null;this.publish(id,'assistant',this.snapshot(id));}
     }
   }
-  async readAttachment(id,attachment,r=this.runtimes.get(id)){return this.uploads?.has(id,attachment.id)?this.uploads.read(id,attachment.id):r.channel.readAttachment(attachment);}
+  async readAttachment(id,attachment,r=this.runtimes.get(id)){if(this.uploads?.has(id,attachment.id))return this.uploads.read(id,attachment.id);if(this.ops?.hasImage(attachment.id))return this.ops.readImage(attachment.id);return r.channel.readAttachment(attachment);}
   async interrupt(id){const r=this.runtimes.get(id);this.store.cancelPending(id);this.schedules.settle();if(r?.active){r.active.interrupted=true;r.active.inputAbort.abort();await r.harness.interrupt();}}
   async resetSession(id){
     this.requireActive(id);

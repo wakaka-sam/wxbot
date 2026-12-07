@@ -31,7 +31,7 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
  const store=new PlatformStore(dir),auth=new Auth(store,{secure:publicUrl?.startsWith('https://')}),engine=new Engine(store,dir,{publicUrl,publishDownload:(...args)=>downloads.publish(...args),...engineOptions});
  if(!store.users().some(u=>u.role==='admin')){if(!adminPassword){store.close();throw new Error('首次启动请设置 PLATFORM_ADMIN_PASSWORD（至少 10 位），用于初始化管理员');}await auth.register(adminUsername,adminPassword,'admin');}
  if(process.env.PLATFORM_MAIL_USER_ID)mailOwner(store);
- engine.uploads=new Uploads(store,dir);await engine.uploads.cleanup({recover:true});
+ engine.uploads=new Uploads(store,dir);await engine.uploads.cleanup({recover:true});await engine.ops.cleanup({recover:true});
  await engine.init();
  const mailNotifications=process.env.PLATFORM_MAIL_NOTIFY==='1'?await startMailNotifications(engine,join(dir,'mail-notify.sock')):null;
  const clients=new Map();let closing=false;
@@ -39,7 +39,7 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
  engine.on('event',event=>{for(const[res,c]of clients){if(c.assistantId!==event.assistantId)continue;if(!auth.current(c.req)){res.end();clients.delete(res);continue;}sendEvent(res,'update',event);}});
  const heartbeat=setInterval(()=>{for(const[res,c]of clients){if(!auth.current(c.req)){res.end();clients.delete(res);}else res.write(': heartbeat\n\n');}},15000);heartbeat.unref();
  let cleaning=downloads.cleanup().catch(()=>{});
- const cleanup=setInterval(()=>{cleaning=cleaning.then(async()=>{await downloads.cleanup();await engine.uploads.cleanup();}).catch(()=>{});},600000);cleanup.unref();
+ const cleanup=setInterval(()=>{cleaning=cleaning.then(async()=>{await downloads.cleanup();await engine.uploads.cleanup();await engine.ops.cleanup();}).catch(()=>{});},600000);cleanup.unref();
  const server=http.createServer(async(req,res)=>{
   const send=(status,data,type='application/json; charset=utf-8')=>{res.writeHead(status,{...headers,'Content-Type':type});res.end(type.startsWith('application/json')?JSON.stringify(data):data);};
   try{
@@ -56,6 +56,14 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
    }
    if(req.method==='POST'){
     if(req.headers['x-wxbot-platform']!=='1')return send(403,{error:'缺少操作校验标识'});
+    if(url.pathname==='/api/admin/notices/images'){
+     const user=auth.current(req);if(!user)throw new AppError(401,'请先登录');
+     if(user.role!=='admin')throw new AppError(403,'需要管理员权限');
+     auth.rate(`admin-notice-upload:${user.id}`,30,60000);
+     if(Number(req.headers['content-length'])>20*1024*1024)throw new AppError(413,'每张图片最多 20 MB');
+     const name=url.searchParams.get('name');if(!name||name.length>500)throw new AppError(400,'需要图片文件名（最多 500 字符）');
+     return send(201,{image:await engine.ops.receiveImage(user,name,req)});
+    }
     const uploadMatch=url.pathname.match(/^\/api\/assistants\/([a-f0-9-]+)\/uploads$/);
     if(uploadMatch){
      const user=auth.current(req);if(!user)throw new AppError(401,'请先登录');
@@ -175,6 +183,15 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
      if(req.method==='GET'){const limit=url.searchParams.get('limit');return send(200,{notices:engine.ops.listNotices({limit:limit?Number(limit):30})});}
      if(req.method==='POST'){auth.rate(`admin-notice:${user.id}`,30,60000);const result=engine.ops.sendNotice(engine,user,body);return send(result.duplicate?200:201,result);}
      throw new AppError(405,'请求方法不支持');
+    }
+    const imageMatch=path.match(/^\/api\/admin\/notices\/images\/([a-f0-9-]+)$/);
+    if(imageMatch){
+     if(req.method!=='GET')throw new AppError(405,'图片资源只读');
+     const meta=engine.ops.getImageMeta(imageMatch[1]);if(!meta)throw new AppError(404,'图片不存在');
+     const bytes=await engine.ops.readImage(meta.id);
+     res.setHeader('Content-Disposition',`inline; filename*=UTF-8''${encodeURIComponent(meta.name.toWellFormed())}`);
+     res.setHeader('Content-Length',bytes.length);
+     return send(200,bytes,meta.mime);
     }
     const noticeMatch=path.match(/^\/api\/admin\/notices\/([a-f0-9-]+)$/);
     if(noticeMatch){

@@ -39,10 +39,10 @@ export class WechatChannel extends EventEmitter {
     const bytes=Buffer.from(attachment.data,'base64');
     return saveMedia(bytes,describeMedia(bytes,attachment.name,attachment.kind),this.dir);
   }
-  async sendAttachment(attachment,id,binding){
+  async sendAttachment(attachment,id,binding,bytes){
     const blocked=this.firstMessageBlock();if(blocked)return blocked;
-    const bytes=await this.readAttachment(attachment);
-    return this.bridge.sendMedia(bytes,attachment.name,attachment.kind,id,binding);
+    const data=bytes??await this.readAttachment(attachment);
+    return this.bridge.sendMedia(data,attachment.name,attachment.kind,id,binding);
   }
   async close(){await this.bridge.close();this.store.close();}
 }

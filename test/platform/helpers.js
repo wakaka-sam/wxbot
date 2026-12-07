@@ -21,6 +21,7 @@ export function mocks(){
   async verify(code){if(code!=='2468')throw new Error('配对码无效');await this.pair();}
   async disconnect(){this.state={phase:'offline',detail:'已断开',qr:null,account:null};this.emitState();}
   async send(text,id,binding){sent.push({dir:this.options.dir,text,id,binding});return {status:'sent'};}
+  async sendAttachment(attachment,id,binding,bytes){sent.push({dir:this.options.dir,attachment,bytes,id,binding});return {status:'sent'};}
   input(text,id='input-'+count++,attachments=[]){const m={id,text,attachments};this.incoming.push(m);this.emit('input',m);}
   history(){return this.incoming;}
   async readAttachment(a){return readChannelAttachment(this.options.dir,a.id);}

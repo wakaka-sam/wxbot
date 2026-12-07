@@ -1,6 +1,10 @@
 const dtFmt = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 const timeFmt = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 
+const MAX_IMAGES = 5;
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
 const deliveryLabels = {
   sent: { text: '微信已接收', cls: 'tone-green' },
   pending: { text: '排队中', cls: 'tone-amber' },
@@ -21,11 +25,23 @@ function fmtTime(iso) {
   return iso ? dtFmt.format(new Date(iso)) : '—';
 }
 
-function formatPreview(title, content) {
+function fmtSize(bytes) {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatPreviewText(title = '', content = '') {
   const t = title.trim();
   const c = content.trim();
-  if (!c) return t ? `【系统通知 · ${t}】\n\n（请输入正文内容）` : '【系统通知】\n\n（请输入正文内容）';
-  return t ? `【系统通知 · ${t}】\n\n${c}` : `【系统通知】\n\n${c}`;
+  if (t && c) return `【系统通知 · ${t}】\n\n${c}`;
+  if (c) return `【系统通知】\n\n${c}`;
+  if (t) return `【系统通知 · ${t}】`;
+  return '';
+}
+
+function imageUrl(id) {
+  return `/api/admin/notices/images/${encodeURIComponent(id)}`;
 }
 
 export function createAdminOps({ container, api, toast, newRequestId, onOpenUser }) {
@@ -33,11 +49,15 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
   let notices = [];
   let loading = false;
   let sending = false;
+  let uploadingCount = 0;
   let loadSeq = 0;
   let lastUpdated = null;
   let expandedNoticeId = null;
   let expandedDetail = null;
   let detailSeq = 0;
+  let historyFilter = 'all'; // 'all' | 'user' | 'all-scope'
+  let recipientFilter = 'all'; // 'all' | 'sent' | 'pending' | 'failed' | 'skipped'
+  let userPickerFilter = 'all'; // 'all' | 'connected' | 'linked'
 
   let draft = {
     scope: 'user',
@@ -46,6 +66,7 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
     onlyConnected: false,
     title: '',
     content: '',
+    images: [], // [{ id, name, mime, size }]
     requestId: newRequestId(),
     error: '',
   };
@@ -61,12 +82,6 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
       if (diff !== 0) return diff;
       return a.username.localeCompare(b.username, 'zh-CN');
     });
-  }
-
-  function userOptionLabel(u) {
-    const role = u.role === 'admin' ? ' [管理员]' : u.role === 'guest' ? ' [游客]' : '';
-    const wx = u.wechat?.connected ? '微信在线' : u.wechat?.linked ? '微信已绑定(离线)' : '未绑定微信';
-    return `${u.username}${role} · ${wx}`;
   }
 
   function ensureSelectedUser() {
@@ -85,14 +100,95 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
     return { total, connected, linked, offlineLinked, unbound };
   }
 
+  function openLightbox(src, caption) {
+    let dialog = document.getElementById('ops-lightbox');
+    if (!dialog) {
+      dialog = el('dialog', 'ops-lightbox');
+      dialog.id = 'ops-lightbox';
+      dialog.onclick = e => { if (e.target === dialog) dialog.close(); };
+      document.body.append(dialog);
+    }
+    const inner = el('div', 'ops-lightbox-inner');
+    const bar = el('div', 'ops-lightbox-bar');
+    bar.append(el('span', 'ops-lightbox-caption', caption || '图片预览'));
+    const closeBtn = el('button', 'icon', '×');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', '关闭预览');
+    closeBtn.onclick = () => dialog.close();
+    bar.append(closeBtn);
+    const img = el('img', 'ops-lightbox-img');
+    img.src = src;
+    img.alt = caption || '图片预览';
+    inner.append(bar, img);
+    dialog.replaceChildren(inner);
+    if (!dialog.open) dialog.showModal();
+  }
+
+  async function uploadImageFiles(fileList) {
+    const files = [...(fileList || [])].filter(Boolean);
+    if (!files.length) return;
+    const available = MAX_IMAGES - draft.images.length;
+    if (available <= 0) {
+      toast(`每条站内信最多附带 ${MAX_IMAGES} 张图片`);
+      return;
+    }
+    const selected = files.slice(0, available);
+    if (files.length > available) {
+      toast(`最多只能附带 ${MAX_IMAGES} 张图片，已选择前 ${available} 张`);
+    }
+
+    for (const file of selected) {
+      if (file.type && !ALLOWED_IMAGE_TYPES.has(file.type)) {
+        toast(`「${file.name || '图片'}」格式不支持，请使用 PNG、JPG、GIF 或 WebP`);
+        continue;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        toast(`「${file.name || '图片'}」超过 20 MB 上限`);
+        continue;
+      }
+      const totalBytes = draft.images.reduce((sum, img) => sum + (img.size || 0), 0) + file.size;
+      if (totalBytes > MAX_IMAGE_BYTES) {
+        toast('单条站内信图片总大小不能超过 20 MB');
+        continue;
+      }
+
+      const fallbackExt = file.type === 'image/jpeg' ? 'jpg' : file.type === 'image/gif' ? 'gif' : file.type === 'image/webp' ? 'webp' : 'png';
+      const filename = (file.name && file.name.trim()) ? file.name.trim() : `notice-${Date.now()}.${fallbackExt}`;
+
+      uploadingCount++;
+      draft.error = '';
+      render();
+      try {
+        const res = await fetch(`/api/admin/notices/images?name=${encodeURIComponent(filename)}`, {
+          method: 'POST',
+          headers: {
+            'X-Wxbot-Platform': '1',
+            'Content-Type': file.type || 'application/octet-stream',
+          },
+          body: file,
+          signal: AbortSignal.timeout(30000),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '图片上传失败');
+        draft.images.push(data.image);
+        resetRequestId();
+      } catch (error) {
+        toast(`图片上传失败：${error.message}`);
+      } finally {
+        uploadingCount = Math.max(0, uploadingCount - 1);
+        render();
+      }
+    }
+  }
+
   function renderKpis() {
     const counts = targetCounts();
-    const grid = el('div', 'dash-kpi-grid');
+    const grid = el('div', 'dash-kpi-grid ops-kpi-grid');
     const items = [
-      { label: '全部用户', value: counts.total, sub: `注册 + 游客账号总计`, tone: 'neutral' },
-      { label: '微信在线', value: counts.connected, badge: '实时送达', sub: '站内信发出后立即推送至微信', tone: counts.connected ? 'green' : 'neutral' },
-      { label: '已绑定微信', value: counts.linked, sub: counts.offlineLinked ? `含 ${counts.offlineLinked} 人离线（重连后自动送达）` : `${counts.unbound} 人尚未绑定微信`, tone: counts.linked ? 'green' : 'neutral' },
-      { label: '站内信记录', value: notices.length, sub: '支持单发与全量群发，自动留存审计', tone: 'neutral' },
+      { label: '平台用户', value: counts.total, sub: '注册与游客总计', tone: 'neutral' },
+      { label: '微信在线', value: counts.connected, badge: '立即送达', sub: '发出后秒级直达微信窗口', tone: counts.connected ? 'green' : 'neutral' },
+      { label: '已绑定微信', value: counts.linked, sub: counts.offlineLinked ? `含 ${counts.offlineLinked} 人离线（重连后送达）` : `${counts.unbound} 人暂未绑定微信`, tone: counts.linked ? 'green' : 'neutral' },
+      { label: '站内信记录', value: notices.length, sub: '支持图文与单发 / 群发追踪', tone: 'neutral' },
     ];
     for (const item of items) {
       const card = el('article', `dash-kpi tone-${item.tone}`);
@@ -105,24 +201,70 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
     return grid;
   }
 
+  function renderPreview(previewContainer) {
+    previewContainer.replaceChildren();
+    const header = el('div', 'ops-preview-bar');
+    header.append(
+      el('span', 'ops-preview-label', '微信窗口效果预览'),
+      el('span', 'dash-muted', draft.images.length ? `文字 + ${draft.images.length} 张图片` : '纯文字')
+    );
+
+    const canvas = el('div', 'ops-wechat-canvas');
+    const text = formatPreviewText(draft.title, draft.content);
+    const hasContent = Boolean(text || draft.images.length);
+
+    if (!hasContent) {
+      canvas.append(el('p', 'ops-wechat-empty', '在上方输入通知正文或添加图片，此处实时预览用户微信内收到的样式。'));
+    } else {
+      if (text) {
+        const row = el('div', 'ops-wx-row');
+        row.append(el('span', 'ops-wx-avatar', '助'));
+        const bubble = el('div', 'ops-wx-bubble');
+        bubble.textContent = text;
+        row.append(bubble);
+        canvas.append(row);
+      }
+      for (const img of draft.images) {
+        const row = el('div', 'ops-wx-row');
+        row.append(el('span', 'ops-wx-avatar', '助'));
+        const imgBubble = el('button', 'ops-wx-img-bubble');
+        imgBubble.type = 'button';
+        imgBubble.title = `点击查看大图：${img.name}`;
+        imgBubble.onclick = () => openLightbox(imageUrl(img.id), img.name);
+        const pic = el('img', 'ops-wx-img');
+        pic.src = imageUrl(img.id);
+        pic.alt = img.name;
+        imgBubble.append(pic);
+        row.append(imgBubble);
+        canvas.append(row);
+      }
+    }
+    previewContainer.append(header, canvas);
+  }
+
   function renderComposer() {
     ensureSelectedUser();
     const counts = targetCounts();
     const card = el('section', 'dash-card ops-composer-card');
+
     const head = el('div', 'dash-card-head');
-    head.append(el('h3', '', '发送站内信'), el('span', 'dash-muted', '直接推送至用户微信窗口，不消耗模型额度'));
+    head.append(el('h3', '', '发送微信站内信'), el('span', 'dash-muted', '直达微信窗口 · 优先于免打扰 · 零模型消耗'));
     card.append(head);
 
     const form = el('form', 'ops-form');
 
-    // Scope switcher
+    // Step 1: Target scope
     const scopeRow = el('div', 'ops-field');
-    scopeRow.append(el('span', 'ops-label', '发送对象'));
-    const scopeTabs = el('div', 'dash-seg ops-scope-seg');
-    for (const [value, label] of [['user', '单个用户'], ['all', '全部用户']]) {
-      const btn = el('button', `dash-seg-btn${draft.scope === value ? ' active' : ''}`, label);
+    scopeRow.append(el('span', 'ops-label', '1. 选择发送对象'));
+    const scopeTabs = el('div', 'ops-scope-tabs');
+    for (const [value, label, badge] of [
+      ['user', '单个用户', '精准触达'],
+      ['all', '全部用户', `${draft.onlyConnected ? counts.connected : counts.linked} 人可达`],
+    ]) {
+      const btn = el('button', `ops-scope-card${draft.scope === value ? ' active' : ''}`);
       btn.type = 'button';
       btn.disabled = sending;
+      btn.append(el('strong', '', label), el('span', 'ops-scope-sub', badge));
       btn.onclick = () => {
         if (draft.scope === value) return;
         draft.scope = value;
@@ -135,77 +277,154 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
     scopeRow.append(scopeTabs);
     form.append(scopeRow);
 
+    // Target picker / broadcast summary
+    const footerSummary = el('span', 'ops-footer-summary');
+
+    function updateFooterSummary() {
+      const parts = [];
+      if (draft.scope === 'user') {
+        const u = users.find(item => item.id === draft.targetUserId);
+        parts.push(u ? `收件人：${u.username}` : '未选择用户');
+      } else {
+        const reach = draft.onlyConnected ? counts.connected : counts.linked;
+        parts.push(`群发 ${reach} 位用户`);
+      }
+      const hasText = Boolean(formatPreviewText(draft.title, draft.content));
+      if (hasText && draft.images.length) parts.push(`图文（${draft.images.length} 图）`);
+      else if (draft.images.length) parts.push(`纯图（${draft.images.length} 张）`);
+      else if (hasText) parts.push('纯文字');
+      footerSummary.textContent = parts.join(' · ');
+    }
+
     if (draft.scope === 'user') {
-      const userField = el('div', 'ops-field');
-      userField.append(el('label', 'ops-label', '选择用户'));
-      const search = el('input', 'ops-input');
+      const pickerBox = el('div', 'ops-user-picker');
+      const pickerTop = el('div', 'ops-picker-top');
+      const search = el('input', 'ops-input ops-picker-search');
       search.type = 'search';
-      search.placeholder = '按用户名筛选…';
+      search.placeholder = '按用户名搜索…';
       search.value = draft.userQuery;
       search.disabled = sending;
-      search.oninput = () => {
-        draft.userQuery = search.value;
-        updateUserSelect();
-      };
 
-      const select = el('select', 'ops-select');
-      select.id = 'ops-target-user';
-      select.disabled = sending;
-      select.onchange = () => {
-        draft.targetUserId = select.value;
-        draft.error = '';
-        resetRequestId();
-        updateTargetHint();
-      };
+      const filterPills = el('div', 'ops-mini-pills');
+      for (const [val, text] of [['all', '全部'], ['connected', '在线'], ['linked', '已绑定']]) {
+        const b = el('button', `ops-mini-pill${userPickerFilter === val ? ' active' : ''}`, text);
+        b.type = 'button';
+        b.onclick = () => {
+          userPickerFilter = val;
+          for (const sib of filterPills.children) sib.classList.toggle('active', sib === b);
+          renderUserRows();
+        };
+        filterPills.append(b);
+      }
+      pickerTop.append(search, filterPills);
 
-      const targetHint = el('p', 'ops-hint');
+      const userListEl = el('div', 'ops-user-list');
+      const selectedHint = el('p', 'ops-hint');
 
-      function updateTargetHint() {
+      function updateSelectedHint() {
         const u = users.find(item => item.id === draft.targetUserId);
         if (!u) {
-          targetHint.textContent = '暂无可选用户';
-          targetHint.className = 'ops-hint is-warn';
+          selectedHint.textContent = '请从上方列表选择一位用户';
+          selectedHint.className = 'ops-hint is-warn';
         } else if (u.wechat?.connected) {
-          targetHint.textContent = `用户「${u.username}」当前微信在线，发出后将立即投递。`;
-          targetHint.className = 'ops-hint is-ok';
+          selectedHint.textContent = `已选「${u.username}」· 微信在线，发出后立即送达`;
+          selectedHint.className = 'ops-hint is-ok';
         } else if (u.wechat?.linked) {
-          targetHint.textContent = `用户「${u.username}」已绑定微信但当前离线，将进入队列并在重连后送达。`;
-          targetHint.className = 'ops-hint';
+          selectedHint.textContent = `已选「${u.username}」· 微信已绑定但当前离线，将排队待重连送达`;
+          selectedHint.className = 'ops-hint';
         } else {
-          targetHint.textContent = `用户「${u.username}」尚未绑定微信，暂无法通过微信窗口发送。`;
-          targetHint.className = 'ops-hint is-warn';
+          selectedHint.textContent = `已选「${u.username}」· 尚未绑定微信，暂不可发送`;
+          selectedHint.className = 'ops-hint is-warn';
         }
+        updateFooterSummary();
       }
 
-      function updateUserSelect() {
+      function renderUserRows() {
         const q = draft.userQuery.trim().toLocaleLowerCase();
-        const filtered = sortedUsers().filter(u => !q || u.username.toLocaleLowerCase().includes(q));
-        select.replaceChildren();
+        const filtered = sortedUsers().filter(u => {
+          if (q && !u.username.toLocaleLowerCase().includes(q)) return false;
+          if (userPickerFilter === 'connected' && !u.wechat?.connected) return false;
+          if (userPickerFilter === 'linked' && !u.wechat?.linked) return false;
+          return true;
+        });
+        userListEl.replaceChildren();
         if (!filtered.length) {
-          const opt = el('option', '', '无匹配用户');
-          opt.value = '';
-          select.append(opt);
-          draft.targetUserId = '';
-        } else {
-          if (!filtered.some(u => u.id === draft.targetUserId)) {
-            draft.targetUserId = filtered[0].id;
-          }
-          for (const u of filtered) {
-            const opt = el('option', '', userOptionLabel(u));
-            opt.value = u.id;
-            opt.selected = u.id === draft.targetUserId;
-            select.append(opt);
-          }
+          userListEl.append(el('p', 'ops-user-empty', '没有匹配的用户'));
+          updateSelectedHint();
+          return;
         }
-        updateTargetHint();
+        for (const u of filtered) {
+          const isSelected = u.id === draft.targetUserId;
+          const row = el('button', `ops-user-option${isSelected ? ' selected' : ''}${!u.wechat?.linked ? ' is-unbound' : ''}`);
+          row.type = 'button';
+          row.disabled = sending;
+          row.dataset.id = u.id;
+          const avatar = el('span', 'ops-user-avatar', u.role === 'guest' ? '客' : (u.username[0] || 'U').toUpperCase());
+          const info = el('span', 'ops-user-info');
+          const nameLine = el('span', 'ops-user-name-line');
+          nameLine.append(el('strong', '', u.username));
+          if (u.role === 'admin') nameLine.append(el('small', 'dash-pill role', '管理员'));
+          if (u.role === 'guest') nameLine.append(el('small', 'dash-pill harness-codex', '游客'));
+          info.append(nameLine);
+
+          const statusCls = u.wechat?.connected ? 'tone-green' : u.wechat?.linked ? 'tone-amber' : 'tone-neutral';
+          const statusTxt = u.wechat?.connected ? '微信在线' : u.wechat?.linked ? '离线已绑定' : '未绑定微信';
+          const right = el('span', 'ops-user-right');
+          right.append(el('span', `dash-tag ${statusCls}`, statusTxt));
+          if (isSelected) right.append(el('span', 'ops-check-mark', '✓'));
+
+          row.append(avatar, info, right);
+          row.onclick = () => {
+            draft.targetUserId = u.id;
+            draft.error = '';
+            resetRequestId();
+            renderUserRows();
+            updateSelectedHint();
+          };
+          userListEl.append(row);
+        }
+        updateSelectedHint();
       }
 
-      updateUserSelect();
-      userField.append(search, select, targetHint);
-      form.append(userField);
+      search.oninput = () => {
+        draft.userQuery = search.value;
+        renderUserRows();
+      };
+
+      renderUserRows();
+      pickerBox.append(pickerTop, userListEl, selectedHint);
+      form.append(pickerBox);
     } else {
       const allBox = el('div', 'ops-broadcast-box');
-      const checkLabel = el('label', 'check-label');
+      const total = Math.max(1, counts.total);
+      const bar = el('div', 'ops-reach-bar');
+      if (counts.connected) {
+        const seg = el('span', 'ops-reach-seg is-online');
+        seg.style.width = `${(counts.connected / total) * 100}%`;
+        seg.title = `在线 ${counts.connected} 人`;
+        bar.append(seg);
+      }
+      if (counts.offlineLinked) {
+        const seg = el('span', `ops-reach-seg is-offline${draft.onlyConnected ? ' is-muted' : ''}`);
+        seg.style.width = `${(counts.offlineLinked / total) * 100}%`;
+        seg.title = `离线已绑定 ${counts.offlineLinked} 人`;
+        bar.append(seg);
+      }
+      if (counts.unbound) {
+        const seg = el('span', 'ops-reach-seg is-unbound');
+        seg.style.width = `${(counts.unbound / total) * 100}%`;
+        seg.title = `未绑定 ${counts.unbound} 人`;
+        bar.append(seg);
+      }
+
+      const legend = el('div', 'ops-reach-legend');
+      legend.append(
+        el('span', 'ops-legend-item is-online', `在线直达 ${counts.connected}`),
+        el('span', 'ops-legend-item is-offline', `离线排队 ${draft.onlyConnected ? 0 : counts.offlineLinked}`),
+        el('span', 'ops-legend-item is-unbound', `自动跳过 ${draft.onlyConnected ? counts.offlineLinked + counts.unbound : counts.unbound}`)
+      );
+
+      const checkLabel = el('label', 'check-label ops-online-toggle');
       const check = el('input');
       check.type = 'checkbox';
       check.id = 'ops-only-connected';
@@ -217,95 +436,163 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
         resetRequestId();
         render();
       };
-      checkLabel.append(check, document.createTextNode('仅发送给当前微信在线的用户'));
+      checkLabel.append(check, document.createTextNode('仅发送给当前微信在线的用户（不给离线用户入队）'));
 
-      const reach = draft.onlyConnected ? counts.connected : counts.linked;
-      const skipped = Math.max(0, counts.total - reach);
-      const summary = el(
-        'p',
-        `ops-hint${reach > 0 ? ' is-ok' : ' is-warn'}`,
-        draft.onlyConnected
-          ? `将向 ${reach} 位当前微信在线用户发送，其余 ${skipped} 位（离线或未绑定）自动跳过。`
-          : `将向 ${reach} 位已绑定微信用户发送（其中 ${counts.connected} 位在线，${counts.offlineLinked} 位离线待重连送达），另 ${counts.unbound} 位未绑定微信自动跳过。`
-      );
-      allBox.append(checkLabel, summary);
+      allBox.append(bar, legend, checkLabel);
       form.append(allBox);
     }
 
-    // Title
-    const titleField = el('div', 'ops-field');
-    const titleLabel = el('label', 'ops-label', '通知标题（可选）');
-    titleLabel.htmlFor = 'ops-notice-title';
+    // Step 2: Content & Images
+    const contentSection = el('div', 'ops-field');
+    contentSection.append(el('span', 'ops-label', '2. 编辑通知内容与图片'));
+
     const titleInput = el('input', 'ops-input');
     titleInput.id = 'ops-notice-title';
     titleInput.maxLength = 80;
-    titleInput.placeholder = '例如：系统更新通知、功能上线提醒';
+    titleInput.placeholder = '通知标题（可选，如：功能上新、维护通知）';
     titleInput.value = draft.title;
     titleInput.disabled = sending;
-    titleField.append(titleLabel, titleInput);
-    form.append(titleField);
 
-    // Content
-    const contentField = el('div', 'ops-field');
-    const contentHead = el('div', 'ops-label-row');
-    const contentLabel = el('label', 'ops-label', '站内信正文');
-    contentLabel.htmlFor = 'ops-notice-content';
-    const charCount = el('span', 'dash-muted', `${draft.content.trim().length} / 3000`);
-    contentHead.append(contentLabel, charCount);
+    const textWrap = el('div', 'ops-textarea-wrap');
     const contentInput = el('textarea', 'ops-textarea');
     contentInput.id = 'ops-notice-content';
-    contentInput.rows = 5;
+    contentInput.rows = 4;
     contentInput.maxLength = 3000;
-    contentInput.required = true;
-    contentInput.placeholder = '输入要通过微信消息窗口发送给用户的通知内容…';
+    contentInput.placeholder = '输入正文内容…（如只发图片可留空；也可直接 Ctrl+V / ⌘V 粘贴截图）';
     contentInput.value = draft.content;
     contentInput.disabled = sending;
-    contentField.append(contentHead, contentInput);
-    form.append(contentField);
+    const charCount = el('span', 'ops-char-count', `${draft.content.trim().length} / 3000`);
+    textWrap.append(contentInput, charCount);
 
-    // Preview
-    const previewBox = el('div', 'ops-preview');
-    previewBox.append(el('span', 'ops-preview-label', '微信消息预览'));
-    const previewBody = el('pre', 'ops-preview-body', formatPreview(draft.title, draft.content));
-    previewBox.append(previewBody);
-    form.append(previewBox);
-
-    const syncPreview = () => {
-      draft.title = titleInput.value;
-      draft.content = contentInput.value;
-      draft.error = '';
-      resetRequestId();
-      charCount.textContent = `${draft.content.trim().length} / 3000`;
-      previewBody.textContent = formatPreview(draft.title, draft.content);
-      if (!errEl.hidden) errEl.hidden = true;
+    // Image uploader
+    const imgZone = el('div', 'ops-image-zone');
+    const fileInput = el('input');
+    fileInput.type = 'file';
+    fileInput.id = 'ops-image-input';
+    fileInput.accept = 'image/png,image/jpeg,image/gif,image/webp';
+    fileInput.multiple = true;
+    fileInput.hidden = true;
+    fileInput.onchange = () => {
+      if (fileInput.files?.length) void uploadImageFiles(fileInput.files);
+      fileInput.value = '';
     };
-    titleInput.oninput = syncPreview;
-    contentInput.oninput = syncPreview;
+
+    const imgToolbar = el('div', 'ops-image-toolbar');
+    const addImgBtn = el('button', 'secondary ops-add-img-btn', uploadingCount ? `正在上传 (${uploadingCount})…` : `＋ 添加图片（${draft.images.length}/${MAX_IMAGES}）`);
+    addImgBtn.type = 'button';
+    addImgBtn.disabled = sending || uploadingCount > 0 || draft.images.length >= MAX_IMAGES;
+    addImgBtn.onclick = () => fileInput.click();
+    imgToolbar.append(addImgBtn, el('span', 'dash-muted', '支持 PNG/JPG/GIF/WebP · 拖入或粘贴截图 · 单张 ≤ 20 MB'));
+    imgZone.append(fileInput, imgToolbar);
+
+    if (draft.images.length) {
+      const thumbs = el('div', 'ops-thumb-grid');
+      draft.images.forEach((img, idx) => {
+        const tile = el('div', 'ops-thumb-tile');
+        const picBtn = el('button', 'ops-thumb-open');
+        picBtn.type = 'button';
+        picBtn.title = `${img.name} (${fmtSize(img.size)}) · 点击放大`;
+        picBtn.onclick = () => openLightbox(imageUrl(img.id), `${img.name} · ${fmtSize(img.size)}`);
+        const pic = el('img', 'ops-thumb-img');
+        pic.src = imageUrl(img.id);
+        pic.alt = img.name;
+        picBtn.append(pic);
+
+        const removeBtn = el('button', 'ops-thumb-remove', '×');
+        removeBtn.type = 'button';
+        removeBtn.title = '移除图片';
+        removeBtn.disabled = sending;
+        removeBtn.onclick = () => {
+          draft.images.splice(idx, 1);
+          resetRequestId();
+          render();
+        };
+
+        const meta = el('span', 'ops-thumb-size', fmtSize(img.size));
+        tile.append(picBtn, removeBtn, meta);
+        thumbs.append(tile);
+      });
+      imgZone.append(thumbs);
+    }
+
+    // Drag & drop + paste onto form
+    imgZone.ondragover = e => { e.preventDefault(); imgZone.classList.add('is-dragover'); };
+    imgZone.ondragleave = () => imgZone.classList.remove('is-dragover');
+    imgZone.ondrop = e => {
+      e.preventDefault();
+      imgZone.classList.remove('is-dragover');
+      if (e.dataTransfer?.files?.length) void uploadImageFiles(e.dataTransfer.files);
+    };
+    form.onpaste = e => {
+      const items = [...(e.clipboardData?.items || [])];
+      const files = items.filter(it => it.kind === 'file' && it.type.startsWith('image/')).map(it => it.getAsFile()).filter(Boolean);
+      if (files.length) {
+        e.preventDefault();
+        void uploadImageFiles(files);
+      }
+    };
+
+    contentSection.append(titleInput, textWrap, imgZone);
+    form.append(contentSection);
+
+    // Live WeChat Preview
+    const previewWrap = el('div', 'ops-preview-wrap');
+    renderPreview(previewWrap);
+    form.append(previewWrap);
 
     const errEl = el('p', 'error', draft.error || '');
     errEl.role = 'alert';
     errEl.hidden = !draft.error;
     form.append(errEl);
 
-    const actions = el('div', 'ops-actions');
+    const syncLive = () => {
+      draft.title = titleInput.value;
+      draft.content = contentInput.value;
+      draft.error = '';
+      resetRequestId();
+      charCount.textContent = `${draft.content.trim().length} / 3000`;
+      renderPreview(previewWrap);
+      updateFooterSummary();
+      if (!errEl.hidden) errEl.hidden = true;
+    };
+    titleInput.oninput = syncLive;
+    contentInput.oninput = syncLive;
+
+    // Footer action bar
+    const footer = el('div', 'ops-footer');
+    updateFooterSummary();
+    const btns = el('div', 'ops-footer-actions');
+    const clearBtn = el('button', 'text-button', '清空');
+    clearBtn.type = 'button';
+    clearBtn.disabled = sending || uploadingCount > 0 || (!draft.title && !draft.content && !draft.images.length);
+    clearBtn.onclick = () => {
+      draft.title = '';
+      draft.content = '';
+      draft.images = [];
+      draft.error = '';
+      resetRequestId();
+      render();
+    };
     const submitBtn = el(
       'button',
       'primary',
-      sending ? '正在发送…' : draft.scope === 'all' ? '发送给全部目标用户' : '发送给该用户'
+      sending ? '正在发送…' : draft.scope === 'all' ? '群发给目标用户' : '发送微信站内信'
     );
     submitBtn.id = 'ops-send-submit';
     submitBtn.type = 'submit';
-    submitBtn.disabled = sending;
-    actions.append(submitBtn);
-    form.append(actions);
+    submitBtn.disabled = sending || uploadingCount > 0;
+    btns.append(clearBtn, submitBtn);
+    footer.append(footerSummary, btns);
+    form.append(footer);
 
     form.onsubmit = async e => {
       e.preventDefault();
-      if (sending) return;
+      if (sending || uploadingCount > 0) return;
       const content = contentInput.value.trim();
       const title = titleInput.value.trim();
-      if (!content) {
-        draft.error = '请输入站内信正文';
+      const imageIds = draft.images.map(i => i.id);
+      if (!content && !imageIds.length) {
+        draft.error = '请输入站内信正文，或至少添加一张图片';
         errEl.textContent = draft.error;
         errEl.hidden = false;
         return;
@@ -324,7 +611,8 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
           errEl.hidden = false;
           return;
         }
-        if (!confirm(`确定要向 ${reach} 位用户发送微信站内信吗？发送后无法撤回。`)) return;
+        const mediaNote = imageIds.length ? `（含 ${imageIds.length} 张图片）` : '';
+        if (!confirm(`确定要向 ${reach} 位用户群发微信站内信${mediaNote}吗？发出后无法撤回。`)) return;
       }
 
       sending = true;
@@ -336,18 +624,21 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
           scope: draft.scope,
           title,
           content,
+          ...(imageIds.length ? { imageIds } : {}),
           ...(draft.scope === 'user' ? { targetUserId: draft.targetUserId } : { onlyConnected: draft.onlyConnected }),
         };
         const res = await api('/admin/notices', payload);
         draft.title = '';
         draft.content = '';
+        draft.images = [];
         draft.error = '';
         resetRequestId();
         expandedNoticeId = res.notice.id;
         expandedDetail = res.notice;
+        recipientFilter = 'all';
         toast(
           res.notice.scope === 'all'
-            ? `已入队群发站内信（目标 ${res.notice.stats.queued} 人，跳过 ${res.notice.stats.skipped} 人）`
+            ? `已群发站内信（入队 ${res.notice.stats.queued} 人，跳过 ${res.notice.stats.skipped} 人）`
             : `已向 ${res.notice.targetUsername || '用户'} 发送站内信`
         );
         await refresh();
@@ -373,6 +664,7 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
     }
     expandedNoticeId = id;
     expandedDetail = null;
+    recipientFilter = 'all';
     const seq = ++detailSeq;
     render();
     try {
@@ -387,18 +679,32 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
 
   function renderHistory() {
     const card = el('section', 'dash-card ops-history-card');
-    const head = el('div', 'dash-card-head');
-    head.append(el('h3', '', '发送记录'), el('span', 'dash-muted', `最近 ${notices.length} 条 · 点击查看投递明细`));
+    const head = el('div', 'dash-card-head ops-history-head');
+    head.append(el('h3', '', '发送记录与投递状态'));
+
+    const filters = el('div', 'ops-mini-pills');
+    for (const [val, label] of [['all', '全部'], ['user', '单发'], ['all-scope', '群发']]) {
+      const b = el('button', `ops-mini-pill${historyFilter === val ? ' active' : ''}`, label);
+      b.type = 'button';
+      b.onclick = () => {
+        historyFilter = val;
+        render();
+      };
+      filters.append(b);
+    }
+    head.append(filters);
     card.append(head);
 
-    if (!notices.length) {
-      card.append(el('p', 'dash-empty', '还没有发送过站内信'));
+    const visible = notices.filter(n => historyFilter === 'all' || (historyFilter === 'user' ? n.scope === 'user' : n.scope === 'all'));
+    if (!visible.length) {
+      card.append(el('p', 'dash-empty', notices.length ? '当前筛选下暂无记录' : '还没有发送过站内信'));
       return card;
     }
 
     const list = el('div', 'dash-list ops-notice-list');
-    for (const n of notices) {
-      const wrap = el('article', `ops-notice-item${expandedNoticeId === n.id ? ' is-open' : ''}`);
+    for (const n of visible) {
+      const isOpen = expandedNoticeId === n.id;
+      const wrap = el('article', `ops-notice-item${isOpen ? ' is-open' : ''}`);
       const btn = el('button', 'ops-notice-summary');
       btn.type = 'button';
       btn.onclick = () => void toggleDetail(n.id);
@@ -406,42 +712,112 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
       const top = el('div', 'ops-notice-top');
       top.append(
         el('span', `dash-pill ${n.scope === 'all' ? 'ops-scope-all' : 'ops-scope-user'}`, n.scope === 'all' ? '全部用户' : `@${n.targetUsername || '单用户'}`),
-        el('strong', 'ops-notice-title', n.title || n.content.slice(0, 36)),
+        el('strong', 'ops-notice-title', n.title || (n.content ? n.content.slice(0, 36) : `[图片通知 · ${n.images?.length || 0} 张]`)),
         el('small', 'dash-muted', fmtTime(n.createdAt))
       );
 
-      const preview = el('p', 'ops-notice-excerpt', n.content.length > 90 ? n.content.slice(0, 90) + '…' : n.content);
+      if (n.content) {
+        btn.append(top, el('p', 'ops-notice-excerpt', n.content.length > 96 ? n.content.slice(0, 96) + '…' : n.content));
+      } else {
+        btn.append(top);
+      }
+
+      if (n.images?.length) {
+        const strip = el('div', 'ops-notice-thumbs');
+        for (const img of n.images.slice(0, 4)) {
+          const pic = el('img', 'ops-mini-thumb');
+          pic.src = imageUrl(img.id);
+          pic.alt = img.name;
+          pic.loading = 'lazy';
+          strip.append(pic);
+        }
+        if (n.images.length > 4) strip.append(el('span', 'ops-mini-thumb-more', `+${n.images.length - 4}`));
+        btn.append(strip);
+      }
+
+      const s = n.stats;
+      const denom = Math.max(1, s.queued);
+      const prog = el('div', 'ops-delivery-bar');
+      if (s.sent) { const p = el('span', 'ops-bar-sent'); p.style.width = `${(s.sent / denom) * 100}%`; prog.append(p); }
+      if (s.pending + s.sending) { const p = el('span', 'ops-bar-pending'); p.style.width = `${((s.pending + s.sending) / denom) * 100}%`; prog.append(p); }
+      if (s.failed + s.unknown) { const p = el('span', 'ops-bar-failed'); p.style.width = `${((s.failed + s.unknown) / denom) * 100}%`; prog.append(p); }
+      btn.append(prog);
 
       const badges = el('div', 'ops-stat-pills');
-      const s = n.stats;
       if (s.sent) badges.append(el('span', 'dash-tag tone-green', `已送达 ${s.sent}`));
       if (s.pending + s.sending) badges.append(el('span', 'dash-tag tone-amber', `待投递 ${s.pending + s.sending}`));
       if (s.failed) badges.append(el('span', 'dash-tag tone-red', `失败 ${s.failed}`));
       if (s.unknown) badges.append(el('span', 'dash-tag tone-amber', `未确认 ${s.unknown}`));
       if (s.skipped) badges.append(el('span', 'dash-tag tone-neutral', `跳过 ${s.skipped}`));
+      btn.append(badges);
 
-      btn.append(top, preview, badges);
       wrap.append(btn);
 
-      if (expandedNoticeId === n.id) {
+      if (isOpen) {
         const detail = el('div', 'ops-notice-detail');
         if (!expandedDetail || expandedDetail.id !== n.id) {
           detail.append(el('p', 'dash-muted', '正在加载投递明细…'));
         } else {
-          const full = el('pre', 'ops-detail-text', expandedDetail.formattedText);
-          detail.append(full);
+          if (expandedDetail.formattedText) {
+            detail.append(el('pre', 'ops-detail-text', expandedDetail.formattedText));
+          }
+          if (expandedDetail.images?.length) {
+            const gallery = el('div', 'ops-detail-gallery');
+            for (const img of expandedDetail.images) {
+              const gBtn = el('button', 'ops-detail-img-btn');
+              gBtn.type = 'button';
+              gBtn.title = `${img.name} · 点击查看大图`;
+              gBtn.onclick = () => openLightbox(imageUrl(img.id), `${img.name} · ${fmtSize(img.size)}`);
+              const pic = el('img', 'ops-detail-img');
+              pic.src = imageUrl(img.id);
+              pic.alt = img.name;
+              gBtn.append(pic);
+              gallery.append(gBtn);
+            }
+            detail.append(gallery);
+          }
+
+          const allRecs = expandedDetail.recipients || [];
+          if (allRecs.length > 1) {
+            const rFilters = el('div', 'ops-mini-pills');
+            for (const [val, label] of [
+              ['all', `全部 ${allRecs.length}`],
+              ['sent', `已送达 ${expandedDetail.stats.sent}`],
+              ['pending', `待投递 ${expandedDetail.stats.pending + expandedDetail.stats.sending}`],
+              ['failed', `异常 ${expandedDetail.stats.failed + expandedDetail.stats.unknown}`],
+              ['skipped', `跳过 ${expandedDetail.stats.skipped}`],
+            ]) {
+              const fb = el('button', `ops-mini-pill${recipientFilter === val ? ' active' : ''}`, label);
+              fb.type = 'button';
+              fb.onclick = () => { recipientFilter = val; render(); };
+              rFilters.append(fb);
+            }
+            detail.append(rFilters);
+          }
+
+          const filteredRecs = allRecs.filter(r => {
+            if (recipientFilter === 'all') return true;
+            if (recipientFilter === 'pending') return r.status === 'pending' || r.status === 'sending';
+            if (recipientFilter === 'failed') return r.status === 'failed' || r.status === 'unknown';
+            return r.status === recipientFilter;
+          });
+
           const recList = el('div', 'ops-recipient-list');
-          for (const r of expandedDetail.recipients || []) {
-            const row = el('div', 'ops-recipient-row');
-            const left = el('div', 'ops-recipient-main');
-            const nameBtn = el('button', 'text-button ops-recipient-name', r.username);
-            nameBtn.type = 'button';
-            nameBtn.onclick = () => onOpenUser?.({ id: r.userId, username: r.username, assistantId: r.assistantId });
-            left.append(nameBtn);
-            if (r.reason) left.append(el('span', 'ops-recipient-reason', r.reason));
-            const badgeInfo = deliveryLabels[r.status] || { text: r.status, cls: 'tone-neutral' };
-            row.append(left, el('span', `dash-tag ${badgeInfo.cls}`, badgeInfo.text));
-            recList.append(row);
+          if (!filteredRecs.length) {
+            recList.append(el('p', 'dash-muted', '当前状态无用户'));
+          } else {
+            for (const r of filteredRecs) {
+              const row = el('div', 'ops-recipient-row');
+              const left = el('div', 'ops-recipient-main');
+              const nameBtn = el('button', 'text-button ops-recipient-name', r.username);
+              nameBtn.type = 'button';
+              nameBtn.onclick = () => onOpenUser?.({ id: r.userId, username: r.username, assistantId: r.assistantId });
+              left.append(nameBtn);
+              if (r.reason) left.append(el('span', 'ops-recipient-reason', r.reason));
+              const badgeInfo = deliveryLabels[r.status] || { text: r.status, cls: 'tone-neutral' };
+              row.append(left, el('span', `dash-tag ${badgeInfo.cls}`, badgeInfo.text));
+              recList.append(row);
+            }
           }
           detail.append(recList);
         }
@@ -475,7 +851,7 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
 
     root.append(renderKpis());
 
-    const grid = el('div', 'dash-two-col ops-grid');
+    const grid = el('div', 'ops-layout');
     grid.append(renderComposer(), renderHistory());
     root.append(grid);
 
@@ -524,9 +900,13 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
     notices = [];
     loading = false;
     sending = false;
+    uploadingCount = 0;
     lastUpdated = null;
     expandedNoticeId = null;
     expandedDetail = null;
+    historyFilter = 'all';
+    recipientFilter = 'all';
+    userPickerFilter = 'all';
     draft = {
       scope: 'user',
       targetUserId: '',
@@ -534,6 +914,7 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
       onlyConnected: false,
       title: '',
       content: '',
+      images: [],
       requestId: newRequestId(),
       error: '',
     };
