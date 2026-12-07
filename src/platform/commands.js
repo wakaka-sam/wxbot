@@ -74,8 +74,24 @@ function perform(engine,id,command,requestId,now,source){
   return {text:`已创建：${task.name}\nID：${task.id}\n下次：${time(task.next_run_at)}（北京时间）\n/task ${task.id} 查看或管理。`};
  }
 
- if(['status','settings','whoami','stop'].includes(name)&&args)invalid(help(name));
+ if(['status','settings','whoami','account','stop','new'].includes(name)&&args)invalid(help(name));
  if(name==='whoami')return {text:`账号：${engine.store.user(a.user_id).role==='guest'?'游客（尚未绑定账号）':engine.store.user(a.user_id).username}\n助手：${a.name}\n角色：${engine.store.user(a.user_id).role==='admin'?'管理员':engine.store.user(a.user_id).role==='guest'?'游客':'普通用户'}\n仅操作当前账号自己的任务、会话和文件。`};
+ if(name==='account'){
+  const u=engine.store.user(a.user_id),base=(engine.publicUrl||'').replace(/\/+$/,'');
+  if(u.role==='guest'){
+   const used=engine.store.guestTurnsUsed(id),limit=RUNTIME_LIMITS.guestTurnLimit||30;
+   const bindUrl=engine.guestBindUrl(id);
+   const link=bindUrl||'在网页端点击「绑定账号」';
+   const note=bindUrl?'下方为一次性专属绑定链接（15 分钟内有效），直接在微信或任意浏览器点开即可绑定当前微信空间，保留全部对话、文件、自动任务与微信连接并解除轮数限制：':'绑定账号可永久保留当前对话、文件、自动任务及微信连接并解除轮数限制：';
+   return {text:`当前账号：游客（尚未绑定）\n助手：${a.name}\n游客体验额度：已用 ${used}/${limit} 轮（剩余 ${Math.max(0,limit-used)} 轮）\n${note}\n${link}`};
+  }
+  return {text:`当前账号：${u.username}\n角色：${u.role==='admin'?'管理员':'正式账号'}\n绑定邮箱：${u.email||'尚未绑定（可在网页账号设置中绑定）'}\n助手：${a.name}${base?`\n工作台：${base}/`:''}`};
+ }
+ if(name==='new'){
+  const cancelled=engine.store.cancelPending(id);
+  engine.store.thread(id,null);
+  return {text:`已开启新对话：后续消息将从全新上下文开始，历史记录与工作区记忆文件仍保留。${cancelled?`（已取消 ${cancelled} 条排队消息）`:''}`,stop:runtime?.active||null,afterCommit:()=>{void runtime?.harness?.close?.().catch(()=>{});}};
+ }
  if(name==='settings')return {text:`当前参数（只读）\n模型：${assistantModel(engine.store,id,runtime)}（/modellist 查看列表，/model 切换）\n默认时区：Asia/Shanghai（北京时间）\n自动任务：最多 20 个未结束，间隔最短 1 分钟\n待办与收藏：各最多 1000 条，待办截止时间在未来一年内\n附件：每条最多 10 个，网页总量 ${MAX_MEDIA_SIZE/1024/1024} MB\n智能执行：单轮最多 ${RUNTIME_LIMITS.turnTimeout/60000} 分钟，无活动 ${RUNTIME_LIMITS.stallTimeout/60000} 分钟停止\n工具错误：连续 ${RUNTIME_LIMITS.maxToolFailures} 次失败或任务工具同错 ${RUNTIME_LIMITS.sameScheduleErrors} 次停止\n微信：每次新微信输入后最多 ${connection?.replyBudget?.limit||10} 条回复，网页输入不刷新额度\n轻量提醒到点不调用模型；/status 查看实时状态。`};
  if(name==='status'){
   const counts=engine.store.db.prepare('SELECT state,COUNT(*) n FROM outbox WHERE assistant_id=? GROUP BY state').all(id),count=state=>counts.find(r=>r.state===state)?.n||0;

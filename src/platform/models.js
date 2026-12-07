@@ -315,3 +315,25 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
     return submitCommand(engine, id, text, source, key, command, attachments, outcome);
   });
 }
+
+export async function switchAssistantModel(engine, id, query) {
+  const runtime = engine.runtimes.get(id);
+  const kind = harnessKindFor(runtime);
+  const defModel = defaultModel(kind);
+  const raw = String(query || '').trim();
+  if (!raw) throw new AppError(400, '请选择要切换的模型');
+  if (['default', 'reset', '默认'].includes(raw.toLowerCase())) {
+    engine.store.del(`assistant-model:${id}`);
+    runtime?.harness?.setModel?.(defModel);
+    engine.store.audit(engine.store.assistant(id).user_id, 'model-switch', defModel);
+    engine.publish(id, 'assistant', engine.snapshot(id));
+    return { model: defModel, isDefault: true, assistant: engine.snapshot(id) };
+  }
+  const models = await listHarnessModels(engine, id);
+  const chosen = resolveModelChoice(raw, models);
+  engine.store.set(`assistant-model:${id}`, chosen.id);
+  runtime?.harness?.setModel?.(chosen.id);
+  engine.store.audit(engine.store.assistant(id).user_id, 'model-switch', chosen.id);
+  engine.publish(id, 'assistant', engine.snapshot(id));
+  return { model: chosen.id, label: formatModelLabel(chosen), isDefault: chosen.id === defModel, assistant: engine.snapshot(id) };
+}

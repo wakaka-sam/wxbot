@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 export class AppError extends Error {
   constructor(status, message, code = 'ERROR', details) { super(message); Object.assign(this, { status, code, details }); }
 }
@@ -24,13 +24,19 @@ export class PlatformStore {
       CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY AUTOINCREMENT,actor_id TEXT,action TEXT NOT NULL,target_id TEXT,created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS token_usage(seq INTEGER PRIMARY KEY AUTOINCREMENT,assistant_id TEXT NOT NULL REFERENCES assistants(id),job_id TEXT,harness TEXT NOT NULL,model TEXT NOT NULL,input_tokens INTEGER NOT NULL DEFAULT 0,output_tokens INTEGER NOT NULL DEFAULT 0,cached_read_tokens INTEGER NOT NULL DEFAULT 0,cached_write_tokens INTEGER NOT NULL DEFAULT 0,thought_tokens INTEGER NOT NULL DEFAULT 0,total_tokens INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS token_usage_assistant ON token_usage(assistant_id,created_at);
-      CREATE INDEX IF NOT EXISTS token_usage_created ON token_usage(created_at);`);
+      CREATE INDEX IF NOT EXISTS token_usage_created ON token_usage(created_at);
+      CREATE TABLE IF NOT EXISTS web_visits(day TEXT NOT NULL,visitor_id TEXT NOT NULL,first_at TEXT NOT NULL,last_at TEXT NOT NULL,views INTEGER NOT NULL DEFAULT 1,path TEXT NOT NULL DEFAULT '/',is_mobile INTEGER NOT NULL DEFAULT 0,user_id TEXT,PRIMARY KEY(day,visitor_id));
+      CREATE INDEX IF NOT EXISTS web_visits_day ON web_visits(day);
+      CREATE TABLE IF NOT EXISTS email_verifications(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),email TEXT NOT NULL,code_hash TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,expires_at INTEGER NOT NULL,used_at TEXT,created_at TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS email_verifications_user ON email_verifications(user_id,created_at);
+      CREATE TABLE IF NOT EXISTS guest_bind_tokens(hash TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),assistant_id TEXT NOT NULL REFERENCES assistants(id),expires_at INTEGER NOT NULL,used_at TEXT,created_at TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS guest_bind_tokens_user ON guest_bind_tokens(user_id,created_at);`);
     if(!this.db.prepare('PRAGMA table_info(messages)').all().some(c=>c.name==='attachments'))this.db.exec("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
-    for(const [table,columns] of Object.entries({jobs:{started_at:'TEXT',finished_at:'TEXT',error:'TEXT',execution_mode:"TEXT NOT NULL DEFAULT 'agent'",reminder_text:'TEXT',manual:"INTEGER NOT NULL DEFAULT 0",request_id:'TEXT'},outbox:{job_id:'TEXT',updated_at:'TEXT'}})){
+    for(const [table,columns] of Object.entries({users:{email:'TEXT',email_verified_at:'TEXT'},jobs:{started_at:'TEXT',finished_at:'TEXT',error:'TEXT',execution_mode:"TEXT NOT NULL DEFAULT 'agent'",reminder_text:'TEXT',manual:"INTEGER NOT NULL DEFAULT 0",request_id:'TEXT'},outbox:{job_id:'TEXT',updated_at:'TEXT'}})){
       const existing=new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map(c=>c.name));
       for(const [column,type] of Object.entries(columns))if(!existing.has(column))this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
     }
-    this.db.exec('CREATE INDEX IF NOT EXISTS outbox_job ON outbox(job_id); CREATE UNIQUE INDEX IF NOT EXISTS jobs_manual_request ON jobs(assistant_id,request_id);');
+    this.db.exec("CREATE INDEX IF NOT EXISTS outbox_job ON outbox(job_id); CREATE UNIQUE INDEX IF NOT EXISTS jobs_manual_request ON jobs(assistant_id,request_id); CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users(lower(email)) WHERE email IS NOT NULL AND email != '';");
   }
   tx(fn) {
     const depth=this.transactionDepth||0,savepoint=`nested_${depth}`;this.db.exec(depth?`SAVEPOINT ${savepoint}`:'BEGIN IMMEDIATE');this.transactionDepth=depth+1;
@@ -38,15 +44,73 @@ export class PlatformStore {
     catch(error){if(depth){this.db.exec(`ROLLBACK TO ${savepoint}`);this.db.exec(`RELEASE ${savepoint}`);}else this.db.exec('ROLLBACK');throw error;}
     finally{this.transactionDepth=depth;}
   }
-  user(id) { return this.db.prepare('SELECT id,username,role,created_at FROM users WHERE id=?').get(id); }
+  user(id) { return this.db.prepare('SELECT id,username,role,email,email_verified_at,created_at FROM users WHERE id=?').get(id); }
   userByName(name) { return this.db.prepare('SELECT * FROM users WHERE username=?').get(name); }
+  userByEmail(email) { return this.db.prepare('SELECT id,username,role,email,email_verified_at,created_at FROM users WHERE lower(email)=lower(?)').get(email); }
+  setUserEmail(userId, email) {
+    const clean = email ? String(email).trim().toLowerCase() : null;
+    try {
+      this.db.prepare('UPDATE users SET email=?,email_verified_at=? WHERE id=?').run(clean, clean ? now() : null, userId);
+    } catch (e) {
+      if (String(e.message).includes('UNIQUE')) throw new AppError(409, '该邮箱已被其他账号绑定');
+      throw e;
+    }
+    return this.user(userId);
+  }
   addUser(username, hash, role='user') {
     const id=randomUUID();
-    try { this.tx(()=>{this.db.prepare('INSERT INTO users VALUES(?,?,?,?,?)').run(id,username,hash,role,now());this.createAssistant(id,'我的助手');}); }
+    try { this.tx(()=>{this.db.prepare('INSERT INTO users(id,username,password_hash,role,created_at) VALUES(?,?,?,?,?)').run(id,username,hash,role,now());this.createAssistant(id,'我的助手');}); }
     catch(e) { if (String(e.message).includes('UNIQUE')) throw new AppError(409,'此用户名已注册'); throw e; }
     return this.user(id);
   }
-  users() { return this.db.prepare(`SELECT u.id,u.username,u.role,u.created_at,COUNT(a.id) AS assistants,COALESCE(SUM(a.active),0) AS active FROM users u LEFT JOIN assistants a ON a.user_id=u.id GROUP BY u.id ORDER BY u.created_at`).all(); }
+  users() { return this.db.prepare(`SELECT u.id,u.username,u.role,u.email,u.email_verified_at,u.created_at,COUNT(a.id) AS assistants,COALESCE(SUM(a.active),0) AS active FROM users u LEFT JOIN assistants a ON a.user_id=u.id GROUP BY u.id ORDER BY u.created_at`).all(); }
+  guestTurnsUsed(assistantId) {
+    return this.db.prepare("SELECT COUNT(*) n FROM jobs WHERE assistant_id=? AND kind='chat' AND state IN ('done','running','pending')").get(assistantId).n;
+  }
+  recordVisit({ visitorId, day, path = '/', isMobile = false, userId = null }) {
+    const ts = now();
+    this.db.prepare(`INSERT INTO web_visits(day,visitor_id,first_at,last_at,views,path,is_mobile,user_id) VALUES(?,?,?,?,1,?,?,?)
+      ON CONFLICT(day,visitor_id) DO UPDATE SET views=views+1,last_at=excluded.last_at,path=excluded.path,is_mobile=MAX(web_visits.is_mobile,excluded.is_mobile),user_id=COALESCE(excluded.user_id,web_visits.user_id)`).run(day, visitorId, ts, ts, path, isMobile ? 1 : 0, userId);
+  }
+  createEmailVerification({ userId, email, codeHash, expiresAt }) {
+    const id = randomUUID(), ts = now();
+    this.tx(() => {
+      this.db.prepare('UPDATE email_verifications SET used_at=? WHERE user_id=? AND used_at IS NULL').run(ts, userId);
+      this.db.prepare('INSERT INTO email_verifications(id,user_id,email,code_hash,attempts,expires_at,used_at,created_at) VALUES(?,?,?,?,0,?,NULL,?)').run(id, userId, email.toLowerCase(), codeHash, expiresAt, ts);
+    });
+    return id;
+  }
+  latestEmailVerification(userId, email) {
+    return this.db.prepare('SELECT * FROM email_verifications WHERE user_id=? AND lower(email)=lower(?) AND used_at IS NULL ORDER BY created_at DESC LIMIT 1').get(userId, email);
+  }
+  bumpEmailVerificationAttempt(id) {
+    this.db.prepare('UPDATE email_verifications SET attempts=attempts+1 WHERE id=?').run(id);
+  }
+  consumeEmailVerification(id) {
+    this.db.prepare('UPDATE email_verifications SET used_at=? WHERE id=?').run(now(), id);
+  }
+  issueGuestBindToken(userId, assistantId, ttlMs = 15 * 60 * 1000) {
+    const token = randomBytes(24).toString('base64url');
+    const hash = createHash('sha256').update(token).digest('hex');
+    const expiresAt = Date.now() + ttlMs, ts = now();
+    this.tx(() => {
+      this.db.prepare('DELETE FROM guest_bind_tokens WHERE expires_at<?').run(Date.now());
+      this.db.prepare('INSERT INTO guest_bind_tokens(hash,user_id,assistant_id,expires_at,used_at,created_at) VALUES(?,?,?,?,NULL,?)').run(hash, userId, assistantId, expiresAt, ts);
+    });
+    return { token, expiresAt };
+  }
+  inspectGuestBindToken(token) {
+    if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(token)) return null;
+    const hash = createHash('sha256').update(token).digest('hex');
+    const row = this.db.prepare(`SELECT t.hash,t.user_id,t.assistant_id,t.expires_at,u.role,a.name AS assistant_name,
+      (SELECT COUNT(*) FROM messages m WHERE m.assistant_id=t.assistant_id) AS message_count
+      FROM guest_bind_tokens t JOIN users u ON u.id=t.user_id JOIN assistants a ON a.id=t.assistant_id
+      WHERE t.hash=? AND t.used_at IS NULL AND t.expires_at>? AND u.role='guest'`).get(hash, Date.now());
+    return row ? { hash: row.hash, userId: row.user_id, assistantId: row.assistant_id, assistantName: row.assistant_name, messageCount: Number(row.message_count) || 0, expiresAt: row.expires_at } : null;
+  }
+  consumeGuestBindTokensForUser(userId) {
+    this.db.prepare('UPDATE guest_bind_tokens SET used_at=? WHERE user_id=? AND used_at IS NULL').run(now(), userId);
+  }
   conversationStats() { return this.db.prepare(`SELECT assistant_id,COUNT(*) AS messageCount,
     MAX(CASE WHEN role='user' THEN created_at END) AS lastUsedAt
     FROM messages GROUP BY assistant_id`).all(); }

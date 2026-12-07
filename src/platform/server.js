@@ -4,7 +4,11 @@ import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PlatformStore, AppError } from './store.js';
 import { Auth } from './auth.js';
+import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 import { Engine } from './engine.js';
+import { createMailer } from './mailer.js';
+import { RUNTIME_LIMITS } from './runtime-limits.js';
+import { listHarnessModels, switchAssistantModel, assistantModel, defaultModel, harnessKindFor } from './models.js';
 import { buildAdminDashboard } from './dashboard.js';
 import { startMailNotifications, mailOwner } from './mail-notifications.js';
 import {searchMessages,messageContext} from './history-search.js';
@@ -16,12 +20,15 @@ import {listWorkspace,previewWorkspaceFile,openWorkspaceFile,changeMemory} from 
 import { describeMedia } from '../media.js';
 import { Downloads, handleDownloads } from '../downloads.js';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
-const publicFiles={'/organizer.js':['organizer.js','text/javascript; charset=utf-8'],'/workspace-tools.js':['workspace-tools.js','text/javascript; charset=utf-8'],'/task-templates.js':['../../src/platform/task-templates.js','text/javascript; charset=utf-8'],'/':['index.html','text/html; charset=utf-8'],'/commands.js':['commands.js','text/javascript; charset=utf-8'],'/command-catalog.js':['../../src/platform/command-catalog.js','text/javascript; charset=utf-8'],'/app.js':['app.js','text/javascript; charset=utf-8'],'/dashboard.js':['dashboard.js','text/javascript; charset=utf-8'],'/uploads.js':['uploads.js','text/javascript; charset=utf-8'],'/files.js':['files.js','text/javascript; charset=utf-8'],'/schedules.js':['schedules.js','text/javascript; charset=utf-8'],'/style.css':['style.css','text/css; charset=utf-8'],'/favicon.svg':['../favicon.svg','image/svg+xml']};
+const publicFiles={'/router.js':['router.js','text/javascript; charset=utf-8'],'/markdown.js':['markdown.js','text/javascript; charset=utf-8'],'/organizer.js':['organizer.js','text/javascript; charset=utf-8'],'/workspace-tools.js':['workspace-tools.js','text/javascript; charset=utf-8'],'/task-templates.js':['../../src/platform/task-templates.js','text/javascript; charset=utf-8'],'/':['index.html','text/html; charset=utf-8'],'/commands.js':['commands.js','text/javascript; charset=utf-8'],'/command-catalog.js':['../../src/platform/command-catalog.js','text/javascript; charset=utf-8'],'/app.js':['app.js','text/javascript; charset=utf-8'],'/dashboard.js':['dashboard.js','text/javascript; charset=utf-8'],'/uploads.js':['uploads.js','text/javascript; charset=utf-8'],'/files.js':['files.js','text/javascript; charset=utf-8'],'/schedules.js':['schedules.js','text/javascript; charset=utf-8'],'/style.css':['style.css','text/css; charset=utf-8'],'/favicon.svg':['../favicon.svg','image/svg+xml']};
+const appRoutePatterns=[/^\/$/,/^\/(?:login|register|dashboard|schedules|todos|collections|files|history|notifications|pair|password|account)$/,/^\/admin\/users$/,/^\/admin\/users\/[a-f0-9-]+(?:\/files)?$/i];
+const isAppRoute=p=>{const c=p.length>1?p.replace(/\/+$/,''):p;return appRoutePatterns.some(r=>r.test(c));};
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY',
  'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"};
-export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR||join(root,'platform-data')),publicUrl=process.env.PLATFORM_PUBLIC_URL,adminUsername=process.env.PLATFORM_ADMIN_USERNAME||'admin',adminPassword=process.env.PLATFORM_ADMIN_PASSWORD,engineOptions={},downloadTokenFile=process.env.WXBOT_DOWNLOAD_TOKEN_FILE}={}){
+export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR||join(root,'platform-data')),publicUrl=process.env.PLATFORM_PUBLIC_URL,adminUsername=process.env.PLATFORM_ADMIN_USERNAME||'admin',adminPassword=process.env.PLATFORM_ADMIN_PASSWORD,engineOptions={},downloadTokenFile=process.env.WXBOT_DOWNLOAD_TOKEN_FILE,sendMail}={}){
  const downloads=new Downloads(join(dir,'downloads'),{publicUrl});
- const store=new PlatformStore(dir),auth=new Auth(store,{secure:publicUrl?.startsWith('https://')}),engine=new Engine(store,dir,{publishDownload:(...args)=>downloads.publish(...args),...engineOptions});
+ const mailer=createMailer({sendMail});
+ const store=new PlatformStore(dir),auth=new Auth(store,{secure:publicUrl?.startsWith('https://')}),engine=new Engine(store,dir,{publicUrl,publishDownload:(...args)=>downloads.publish(...args),...engineOptions});
  if(!store.users().some(u=>u.role==='admin')){if(!adminPassword){store.close();throw new Error('首次启动请设置 PLATFORM_ADMIN_PASSWORD（至少 10 位），用于初始化管理员');}await auth.register(adminUsername,adminPassword,'admin');}
  if(process.env.PLATFORM_MAIL_USER_ID)mailOwner(store);
  engine.uploads=new Uploads(store,dir);await engine.uploads.cleanup({recover:true});
@@ -42,7 +49,7 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
    const url=new URL(req.url,origins[0]);let body={};
    if(await handleDownloads(req,res,url,downloads,downloadTokenFile))return;
    // External links may load the public shell. Never exempt API requests or writes.
-   const publicGet=req.method==='GET'&&Object.hasOwn(publicFiles,url.pathname);
+   const publicGet=req.method==='GET'&&(Object.hasOwn(publicFiles,url.pathname)||isAppRoute(url.pathname));
    if(!publicGet){
     if(req.headers.origin&&!origins.includes(req.headers.origin))return send(403,{error:'不允许跨站访问'});
     if(req.headers['sec-fetch-site']==='cross-site')return send(403,{error:'不允许跨站访问'});
@@ -62,18 +69,102 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     if(!body||typeof body!=='object'||Array.isArray(body))throw new AppError(400,'请求格式无效');
    }else if(req.method!=='GET')return send(405,{error:'请求方法不支持'});
    const path=url.pathname,user=auth.current(req),ip=req.socket.remoteAddress||'unknown';
-   if(path==='/api/auth'&&req.method==='GET')return send(200,{user});
+   if(path==='/api/auth'&&req.method==='GET'){
+    const hasGuest=!user&&Boolean(auth.existingGuest(req,null));
+    return send(200,{user,hasGuest,emailConfigured:mailer.configured,guestTurnLimit:RUNTIME_LIMITS.guestTurnLimit||30});
+   }
+   if(path==='/api/visit'&&req.method==='POST'){
+    auth.rate(`visit:${ip}`,120,60000);
+    const vid=typeof body.visitorId==='string'&&/^[a-zA-Z0-9_-]{8,64}$/.test(body.visitorId)?body.visitorId:null;
+    if(vid){
+     const day=new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+     const visitPath=typeof body.path==='string'&&body.path.startsWith('/')?body.path.slice(0,120):'/';
+     const activeUser=user||auth.existingGuest(req,null);
+     store.recordVisit({visitorId:vid,day,path:visitPath,isMobile:Boolean(body.mobile),userId:activeUser?.id||null});
+    }
+    return send(200,{ok:true});
+   }
    if(path==='/api/guest'&&req.method==='POST')return send(200,{user:auth.guest(req,res)});
-   if(path==='/api/register'&&req.method==='POST'){if(body.bindGuest===true&&user?.role!=='guest')throw new AppError(401,'游客会话已失效，请返回主页重试；如果已绑定，请登录该账号');auth.rate(`register:${ip}`,10,3600000);const u=user?.role==='guest'?await auth.bindGuest(user,body.username,body.password,res):await auth.register(body.username,body.password);if(user?.role!=='guest')auth.issue(u,res);return send(201,{user:u});}
+   if(path==='/api/guest/bind-token'&&req.method==='GET'){
+    auth.rate(`bind-inspect:${ip}`,60,60000);
+    const info=store.inspectGuestBindToken(url.searchParams.get('token')||'');
+    if(!info)return send(200,{valid:false,reason:'该专属绑定链接已失效或已被使用，请在微信发送 /account 获取新链接。'});
+    return send(200,{valid:true,assistantName:info.assistantName,messageCount:info.messageCount,expiresAt:info.expiresAt});
+   }
+   if(path==='/api/register'&&req.method==='POST'){
+    const bindToken=typeof body.bindToken==='string'&&body.bindToken.trim()?body.bindToken.trim():null;
+    if(bindToken){
+     auth.rate(`register:${ip}`,10,3600000);
+     const u=await auth.bindGuestByToken(bindToken,body.username,body.password,res);
+     return send(201,{user:u});
+    }
+    if(body.bindGuest===true&&user?.role!=='guest')throw new AppError(401,'游客会话已失效，请返回主页重试；如果已绑定，请登录该账号');
+    auth.rate(`register:${ip}`,10,3600000);
+    const u=user?.role==='guest'?await auth.bindGuest(user,body.username,body.password,res):await auth.register(body.username,body.password);
+    if(user?.role!=='guest')auth.issue(u,res);
+    return send(201,{user:u});
+   }
    if(path==='/api/login'&&req.method==='POST'){auth.rate(`login:${ip}`,30);const u=await auth.login(body.username,body.password);auth.issue(u,res);return send(200,{user:u});}
    if(path==='/api/logout'&&req.method==='POST'){auth.logout(req,res);for(const[r,c]of clients)if(!auth.current(c.req)){r.end();clients.delete(r);}return send(200,{ok:true});}
    if(path==='/health')return send(200,{ok:true});
    if(!path.startsWith('/api/')){
     if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
-    const file=publicGet?publicFiles[path]:null;if(!file)throw new AppError(404,'页面不存在');return send(200,await readFile(join(root,'public/platform',file[0])),file[1]);
+    const file=Object.hasOwn(publicFiles,path)?publicFiles[path]:isAppRoute(path)?publicFiles['/']:null;if(!file)throw new AppError(404,'页面不存在');return send(200,await readFile(join(root,'public/platform',file[0])),file[1]);
    }
    if(!user)throw new AppError(401,'请先登录');
    if(path==='/api/password'&&req.method==='POST'){await auth.changePassword(user,body.oldPassword,body.newPassword);auth.issue(user,res);return send(200,{ok:true});}
+   if(path==='/api/account/email/send-code'&&req.method==='POST'){
+    if(user.role==='guest')throw new AppError(400,'请先绑定正式账号后再绑定邮箱');
+    if(!mailer.configured)throw new AppError(503,'平台邮件服务暂未配置，请联系管理员');
+    const email=String(body.email||'').trim().toLowerCase();
+    if(!email||email.length>120||!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email))throw new AppError(400,'请输入有效的邮箱地址');
+    const existing=store.userByEmail(email);
+    if(existing&&existing.id!==user.id)throw new AppError(409,'该邮箱已被其他账号绑定');
+    if(existing&&existing.id===user.id)throw new AppError(400,'当前账号已绑定此邮箱');
+    auth.rate(`email-cool:${user.id}`,1,60000);
+    auth.rate(`email-user:${user.id}`,5,3600000);
+    auth.rate(`email-addr:${email}`,5,3600000);
+    const code=String(randomInt(100000,1000000));
+    const codeHash=createHash('sha256').update(`${user.id}:${email}:${code}`).digest('hex');
+    const vid=store.createEmailVerification({userId:user.id,email,codeHash,expiresAt:Date.now()+10*60*1000});
+    try{await mailer.sendVerificationEmail({to:email,code,username:user.username});}
+    catch(err){store.consumeEmailVerification(vid);throw new AppError(502,`验证码发送失败，请稍后重试（${err.message}）`);}
+    store.audit(user.id,'email-code-sent',email);
+    return send(200,{ok:true,email,expiresInSeconds:600,cooldownSeconds:60});
+   }
+   if(path==='/api/account/email/verify'&&req.method==='POST'){
+    if(user.role==='guest')throw new AppError(400,'请先绑定正式账号后再绑定邮箱');
+    const email=String(body.email||'').trim().toLowerCase(),code=String(body.code||'').trim();
+    if(!email||!/^\d{6}$/.test(code))throw new AppError(400,'请输入 6 位数字验证码');
+    auth.rate(`email-verify:${user.id}`,20,3600000);
+    const rec=store.latestEmailVerification(user.id,email);
+    if(!rec||rec.expires_at<Date.now())throw new AppError(400,'验证码已过期或不存在，请重新发送');
+    if(rec.attempts>=5){store.consumeEmailVerification(rec.id);throw new AppError(400,'验证码错误次数过多，请重新发送');}
+    const expected=Buffer.from(rec.code_hash,'hex');
+    const actual=createHash('sha256').update(`${user.id}:${email}:${code}`).digest();
+    if(expected.length!==actual.length||!timingSafeEqual(expected,actual)){
+     store.bumpEmailVerificationAttempt(rec.id);
+     throw new AppError(400,'验证码不正确，请核对后重试');
+    }
+    const updated=store.tx(()=>{
+     const other=store.userByEmail(email);
+     if(other&&other.id!==user.id)throw new AppError(409,'该邮箱已被其他账号绑定');
+     store.consumeEmailVerification(rec.id);
+     const u=store.setUserEmail(user.id,email);
+     store.audit(user.id,'email-bound',email);
+     return u;
+    });
+    return send(200,{ok:true,user:updated});
+   }
+   if(path==='/api/account/email/unbind'&&req.method==='POST'){
+    if(user.role==='guest')throw new AppError(400,'游客账号没有绑定邮箱');
+    const updated=store.tx(()=>{
+     const u=store.setUserEmail(user.id,null);
+     store.audit(user.id,'email-unbound',user.id);
+     return u;
+    });
+    return send(200,{ok:true,user:updated});
+   }
    if(path==='/api/assistants'){
     if(req.method==='GET'){const a=store.assistants(user.id)[0];if(a&&!engine.runtimes.has(a.id))await engine.activate(a.id,user);return send(200,{assistants:engine.list(user.id),activeLimit:1});}
     throw new AppError(409,'默认助手已创建，不支持新增助手','SINGLE_ASSISTANT');
@@ -147,6 +238,12 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
    }
    if(req.method==='GET'){
     if(action==='')return send(200,{assistant:engine.snapshot(id),readOnly});
+    if(action==='models'){
+      if(readOnly)throw new AppError(403,'只读模式不能修改模型');
+      const runtime=engine.runtimes.get(id);
+      const models=await listHarnessModels(engine,id,{forceRefresh:url.searchParams.get('refresh')==='1'});
+      return send(200,{current:assistantModel(store,id,runtime),defaultModel:defaultModel(harnessKindFor(runtime)),models});
+    }
     if(action.startsWith('attachments/')){
       const mediaId=action.slice('attachments/'.length);
       if(!MEDIA_ID.test(mediaId))throw new AppError(404,'附件不存在');
@@ -178,6 +275,8 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
    if(action==='rename'){store.rename(id,user,body.name);return send(200,{assistant:engine.snapshot(id)});}
    if(action==='messages'){auth.rate(`message:${user.id}`,120,60000);return send(202,await engine.submit(id,body.text,'web',body.requestId,body.attachments));}
    if(action==='interrupt'){await engine.interrupt(id);return send(200,{assistant:engine.snapshot(id)});}
+   if(action==='model'){auth.rate(`model:${user.id}`,30,60000);return send(200,await switchAssistantModel(engine,id,body.model));}
+   if(action==='new-session'){auth.rate(`new-session:${user.id}`,30,60000);return send(200,await engine.resetSession(id));}
    if(action.startsWith('channel/'))return send(200,{assistant:await engine.channelCommand(id,action.slice(8),body)});
    throw new AppError(404,'接口不存在');
   }catch(error){if(!res.headersSent)send(error.status||400,{error:error.message,code:error.code||'ERROR',details:error.details});else res.end();}

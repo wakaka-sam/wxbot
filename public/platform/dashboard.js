@@ -75,9 +75,9 @@ function buildChart(daily, metric, todayKey) {
   const width = 560, height = 166, padLeft = 10, padRight = 10, padTop = 26, padBottom = 26;
   const chartW = width - padLeft - padRight;
   const chartH = height - padTop - padBottom;
-  const values = daily.map(d => (metric === 'dau' ? d.activeUsers : metric === 'tokens' ? (d.totalTokens || 0) : d.userMessages));
+  const values = daily.map(d => (metric === 'dau' ? d.activeUsers : metric === 'uv' ? (d.visitors || 0) : metric === 'tokens' ? (d.totalTokens || 0) : d.userMessages));
   const maxVal = Math.max(1, ...values);
-  const labelMap = { dau: '近14天活跃用户趋势', tokens: '近14天 Token 用量趋势', messages: '近14天用户消息量趋势' };
+  const labelMap = { dau: '近14天活跃用户趋势', uv: '近14天网页访客 UV 趋势', tokens: '近14天 Token 用量趋势', messages: '近14天用户消息量趋势' };
   const svg = svgEl('svg', { viewBox: `0 0 ${width} ${height}`, class: 'dash-chart-svg', role: 'img', 'aria-label': labelMap[metric] || labelMap.messages });
 
   for (let g = 0; g <= 2; g++) {
@@ -99,7 +99,9 @@ function buildChart(daily, metric, todayKey) {
     const grp = svgEl('g', { class: 'dash-bar-group' });
     const titleText = metric === 'tokens'
       ? `${d.day}${isToday ? '（今天）' : ''} · Token ${(d.totalTokens || 0).toLocaleString('zh-CN')}（输入 ${(d.inputTokens || 0).toLocaleString('zh-CN')} / 缓存 ${(d.cachedReadTokens || 0).toLocaleString('zh-CN')} / 输出 ${(d.outputTokens || 0).toLocaleString('zh-CN')}）`
-      : `${d.day}${isToday ? '（今天）' : ''} · 用户消息 ${d.userMessages} 条 · 助手回复 ${d.assistantMessages} 条 · 活跃用户 ${d.activeUsers} 人 · Token ${fmtTokens(d.totalTokens || 0)}`;
+      : metric === 'uv'
+        ? `${d.day}${isToday ? '（今天）' : ''} · 网页访客 ${d.visitors || 0} UV · 页面访问 ${d.pageViews || 0} PV`
+        : `${d.day}${isToday ? '（今天）' : ''} · 用户消息 ${d.userMessages} 条 · 助手回复 ${d.assistantMessages} 条 · 活跃用户 ${d.activeUsers} 人 · 访客 ${d.visitors || 0} UV · Token ${fmtTokens(d.totalTokens || 0)}`;
     grp.append(svgEl('title', {}, titleText));
     grp.append(svgEl('rect', {
       x: x.toFixed(1),
@@ -128,7 +130,7 @@ function buildChart(daily, metric, todayKey) {
   return svg;
 }
 
-export function createAdminDashboard({ container, api, onOpenUser }) {
+export function createAdminDashboard({ container, api, onOpenUser, onStateChange }) {
   let data = null;
   let loading = false;
   let metric = 'messages';
@@ -180,16 +182,27 @@ export function createAdminDashboard({ container, api, onOpenUser }) {
     };
 
     // 1. KPI Grid
+    const tr = data.traffic || { todayUv: 0, todayPv: 0, todayMobileUv: 0, last7dUv: 0, last7dPv: 0, last14dUv: 0, totalUv: 0, totalPv: 0, mobileSharePct: 0 };
+    const fn = data.funnel || { visitorsTotal: 0, visitors7d: 0, usersTotal: u.total, wechatLinked: u.wechatLinked, registered: u.registered + u.admins, emailBound: u.emailBound || 0 };
+    const gq = data.guestQuota || { limit: 30, guests: u.guests, nearLimit: 0, reachedLimit: 0 };
+
     const kpiGrid = el('section', 'dash-kpi-grid');
     const wechatTotal = Math.max(1, u.total);
     const wechatRate = fmtPct(u.wechatConnected, wechatTotal);
     const srcTotal = m.bySource.wechat + m.bySource.web;
     kpiGrid.append(
       kpiCard({
+        label: '网页访客 UV',
+        value: tr.todayUv,
+        badge: `今日 PV ${tr.todayPv}`,
+        sub: `7日 UV ${tr.last7dUv} · 累计 UV ${tr.totalUv} · 手机端 ${tr.mobileSharePct}%`,
+        tone: 'green',
+      }),
+      kpiCard({
         label: '用户总数',
         value: u.total,
         badge: u.newToday > 0 ? `今日 +${u.newToday}` : `近7日 +${u.new7d}`,
-        sub: `注册 ${u.registered} · 游客 ${u.guests} · 管理员 ${u.admins}`,
+        sub: `注册 ${u.registered} · 游客 ${u.guests} · 绑定邮箱 ${u.emailBound || 0}`,
         tone: 'green',
       }),
       kpiCard({
@@ -230,12 +243,62 @@ export function createAdminDashboard({ container, api, onOpenUser }) {
       kpiCard({
         label: '微信投递送达率',
         value: `${o.successRate}%`,
-        badge: o.pending > 0 ? `待发 ${o.pending}` : '队列清空',
+        badge: o.pending > 0 ? `待发 ${o.pending}` : o.unknown > 0 ? `未确认 ${o.unknown}` : '队列清空',
         sub: `已送达 ${o.sent} · 失败 ${o.failed}${o.unknown ? ` · 未确认 ${o.unknown}` : ''}`,
-        tone: o.failed > 0 && o.successRate < 95 ? 'warn' : 'green',
+        tone: (o.failed > 0 && o.successRate < 95) || o.unknown > 0 ? 'warn' : 'green',
       })
     );
     wrap.append(kpiGrid);
+
+    // 1b. Growth Funnel & Guest Quota 2-col section
+    const growthGrid = el('section', 'dash-two-col');
+
+    const funnelCard = el('article', 'dash-card');
+    const funnelHead = el('div', 'dash-card-head');
+    funnelHead.append(
+      el('h3', '', '访客转化漏斗'),
+      el('span', 'dash-tag tone-green', `累计 PV ${tr.totalPv.toLocaleString('zh-CN')}`)
+    );
+    const funnelBase = Math.max(1, fn.visitorsTotal, fn.usersTotal);
+    const funnelSteps = [
+      ['网页独立访客 UV', fn.visitorsTotal, '100%'],
+      ['创建体验 / 正式账号', fn.usersTotal, fn.visitorsTotal ? fmtPct(fn.usersTotal, fn.visitorsTotal) : '—'],
+      ['已绑定微信', fn.wechatLinked, fmtPct(fn.wechatLinked, Math.max(1, fn.usersTotal))],
+      ['已绑定正式账号', fn.registered, fmtPct(fn.registered, Math.max(1, fn.usersTotal))],
+      ['已验证绑定邮箱', fn.emailBound, fmtPct(fn.emailBound, Math.max(1, fn.registered))],
+    ];
+    const funnelList = el('div', 'dash-funnel-list');
+    for (const [label, count, rate] of funnelSteps) {
+      const row = el('div', 'dash-funnel-row');
+      const top = el('div', 'dash-funnel-top');
+      top.append(el('span', 'dash-kv-k', label), el('strong', 'dash-kv-v', `${count}（${rate}）`));
+      const pct = Math.min(100, Math.round((count / funnelBase) * 100));
+      row.append(top, progressBar(pct, 'green'));
+      funnelList.append(row);
+    }
+    funnelCard.append(funnelHead, funnelList);
+
+    const quotaCard = el('article', 'dash-card');
+    const quotaHead = el('div', 'dash-card-head');
+    quotaHead.append(
+      el('h3', '', '游客体验额度与账号完善度'),
+      el('span', `dash-tag ${gq.reachedLimit > 0 ? 'tone-warn' : 'tone-green'}`, `上限 ${gq.limit} 轮`)
+    );
+    const quotaRows = el('div', 'dash-kv-list');
+    const addQKv = (k, v) => {
+      const row = el('div', 'dash-kv');
+      row.append(el('span', 'dash-kv-k', k), el('strong', 'dash-kv-v', v));
+      quotaRows.append(row);
+    };
+    addQKv('当前未绑定游客数', `${gq.guests} 位`);
+    addQKv('接近上限（≥20 轮）', `${gq.nearLimit} 位`);
+    addQKv('已达 30 轮上限（待转化）', `${gq.reachedLimit} 位`);
+    addQKv('正式账号邮箱绑定率', `${fn.emailBound} / ${fn.registered}（${fmtPct(fn.emailBound, Math.max(1, fn.registered))}）`);
+    addQKv('今日网页移动端访客', `${tr.todayMobileUv} / ${tr.todayUv} UV`);
+    quotaCard.append(quotaHead, quotaRows);
+
+    growthGrid.append(funnelCard, quotaCard);
+    wrap.append(growthGrid);
 
     // 2. Runtime & System 2-col section
     const midGrid = el('section', 'dash-two-col');
@@ -306,13 +369,15 @@ export function createAdminDashboard({ container, api, onOpenUser }) {
       el('h3', '', '近 14 天活跃与 Token 趋势（北京时间）'),
       el('p', 'dash-card-sub', metric === 'tokens'
         ? `14 日累计 Token ${fmtTokens(total14Tokens)}（${total14Tokens.toLocaleString('zh-CN')}）${peakTokenDay && peakTokenDay.totalTokens > 0 ? ` · 峰值 ${peakTokenDay.day.slice(5)}（${fmtTokens(peakTokenDay.totalTokens)}）` : ''}`
-        : `14 日累计用户输入 ${total14Msgs} 条 · Token ${fmtTokens(total14Tokens)}${peakDay && peakDay.userMessages > 0 ? ` · 峰值 ${peakDay.day.slice(5)}（${peakDay.userMessages} 条 / ${peakDay.activeUsers} 人）` : ''}`)
+        : metric === 'uv'
+          ? `14 日网页独立访客 ${tr.last14dUv} UV · 14 日总访问 ${data.daily.reduce((s, x) => s + (x.pageViews || 0), 0)} PV · 移动端占比 ${tr.mobileSharePct}%`
+          : `14 日累计用户输入 ${total14Msgs} 条 · Token ${fmtTokens(total14Tokens)}${peakDay && peakDay.userMessages > 0 ? ` · 峰值 ${peakDay.day.slice(5)}（${peakDay.userMessages} 条 / ${peakDay.activeUsers} 人）` : ''}`)
     );
     const switcher = el('div', 'dash-switch');
-    for (const [key, label] of [['messages', '每日消息'], ['dau', '每日活跃人数'], ['tokens', '每日 Token']]) {
+    for (const [key, label] of [['messages', '每日消息'], ['dau', '每日活跃人数'], ['uv', '每日访客 UV'], ['tokens', '每日 Token']]) {
       const b = el('button', `dash-switch-btn${metric === key ? ' selected' : ''}`, label);
       b.type = 'button';
-      b.onclick = () => { metric = key; render(); };
+      b.onclick = () => { metric = key; onStateChange?.({ metric, tokenWindow }); render(); };
       switcher.append(b);
     }
     chartHead.append(chartTitleBox, switcher);
@@ -349,7 +414,7 @@ export function createAdminDashboard({ container, api, onOpenUser }) {
     for (const [key, label] of [['total', '累计'], ['7d', '近7日'], ['today', '今日']]) {
       const b = el('button', `dash-switch-btn${tokenWindow === key ? ' selected' : ''}`, label);
       b.type = 'button';
-      b.onclick = () => { tokenWindow = key; render(); };
+      b.onclick = () => { tokenWindow = key; onStateChange?.({ metric, tokenWindow }); render(); };
       winSwitch.append(b);
     }
     tokUserHead.append(tokUserTitle, winSwitch);
@@ -536,5 +601,22 @@ export function createAdminDashboard({ container, api, onOpenUser }) {
     container.replaceChildren();
   }
 
-  return { refresh, render, reset };
+  function getState() {
+    return { metric, tokenWindow };
+  }
+
+  function setState(next = {}) {
+    let changed = false;
+    if (next.metric && ['messages', 'dau', 'uv', 'tokens'].includes(next.metric) && next.metric !== metric) {
+      metric = next.metric;
+      changed = true;
+    }
+    if (next.tokenWindow && ['total', '7d', 'today'].includes(next.tokenWindow) && next.tokenWindow !== tokenWindow) {
+      tokenWindow = next.tokenWindow;
+      changed = true;
+    }
+    if (changed && data) render();
+  }
+
+  return { refresh, render, reset, getState, setState, hasData: () => Boolean(data) };
 }

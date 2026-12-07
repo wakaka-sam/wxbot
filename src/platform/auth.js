@@ -29,6 +29,12 @@ export class Auth {
   issue(user,res){const {token,age}=this.session(user);res.setHeader('Set-Cookie',user.role==='guest'?[this.cookie(token,age),this.cookie(token,age,'wxplatform_guest')]:this.cookie(token,age));return token;}
   cookie(token,age=604800,name='wxplatform'){return `${name}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${token?age:0}${this.secure?'; Secure':''}`;}
   token(req,name='wxplatform'){const match=(req.headers.cookie||'').match(new RegExp('(?:^|;\\s*)'+name+'=([a-f0-9]{64})(?:;|$)'));return match?.[1];}
+  existingGuest(req,res){
+    const token=this.token(req,'wxplatform_guest'),row=token&&this.store.db.prepare("SELECT s.expires_at,u.id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.hash=? AND s.expires_at>? AND u.role='guest'").get(digest(token),Date.now());
+    if(!row)return null;
+    if(res)res.setHeader('Set-Cookie',this.cookie(token,Math.max(1,Math.floor((row.expires_at-Date.now())/1000))));
+    return this.store.user(row.id);
+  }
   guest(req,res){
     const current=this.current(req);if(current)return current;
     const token=this.token(req,'wxplatform_guest'),row=token&&this.store.db.prepare("SELECT s.expires_at,u.id FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.hash=? AND s.expires_at>? AND u.role='guest'").get(digest(token),Date.now());
@@ -45,7 +51,24 @@ export class Auth {
       this.store.db.prepare("UPDATE users SET username=?,password_hash=?,role='user' WHERE id=? AND role='guest'").run(username,hash,user.id);
       this.store.db.prepare('DELETE FROM sessions WHERE user_id=?').run(user.id);
       const upgraded=this.store.user(user.id),session=this.session(upgraded);
-      this.store.audit(user.id,'guest-account-bound',user.id);return {user:upgraded,...session};
+      this.store.consumeGuestBindTokensForUser(user.id);this.store.audit(user.id,'guest-account-bound',user.id);return {user:upgraded,...session};
+    });
+    res.setHeader('Set-Cookie',[this.cookie(result.token,result.age),this.cookie('',0,'wxplatform_guest')]);return result.user;
+  }
+  async bindGuestByToken(token,username,password,res){
+    if(typeof username!=='string'||!/^[a-zA-Z0-9_.-]{3,32}$/.test(username))throw new AppError(400,'用户名须为 3–32 位字母、数字、下划线、点或短横线');
+    const hash=await hashPassword(password);
+    const result=this.store.tx(()=>{
+      const info=this.store.inspectGuestBindToken(token);
+      if(!info)throw new AppError(400,'专属绑定链接已失效或已被使用，请在微信发送 /account 获取新链接');
+      if(this.store.userByName(username))throw new AppError(409,'此用户名已注册；请换一个用户名绑定');
+      const changed=this.store.db.prepare("UPDATE users SET username=?,password_hash=?,role='user' WHERE id=? AND role='guest'").run(username,hash,info.userId);
+      if(!changed.changes)throw new AppError(409,'该游客空间已绑定账号，请直接登录');
+      this.store.db.prepare('DELETE FROM sessions WHERE user_id=?').run(info.userId);
+      this.store.consumeGuestBindTokensForUser(info.userId);
+      const upgraded=this.store.user(info.userId),session=this.session(upgraded);
+      this.store.audit(info.userId,'guest-account-bound-token',info.assistantId);
+      return {user:upgraded,...session};
     });
     res.setHeader('Set-Cookie',[this.cookie(result.token,result.age),this.cookie('',0,'wxplatform_guest')]);return result.user;
   }

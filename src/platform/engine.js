@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { AppError } from './store.js';
+import { RUNTIME_LIMITS } from './runtime-limits.js';
+import { splitWechatText } from './wechat-split.js';
 import { parseCommand,submitCommand } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
 import {submitModelCommand,assistantModel,savedAssistantModel} from './models.js';
@@ -40,8 +42,8 @@ function buildMigratedHistory(messages,excludeIds,maxBytes=24576){
   return '以下是该助手切换到新执行器前的近期历史对话记录（仅作上下文衔接参考，以用户最新输入和 /workspace 记忆文件为准）：\n'+kept.join('\n')+'\n\n';
 }
 export class Engine extends EventEmitter {
-  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels}={}){
-    super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);
+  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl}={}){ 
+    super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels,publicUrl:publicUrl||''});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);
   }
   publish(id,type,data){this.emit('event',{assistantId:id,type,data});}
   async init(){await migrateSingleAssistant(this.store,this.dir);this.store.recover();this.schedules.settle();for(const a of this.store.assistants()){const r=await this.runtime(a);if(a.active){await r.channel.start();this.reconcile(a.id,r);this.wake(a.id);this.deliver(a.id);}}this.tickSchedules();this.scheduleTimer=setInterval(()=>this.tickSchedules(),10000);this.scheduleTimer.unref();}
@@ -125,7 +127,7 @@ export class Engine extends EventEmitter {
     r.connectionStop=stopping.finally(()=>{r.connectionStop=null;if(!this.closed&&this.connected(id))this.wake(id);});
     return r.connectionStop;
   }
-  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id);return {...a,model:assistantModel(this.store,id,r),active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
+  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0;return {...a,model:assistantModel(this.store,id,r),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
   list(userId){return this.store.assistants(userId).map(a=>{const s=this.snapshot(a.id);return {...s,connection:{...s.connection,qr:undefined}};});}
   adminUsers(){
     const assistants=new Map(this.store.assistants().map(a=>[a.user_id,a]));
@@ -165,6 +167,28 @@ export class Engine extends EventEmitter {
       return handler(this,id,text.trim(),source,key,command,attachments);
     }
     if(source==='web')this.requireConnected(id);
+    const assistantRow=this.store.assistant(id),owner=assistantRow&&this.store.user(assistantRow.user_id),guestLimit=RUNTIME_LIMITS.guestTurnLimit||30;
+    if(owner?.role==='guest'){
+      const used=this.store.guestTurnsUsed(id);
+      if(used>=guestLimit){
+        if(source==='web')throw new AppError(403,`游客体验已达到 ${guestLimit} 轮对话上限，请先绑定账号继续使用（现有对话、文件与微信连接都会完整保留）。`,'GUEST_TURN_LIMIT',{used,limit:guestLimit});
+        const link=this.guestBindUrl(id)||'网页端「绑定账号」入口';
+        const notice=this.publicUrl
+          ?`游客体验已达到 ${guestLimit} 轮对话上限，暂停继续回复。\n请直接点开下方专属链接绑定账号（15 分钟内有效、一次性使用），即可解除限制并保留全部对话、文件、自动任务与微信连接：\n${link}\n如链接过期，发送 /account 可重新获取。`
+          :`游客体验已达到 ${guestLimit} 轮对话上限，暂停继续回复。\n请在${link}绑定账号即可解除限制，原有对话、文件、自动任务与微信连接都会完整保留（也可发送 /account 查看状态）。`;
+        const sk=`${source}:${key}`;
+        const blocked=this.store.tx(()=>{
+          const existing=this.store.db.prepare('SELECT * FROM messages WHERE assistant_id=? AND source_key=?').get(id,sk);
+          if(existing)return {message:this.store.message(existing.id),duplicate:true,blocked:true};
+          const m=this.store.addMessage(id,{role:'user',kind:'chat',source,sourceKey:sk,text:text.trim(),attachments});
+          const reply=this.store.addMessage(id,{role:'system',kind:'status',source:'system',sourceKey:'guest-limit:'+sk,text:notice,state:'error'});
+          for(const d of this.textDeliveries(id,notice,`guest-limit:${reply.id}`))this.store.queueDelivery(d.id,id,d.payload);
+          return {message:m,reply,duplicate:false,blocked:true};
+        });
+        if(!blocked.duplicate){this.publish(id,'message',blocked.message);this.publish(id,'message',blocked.reply);this.publish(id,'assistant',this.snapshot(id));this.deliver(id);}
+        return blocked;
+      }
+    }
     if(text.trimStart().startsWith('//'))text=text.trimStart().slice(1);
     const messageId=randomUUID();
     const outbound=source==='web'?this.textDeliveries(id,text.trim(),`user:${messageId}`,'[User]: '):[];
@@ -180,9 +204,9 @@ export class Engine extends EventEmitter {
   textDeliveries(id,text,key,prefix=''){
     const r=this.runtimes.get(id),binding=r?.channel.snapshot().account||this.store.get(`assistant-binding:${id}`);
     if(!binding||!text.trim())return [];
-    const points=Array.from(text),size=1200-Array.from(prefix).length,deliveries=[];
-    for(let i=0;i<points.length;i+=size)deliveries.push({id:uuidFor(`${key}:${i}`),payload:{text:prefix+points.slice(i,i+size).join(''),binding:{accountId:binding.id,userId:binding.userId}}});
-    return deliveries;
+    const size=1200-Array.from(prefix).length;
+    const chunks=splitWechatText(text,size,{preserveExact:Boolean(prefix)});
+    return chunks.map((chunk,i)=>({id:uuidFor(`${key}:${i}`),payload:{text:prefix+chunk,binding:{accountId:binding.id,userId:binding.userId}}}));
   }
   enqueueText(id,text,key,jobId=null,notice=null){
     notice||=jobId&&this.store.db.prepare('SELECT kind FROM jobs WHERE id=?').get(jobId)?.kind==='schedule'?'task':'reply';
@@ -266,8 +290,10 @@ export class Engine extends EventEmitter {
             this.publish(id,'message',message);
             result.error=`${result.error||'附件发送结果未确认'}；备用下载链接已加入发送队列`;
           }
-          this.store.deliveryState(row.id,result.status==='sent'?'sent':result.status==='unknown'?'unknown':'failed',result.error||null);}
-        catch(error){this.store.deliveryState(row.id,'failed',error.message);}
+          const finalState=result.status==='sent'?'sent':result.status==='unknown'?'unknown':'failed';
+          this.store.deliveryState(row.id,finalState,result.error||null);
+          if(finalState!=='sent')this.publish(id,'assistant',this.snapshot(id));}
+        catch(error){this.store.deliveryState(row.id,'failed',error.message);this.publish(id,'assistant',this.snapshot(id));}
         this.publish(id,'delivery',{id:row.id});
       }
     }).catch(error=>{r.notificationDeferred=true;this.publish(id,'error',{message:`通知队列暂时不可用：${error.message}`});}).finally(()=>{r.delivering=null;if(!this.closed&&this.store.assistant(id)?.active&&this.store.deliveries(id).length&&!r.notificationDeferred&&
@@ -333,6 +359,7 @@ export class Engine extends EventEmitter {
         if(runResult?.usage){try{this.store.recordTokenUsage(id,{jobId:job.id,harness:runResult.harness||r.harness.kind||a.harness||'agy',model:runResult.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r),...runResult.usage});}catch{}}
         if(run.interrupted||!this.connected(id))throw Object.assign(new Error('微信连接已断开'),{code:'interrupted'});for(const item of run.items.values()){sendMessage(item,true);this.publish(id,'message',this.store.updateMessage(item.id,item.text,'complete'));}
         for(const j of selected)this.store.jobState(j.id,'done');
+        if(job.kind==='chat')this.maybeNudgeWechatGuest(id,a,selected);
       }catch(error){
         if(error?.usage){try{this.store.recordTokenUsage(id,{jobId:job.id,harness:error.harness||r.harness.kind||'agy',model:error.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r),...error.usage});}catch{}}
         const interrupted=run.interrupted||this.closed||error.code==='interrupted';
@@ -345,6 +372,50 @@ export class Engine extends EventEmitter {
   }
   async readAttachment(id,attachment,r=this.runtimes.get(id)){return this.uploads?.has(id,attachment.id)?this.uploads.read(id,attachment.id):r.channel.readAttachment(attachment);}
   async interrupt(id){const r=this.runtimes.get(id);this.store.cancelPending(id);this.schedules.settle();if(r?.active){r.active.interrupted=true;r.active.inputAbort.abort();await r.harness.interrupt();}}
+  async resetSession(id){
+    this.requireActive(id);
+    const r=this.runtimes.get(id);
+    const cancelled=this.store.cancelPending(id);
+    if(r?.active){r.active.interrupted=true;r.active.superseded=false;r.active.inputAbort.abort();await r.harness.interrupt().catch(()=>{});}
+    if(r?.draining)await r.draining.catch(()=>{});
+    this.store.thread(id,null);
+    await r?.harness?.close?.().catch(()=>{});
+    const text=`已开启新对话：后续消息将从全新上下文开始，历史记录与工作区记忆文件仍保留。${cancelled?`（已取消 ${cancelled} 条排队消息）`:''}`;
+    const message=this.store.addMessage(id,{role:'system',kind:'status',source:'system',text});
+    this.store.audit(this.store.assistant(id).user_id,'new-session',id);
+    this.publish(id,'message',message);
+    this.publish(id,'assistant',this.snapshot(id));
+    return {assistant:this.snapshot(id),message};
+  }
+  guestBindUrl(id){
+    const base=(this.publicUrl||'').replace(/\/+$/,'');
+    if(!base)return null;
+    const a=this.store.assistant(id),u=a&&this.store.user(a.user_id);
+    if(!u||u.role!=='guest')return null;
+    const {token}=this.store.issueGuestBindToken(u.id,id);
+    return `${base}/register?bind_token=${encodeURIComponent(token)}`;
+  }
+  maybeNudgeWechatGuest(id,assistant,selectedJobs){
+    try{
+      if(!this.publicUrl)return;
+      const fromWechat=selectedJobs.some(j=>j.message_id&&this.store.message(j.message_id)?.source==='wechat');
+      if(!fromWechat)return;
+      const user=this.store.user(assistant.user_id);
+      if(!user||user.role!=='guest')return;
+      const wechatCount=this.store.db.prepare("SELECT COUNT(*) n FROM messages WHERE assistant_id=? AND role='user' AND source='wechat'").get(id).n;
+      const key=`guest-wechat-nudge:${id}`;
+      const prev=this.store.get(key)||{count:0,lastAt:0};
+      const now=Date.now();
+      const shouldSend=(prev.count===0&&wechatCount>=5)||(prev.count===1&&wechatCount>=25&&now-prev.lastAt>=7*86400000);
+      if(!shouldSend)return;
+      const registerUrl=this.guestBindUrl(id)||`${this.publicUrl.replace(/\/+$/,'')}/register`;
+      const text=`温馨提示：你当前使用的是游客空间，清除浏览器缓存或游客凭证过期后可能无法找回记录。\n点开下方专属链接即可绑定账号（15 分钟内有效、一次性使用），完整保留当前对话、文件、自动任务与微信连接：\n${registerUrl}\n也可随时发送 /account 重新获取绑定链接。`;
+      this.store.set(key,{count:prev.count+1,lastAt:now,wechatCount});
+      const m=this.store.addMessage(id,{role:'system',kind:'status',source:'system',text});
+      this.publish(id,'message',m);
+      this.enqueueText(id,text,`guest-nudge:${id}:${prev.count+1}`);
+    }catch{}
+  }
   async close(){this.closed=true;clearInterval(this.scheduleTimer);await Promise.all([...this.locks.values()].map(p=>p.catch(()=>{})));for(const r of this.runtimes.values()){await r.command.catch(()=>{});await r.channel.stop();if(r.active){r.active.interrupted=true;r.active.inputAbort.abort();await r.harness.interrupt().catch(()=>{});}}
     await Promise.all([...this.runtimes.values()].map(async r=>{await r.connectionStop;await r.draining;await r.delivering;await r.harness.close();await r.channel.close();}));}
 }

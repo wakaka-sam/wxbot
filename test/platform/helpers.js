@@ -47,10 +47,10 @@ export function mocks(){
  }
  return{channels,harnesses,runs,sent,interrupts,options:{channelFactory:o=>new Channel(o),harnessFactory:o=>new Harness(o)}};
 }
-export async function fixture(){
+export async function fixture(platformOptions={}){
  const dir=await mkdtemp(join(tmpdir(),'wxbot-platform-test-')),fake=mocks();
  let app;
- async function start(){app=await createPlatform({dir,adminPassword:'Admin-test-password-731',engineOptions:fake.options});await new Promise(r=>app.server.listen(0,'127.0.0.1',r));return app;}
+ async function start(){app=await createPlatform({dir,adminPassword:'Admin-test-password-731',engineOptions:fake.options,...platformOptions});await new Promise(r=>app.server.listen(0,'127.0.0.1',r));return app;}
  await start();
  const ctx={dir,fake,get app(){return app;},get base(){return `http://127.0.0.1:${app.server.address().port}`;},async restart(){await app.close();await start();},async close(){await app.close();await rm(dir,{recursive:true,force:true});}};
  ctx.client=()=>{const cookies=new Map();const cookie=()=>[...cookies].map(([k,v])=>k+'='+v).join('; ');return{get cookie(){return cookie();},async request(path,body,extra={}){

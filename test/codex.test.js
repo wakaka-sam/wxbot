@@ -23,7 +23,7 @@ function harness() {
     async sendText(account, text, clientId) {
       sent.push({ account, text, clientId });
       if (failSend) { const error = new Error('微信暂时拒绝'); error.code = -1; throw error; }
-      return { ret: 0 };
+      return { message_id: 'srv-codex-ok' };
     },
   };
   function clientFactory() {

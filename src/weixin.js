@@ -152,8 +152,22 @@ export class Weixin {
         base_info: { channel_version: '2.4.10', bot_agent: 'ClawBotLocal/1.0.0' },
       },
     });
-    report({ outcome: 'accepted', ret: numeric(result.ret), errcode: numeric(result.errcode),
-      emptyAcknowledgement: Object.keys(result).length === 0 });
+    const ret = numeric(result.ret), errcode = numeric(result.errcode);
+    const responseKeys = Object.keys(result).slice(0, 16);
+    const hasMessageId = Boolean(typeof result.message_id === 'string'
+      ? result.message_id.trim()
+      : result.message_id != null && result.message_id !== '');
+    const emptyAcknowledgement = responseKeys.length === 0;
+    const unconfirmed = !hasMessageId && (ret === 0 || emptyAcknowledgement);
+    report({
+      outcome: unconfirmed ? 'unconfirmed' : 'accepted',
+      ret,
+      errcode,
+      hasMessageId,
+      hasErrmsg: Boolean(typeof result.errmsg === 'string' && result.errmsg.trim()),
+      responseKeys,
+      emptyAcknowledgement,
+    });
     return result;
     } catch (error) {
       report({ outcome: typeof error.code === 'number' ? 'rejected' : 'unknown', errorCode: numeric(error.code) });

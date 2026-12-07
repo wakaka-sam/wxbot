@@ -1,3 +1,5 @@
+import {createRouter,routeTitle} from './router.js';
+import {renderMarkdown,copyText} from './markdown.js';
 import {createOrganizer} from './organizer.js';
 import {createWorkspaceTools} from './workspace-tools.js';
 import {createCommandMenu,parseCommand} from './commands.js';
@@ -20,43 +22,201 @@ function announceAccount(){homeVersion++;accountChannel?.postMessage('changed');
 let user=null,authMode='login',assistants=[],selected=null,readOnly=false,mode='workspace',adminScope=null,stream=null,selectionVersion=0,loadingList=false;
 let messages=new Map(),hasMore=false,historyBusy=false,sending=false,pendingSend=null,pairId=null,pairMessageSeq=0,toastTimer,frame=null,busy=false;
 let adminUsers=[],adminShowList=true,adminLoading=false,adminFingerprint='';
+let routeVersion=0,pendingRoute=null;
+let modelOptions=[],modelLoadedFor=null,modelSwitching=false,resettingSession=false,emailConfigured=false,guestTurnLimit=30,emailCooldownTimer=null,emailCooldownUntil=0,creatingGuest=null,visitReported=false,activeBindToken=null,activeBindInfo=null;
+const programmaticClose=new WeakSet(),autoCloseDialogs=new WeakSet();
 const fullDate=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 const drafts=new Map(),phaseNames={offline:'未连接微信',loading:'获取二维码',waiting:'等待扫码',scanned:'等待确认',verifying:'等待配对码',connecting:'连接中',connected:'微信已连接',reconnecting:'微信重连中',paused:'微信已暂停',expired:'微信登录失效',error:'连接异常'};
 const date=new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 function node(tag,cls,text){const el=document.createElement(tag);if(cls)el.className=cls;if(text!=null)el.textContent=text;return el;}
 function toast(text){$('#toast').textContent=text;$('#toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').hidden=true,3500);}
-async function api(path,body){const res=await fetch('/api'+path,{method:body===undefined?'GET':'POST',headers:body===undefined?{}:{'Content-Type':'application/json','X-Wxbot-Platform':'1'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(25000)});const data=await res.json();if(!res.ok){if(res.status===401&&user&&path!=='/login')showAuth();throw Object.assign(new Error(data.error||'请求失败'),{status:res.status,code:data.code,details:data.details});}return data;}
+async function api(path,body){const res=await fetch('/api'+path,{method:body===undefined?'GET':'POST',headers:body===undefined?{}:{'Content-Type':'application/json','X-Wxbot-Platform':'1'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(25000)});const data=await res.json();if(!res.ok){if(res.status===401&&user&&path!=='/login'){const cur=router.current();if(cur.view!=='auth'&&!cur.unknown)pendingRoute=cur;showAuth();router.sync({view:'auth',tab:'login'},{replace:true,title:routeTitle({view:'auth',tab:'login'})});}throw Object.assign(new Error(data.error||'请求失败'),{status:res.status,code:data.code,details:data.details});}return data;}
 const organizer=createOrganizer({api,toast,newRequestId});
-const workspaceTools=createWorkspaceTools({api,toast,saveMessage:(id,seq,button)=>organizer.saveMessage(id,seq,button)});
-const fileBrowser=createFileBrowser({api,toast});
-const adminDashboard=createAdminDashboard({container:$('#admin-dashboard-panel'),api,onOpenUser:async u=>{
+const workspaceTools=createWorkspaceTools({api,toast,saveMessage:(id,seq,button)=>organizer.saveMessage(id,seq,button),onSearchChange:q=>{if(router.current().dialog==='history')router.sync({view:'workspace',dialog:'history',q},{replace:true});}});
+const fileBrowser=createFileBrowser({api,toast,onStateChange:({memory,filePath,file},{push=false}={})=>{const cur=router.current();if(cur.dialog!=='files')return;const next=cur.view==='admin'&&cur.userId?{view:'admin',userId:cur.userId,dialog:'files',memory,filePath,file}:{view:'workspace',dialog:'files',memory,filePath,file};router.sync(next,{replace:!push});}});
+const adminDashboard=createAdminDashboard({container:$('#admin-dashboard-panel'),api,onOpenUser:u=>{
  if(user?.role!=='admin')return;
- selectionVersion++;stream?.close();stream=null;selected=null;messages.clear();mode='admin';adminScope=u.id;adminShowList=false;assistants=[];render();await refreshAdminUsers();
- const matched=adminUsers.find(item=>item.id===u.id)||u;await selectAdminUser(matched);
+ void navigate({view:'admin',userId:u.id,dialog:null});
+},onStateChange:({metric,tokenWindow})=>{
+ if(mode==='dashboard')router.sync({view:'dashboard',metric,tokenWindow},{replace:true});
 }});
 const scheduleManager=createScheduleManager({api,newRequestId});
 const uploads=createUploads({getAssistant:()=>selected?.id,enabled:()=>canChat()&&!sending&&!pendingSend&&!readOnly&&mode==='workspace',onChange:()=>renderChat(),onError:message=>{$('#send-error').hidden=false;$('#send-error').textContent=message;}});
-const commandMenu=createCommandMenu({input:$('#chat-input'),menu:$('#command-menu'),toggle:$('#commands-open'),enabled:()=>Boolean(selected&&!readOnly&&mode==='workspace'&&!sending&&!pendingSend),onChange:()=>renderChat()});
-for(const [selector,method] of [['#history-open','openSearch'],['#notifications-open','openNotifications']])$(selector).onclick=()=>{if(selected&&!readOnly&&mode==='workspace'){setSidebar(false);void workspaceTools[method](selected.id);}};
-for(const [selector,kind] of [['#todos-open','todo'],['#collections-open','collection']])$(selector).onclick=()=>{if(selected&&!readOnly&&mode==='workspace'){setSidebar(false);void organizer.open(selected.id,kind);}};
+const commandMenu=createCommandMenu({input:$('#chat-input'),menu:$('#command-menu'),toggle:$('#commands-open'),enabled:()=>Boolean((selected||!user)&&!readOnly&&mode==='workspace'&&!sending&&!pendingSend),onChange:()=>renderChat()});
+async function withGuestAction(fn){
+ if(!user){if(!(await ensureGuestSession()))return;}
+ await fn();
+}
+$('#history-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'history',q:''});});};
+$('#notifications-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'notifications'});});};
+$('#todos-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'todos'});});};
+$('#collections-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'collections'});});};
 $('#guide-open').onclick=()=>{setSidebar(false);$('#chat-input').value='/guide';$('#chat-input').dispatchEvent(new Event('input'));$('#chat-form').requestSubmit();};
-$('#schedules-open').onclick=()=>{if(selected&&!readOnly&&mode==='workspace'){setSidebar(false);scheduleManager.open(selected.id);}};
-$('#files-open').onclick=()=>{if(selected)fileBrowser.open(selected.id,readOnly||mode!=='workspace');};
-function showAuth(){listVersion++;loadingList=false;workspaceTools.reset();organizer.reset();commandMenu.reset();uploads.reset();scheduleManager.reset();fileBrowser.reset();adminDashboard.reset();setSidebar(false);stream?.close();stream=null;user=null;selected=null;mode='workspace';readOnly=false;assistants=[];adminUsers=[];adminScope=null;adminFingerprint='';$('#admin-users').replaceChildren();$('#admin-user-detail').replaceChildren();messages.clear();drafts.clear();hasMore=false;historyBusy=false;pendingSend=null;sending=false;$('#chat-input').value='';selectionVersion++;for(const d of document.querySelectorAll('dialog[open]'))d.close();$('#app-view').hidden=true;$('#auth-view').hidden=false;$('#boot').hidden=true;$('#password').value='';renderMessages();render();}
-function authTab(register){authMode=register?'register':'login';$('#login-tab').classList.toggle('selected',!register);$('#register-tab').classList.toggle('selected',register);const guest=user?.role==='guest';$('#auth-submit').textContent=register?(guest?'绑定账号':'注册'):'登录';$('#register-tab').textContent=guest?'绑定新账号':'注册账号';$('#auth-note').textContent=guest?(register?'设置用户名和密码，保留当前对话、文件、任务及微信连接。':'登录已有账号会切回该账号的空间，不会合并游客资料；退出后可返回本浏览器的游客空间。'):'登录账号，继续使用你的助手。';$('#password').autocomplete=register?'new-password':'current-password';$('#auth-error').hidden=true;}
-$('#login-tab').onclick=()=>authTab(false);$('#register-tab').onclick=()=>authTab(true);
-$('#auth-form').onsubmit=async e=>{e.preventDefault();$('#auth-submit').disabled=true;$('#auth-error').hidden=true;try{const d=await api(authMode==='login'?'/login':'/register',{username:$('#username').value.trim(),password:$('#password').value,...(authMode==='register'&&user?.role==='guest'?{bindGuest:true}:{})});announceAccount();await enter(d.user);}catch(error){$('#auth-error').hidden=false;$('#auth-error').textContent=error.message;}finally{$('#auth-submit').disabled=false;}};
-function renderAccount(){const guest=user.role==='guest';$('#user-name').textContent=guest?'游客':user.username;$('#user-role').textContent=guest?'当前浏览器的私人空间':user.role==='admin'?'管理员':'个人工作空间';$('#user-avatar').textContent=guest?'客':user.username[0].toUpperCase();$('#admin-nav').hidden=user.role!=='admin';$('#admin-dashboard-nav').hidden=user.role!=='admin';$('#guest-nudge').hidden=!guest;$('#login-open').hidden=!guest;$('#logout').hidden=guest;$('#password-open').hidden=guest;}
-function openAccount(register=true){setSidebar(false);$('#app-view').hidden=true;$('#auth-view').hidden=false;$('#username').value='';$('#password').value='';authTab(register);$('#username').focus();}
-$('#account-open').onclick=()=>openAccount(true);$('#login-open').onclick=()=>openAccount(false);
-$('#auth-back').onclick=()=>{if(user){$('#auth-view').hidden=true;$('#app-view').hidden=false;$('#password').value='';}else void openHome();};
-async function enter(u){
- if(user?.id===u.id){user=u;renderAccount();$('#auth-view').hidden=true;$('#app-view').hidden=false;$('#password').value='';stream?.close();if(selected)connectStream(selected.id,selectionVersion);await refreshList();return;}
- showAuth();user=u;mode='workspace';adminScope=null;selected=null;readOnly=false;pendingSend=null;messages.clear();$('#auth-view').hidden=true;$('#app-view').hidden=false;$('#boot').hidden=true;$('#password').value='';renderAccount();await refreshList();render();
+$('#schedules-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'schedules'});});};
+$('#files-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(!selected)return;return navigate(mode==='admin'&&adminScope?{view:'admin',userId:adminScope,dialog:'files',memory:false,filePath:'',file:''}:{view:'workspace',dialog:'files',memory:false,filePath:'',file:''});});};
+function markDialogsProgrammatic(exceptId=null){
+ for(const d of document.querySelectorAll('dialog[open]'))if(!exceptId||d.id!==exceptId)programmaticClose.add(d);
+}
+function closeAllDialogs(exceptId=null){
+ markDialogsProgrammatic(exceptId);
+ if(exceptId!=='history-dialog'&&exceptId!=='notifications-dialog')workspaceTools.reset();
+ if(exceptId!=='organizer-dialog')organizer.reset();
+ if(exceptId!=='schedules-dialog')scheduleManager.reset();
+ if(exceptId!=='files-dialog')fileBrowser.reset();
+ for(const d of document.querySelectorAll('dialog[open]'))if(!exceptId||d.id!==exceptId)d.close();
+}
+function showAuth(){listVersion++;loadingList=false;markDialogsProgrammatic();workspaceTools.reset();organizer.reset();commandMenu.reset();uploads.reset();scheduleManager.reset();fileBrowser.reset();adminDashboard.reset();setSidebar(false);stream?.close();stream=null;user=null;selected=null;mode='workspace';readOnly=false;assistants=[];adminUsers=[];adminScope=null;adminFingerprint='';modelOptions=[];modelLoadedFor=null;modelSwitching=false;resettingSession=false;$('#admin-users').replaceChildren();$('#admin-user-detail').replaceChildren();messages.clear();drafts.clear();hasMore=false;historyBusy=false;pendingSend=null;sending=false;$('#chat-input').value='';selectionVersion++;for(const d of document.querySelectorAll('dialog[open]'))d.close();$('#app-view').hidden=true;$('#auth-view').hidden=false;$('#boot').hidden=true;$('#password').value='';renderMessages();render();}
+function authTab(register){authMode=register?'register':'login';$('#login-tab').classList.toggle('selected',!register);$('#register-tab').classList.toggle('selected',register);const guest=user?.role==='guest',hasToken=Boolean(activeBindToken&&activeBindInfo);$('#auth-submit').textContent=register?(hasToken||guest?'绑定账号':'注册'):'登录';$('#register-tab').textContent=hasToken?'绑定微信空间':guest?'绑定新账号':'注册账号';$('#auth-note').textContent=hasToken?(register?`已识别你的微信游客空间（含 ${activeBindInfo.messageCount} 条记录）。设置用户名和密码后，将保留全部对话、文件、自动任务及微信连接。`:'你正通过微信专属绑定链接进入，切换到「绑定微信空间」即可保留原微信记录。'):guest?(register?'设置用户名和密码，保留当前对话、文件、任务及微信连接。':'登录已有账号会切回该账号的空间，不会合并游客资料；退出后可返回本浏览器的游客空间。'):'登录账号，继续使用你的助手。';$('#password').autocomplete=register?'new-password':'current-password';$('#auth-error').hidden=true;}
+$('#login-tab').onclick=()=>{authTab(false);if(!$('#auth-view').hidden)router.sync({view:'auth',tab:'login'},{replace:true,title:routeTitle({view:'auth',tab:'login'})});};
+$('#register-tab').onclick=()=>{authTab(true);if(!$('#auth-view').hidden)router.sync({view:'auth',tab:'register'},{replace:true,title:routeTitle({view:'auth',tab:'register'})});};
+$('#auth-form').onsubmit=async e=>{e.preventDefault();$('#auth-submit').disabled=true;$('#auth-error').hidden=true;try{const payload={username:$('#username').value.trim(),password:$('#password').value};if(authMode==='register'){if(activeBindToken)payload.bindToken=activeBindToken;else if(user?.role==='guest')payload.bindGuest=true;}const d=await api(authMode==='login'?'/login':'/register',payload);const wasTokenBind=Boolean(authMode==='register'&&activeBindToken);activeBindToken=null;activeBindInfo=null;announceAccount();await enter(d.user,{fromAuthSubmit:true});if(wasTokenBind)toast('绑定成功，已为你保留全部对话、文件与微信连接');}catch(error){$('#auth-error').hidden=false;$('#auth-error').textContent=error.message;}finally{$('#auth-submit').disabled=false;}};
+function visitorId(){
+ try{let id=localStorage.getItem('wxbot_vid');if(!id){id=newRequestId().replace(/-/g,'');localStorage.setItem('wxbot_vid',id);}return id;}
+ catch{return newRequestId().replace(/-/g,'');}
+}
+function reportVisit(){
+ if(visitReported)return;
+ visitReported=true;
+ void api('/visit',{visitorId:visitorId(),path:location.pathname,mobile:mobile.matches}).catch(()=>{});
+}
+function updateGuestBanner(gt=null){
+ const banner=$('#guest-banner');
+ const pill=banner?.querySelector('.guest-pill');
+ const text=banner?.querySelector('.guest-banner-text');
+ if(!banner||!pill||!text)return;
+ const isGuest=!user||user.role==='guest';
+ banner.hidden=!isGuest||mode!=='workspace';
+ if(!isGuest)return;
+ const limit=gt?.limit||guestTurnLimit||30;
+ const exceeded=Boolean(gt?.exceeded);
+ banner.classList.toggle('is-limit',exceeded);
+ if(exceeded){
+  pill.textContent=`已达 ${limit} 轮上限`;
+  text.textContent='绑定正式账号即可继续对话，原有资料与微信连接完整保留';
+ }else if(gt){
+  pill.textContent=`游客模式 · 剩余 ${gt.remaining}/${limit} 轮`;
+  text.textContent='绑定账号可永久保留对话、文件与微信连接';
+ }else{
+  pill.textContent='游客模式';
+  text.textContent=`最多可体验 ${limit} 轮对话，绑定账号永久保留记录`;
+ }
+}
+function renderAccount(){
+ if(!user){
+  $('#user-name').textContent='游客';
+  $('#user-role').textContent='开始体验后自动创建临时空间';
+  $('#user-avatar').textContent='客';
+  $('#admin-nav').hidden=true;$('#admin-dashboard-nav').hidden=true;
+  $('#guest-nudge').hidden=false;$('#login-open').hidden=false;
+  $('#logout').hidden=true;$('#password-open').hidden=true;
+  updateGuestBanner(null);
+  return;
+ }
+ const guest=user.role==='guest';
+ $('#user-name').textContent=guest?'游客':user.username;
+ $('#user-role').textContent=guest?'当前浏览器的私人空间':user.email?user.email:(user.role==='admin'?'管理员':'个人工作空间');
+ $('#user-avatar').textContent=guest?'客':user.username[0].toUpperCase();
+ $('#admin-nav').hidden=user.role!=='admin';
+ $('#admin-dashboard-nav').hidden=user.role!=='admin';
+ $('#guest-nudge').hidden=!guest;$('#login-open').hidden=!guest;
+ $('#logout').hidden=guest;$('#password-open').hidden=guest;
+ updateGuestBanner(guest?selected?.guestTurns:null);
+}
+async function loadBindToken(token,rv){
+ activeBindToken=null;activeBindInfo=null;
+ if(!token)return;
+ try{
+  const info=await api('/guest/bind-token?token='+encodeURIComponent(token));
+  if(rv!==routeVersion)return;
+  if(info.valid){activeBindToken=token;activeBindInfo=info;authTab(true);}
+  else{authTab(true);$('#auth-error').hidden=false;$('#auth-error').textContent=info.reason||'绑定链接已失效';}
+ }catch(error){
+  if(rv!==routeVersion)return;
+  $('#auth-error').hidden=false;$('#auth-error').textContent=error.message;
+ }
+}
+function openAccount(register=true,{keepBindToken=false}={}){if(!keepBindToken){activeBindToken=null;activeBindInfo=null;}setSidebar(false);closeAllDialogs();$('#app-view').hidden=true;$('#auth-view').hidden=false;$('#username').value='';$('#password').value='';authTab(register);$('#username').focus();}
+$('#account-open').onclick=()=>void navigate({view:'auth',tab:'register'});
+$('#login-open').onclick=()=>void navigate({view:'auth',tab:'login'});
+$('#guest-banner-bind').onclick=()=>void navigate({view:'auth',tab:'register'});
+$('#guest-banner-login').onclick=()=>void navigate({view:'auth',tab:'login'});
+$('#guest-limit-bind').onclick=()=>void navigate({view:'auth',tab:'register'});
+$('#auth-back').onclick=()=>{void navigate({view:'workspace',dialog:null});};
+async function ensureGuestSession(){
+ if(user&&selected)return true;
+ if(creatingGuest)return creatingGuest;
+ const preservedDraft=$('#chat-input').value;
+ creatingGuest=(async()=>{
+  try{
+   const init=async()=>{
+    const d=await api('/auth');
+    emailConfigured=Boolean(d.emailConfigured);
+    if(d.guestTurnLimit)guestTurnLimit=d.guestTurnLimit;
+    return d.user||(await api('/guest',{})).user;
+   };
+   const u=navigator.locks?await navigator.locks.request('wxbot-session-initialize',init):await init();
+   await enter(u,{keepDraft:preservedDraft,skipRouteApply:true});
+   return Boolean(selected);
+  }catch(error){
+   toast('无法创建游客空间：'+error.message);
+   return false;
+  }
+ })();
+ try{return await creatingGuest;}
+ finally{creatingGuest=null;}
+}
+async function enter(u,{fromAuthSubmit=false,keepDraft=null,skipRouteApply=false}={}){
+ if(user?.id===u.id){
+  user=u;renderAccount();$('#password').value='';
+  const target=pendingRoute||router.current();pendingRoute=null;
+  if(fromAuthSubmit&&target.view==='auth'){await navigate({view:'workspace',dialog:null},{replace:true});return;}
+  if(!$('#auth-view').hidden&&target.view==='auth')return;
+  $('#auth-view').hidden=true;$('#app-view').hidden=false;
+  stream?.close();if(selected)connectStream(selected.id,selectionVersion);
+  if(mode==='dashboard')await adminDashboard.refresh();
+  else if(mode==='admin')await refreshAdminUsers();
+  else await refreshList();
+  return;
+ }
+ const rawTarget=pendingRoute||router.current();pendingRoute=null;
+ showAuth();user=u;mode='workspace';adminScope=null;selected=null;readOnly=false;pendingSend=null;messages.clear();$('#boot').hidden=true;$('#password').value='';renderAccount();
+ if(skipRouteApply){
+  $('#auth-view').hidden=true;$('#app-view').hidden=false;
+  await refreshList();
+  if(keepDraft!=null)$('#chat-input').value=keepDraft;
+  render();
+  return;
+ }
+ let target=rawTarget;
+ if((fromAuthSubmit&&target.view==='auth')||target.unknown){
+  target={view:'workspace',dialog:null};
+  router.sync(target,{replace:true});
+ }
+ await applyRoute(target,{fromPopState:true});
+ if(keepDraft!=null&&!$('#chat-input').value)$('#chat-input').value=keepDraft;
+}
+async function enterAnonymous(){
+ const rawTarget=router.current();
+ showAuth();user=null;mode='workspace';adminScope=null;selected=null;readOnly=false;pendingSend=null;messages.clear();$('#boot').hidden=true;$('#password').value='';
+ renderAccount();
+ if(rawTarget.unknown)router.sync({view:'workspace',dialog:null},{replace:true});
+ await applyRoute(rawTarget.unknown?{view:'workspace',dialog:null}:rawTarget,{fromPopState:true});
 }
 async function openHome(){
- const version=++homeVersion;try{const initialize=async()=>{const d=await api('/auth');return d.user|| (await api('/guest',{})).user;};const u=navigator.locks?await navigator.locks.request('wxbot-session-initialize',initialize):await initialize();if(version!==homeVersion)return;await enter(u);}
- catch(error){if(version!==homeVersion)return;showAuth();$('#auth-error').hidden=false;$('#auth-error').textContent='无法打开工作台：'+error.message+'。请点击返回主页重试。';}
+ const version=++homeVersion;
+ try{
+  const d=await api('/auth');
+  if(version!==homeVersion)return;
+  emailConfigured=Boolean(d.emailConfigured);
+  if(d.guestTurnLimit)guestTurnLimit=d.guestTurnLimit;
+  reportVisit();
+  if(d.user)await enter(d.user);
+  else if(d.hasGuest){const g=await api('/guest',{});if(version===homeVersion)await enter(g.user);}
+  else await enterAnonymous();
+ }catch(error){
+  if(version!==homeVersion)return;
+  showAuth();$('#auth-error').hidden=false;$('#auth-error').textContent='无法打开工作台：'+error.message+'。请点击返回主页重试。';
+ }
 }
 async function refreshList(){if(!user||loadingList)return;loadingList=true;const version=++listVersion,owner=user.id,scope=`${mode}:${adminScope}`;try{const data=mode==='admin'&&adminScope?await api(`/admin/users/${adminScope}/assistants`):mode==='admin'?{assistants:[]}:await api('/assistants');if(version!==listVersion||owner!==user?.id||scope!==`${mode}:${adminScope}`)return;if(mode!=='admin'&&data.assistants.some(a=>a.user_id!==owner)){void openHome();return;}assistants=data.assistants;$('#connection-status').textContent='工作台已连接';renderList();if(!selected&&assistants.length)await selectAssistant(assistants[0].id);if(selected){const fresh=assistants.find(a=>a.id===selected.id);if(fresh){selected={...fresh,connection:{...fresh.connection,qr:selected.connection?.qr}};renderChat();}}}catch(error){if(version===listVersion)$('#connection-status').textContent=error.status===401?'登录已过期':'连接中断，正在重试';}finally{if(version===listVersion)loadingList=false;}}
 function renderList(){const admin=mode==='admin',dashboard=mode==='dashboard';$('#main-content').classList.toggle('admin-mode',admin);$('#main-content').classList.toggle('admin-show-list',adminShowList);$('#admin-back').hidden=!admin||adminShowList;$('#admin-users-panel').hidden=!admin;$('#admin-dashboard-panel').hidden=!dashboard;$('#chat-panel').hidden=dashboard;$('#workspace-nav').classList.toggle('selected',mode==='workspace');$('#admin-dashboard-nav').classList.toggle('selected',dashboard);$('#admin-nav').classList.toggle('selected',admin);$('#empty-detail').textContent=admin?'选择一个用户，查看其会话。':'正在打开你的默认助手…';}
@@ -66,28 +226,129 @@ function renderChat(){
  uploads.render();commandMenu.refresh();
  for(const s of ['#schedules-open','#history-open','#notifications-open','#todos-open','#collections-open','#guide-open'])$(s).hidden=!selected||readOnly||mode!=='workspace';
  renderAdminDetail();$('#files-open').hidden=!selected;const empty=!selected;$('#chat-empty').hidden=!empty;$('#chat-content').hidden=empty;
- if(mode==='dashboard'){$('#chat-title').textContent='数据看板';$('#chat-subtitle').textContent='仅管理员可见 · 运营与运行监控';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;return;}
- if(empty){$('#chat-title').textContent=mode==='admin'?'用户与会话':'我的助手';$('#chat-subtitle').textContent='';$('#pair-open').hidden=true;$('#rename-open').hidden=true;return;}
+ if(mode==='dashboard'){$('#chat-title').textContent='数据看板';$('#chat-subtitle').textContent='仅管理员可见 · 运营与运行监控';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;updateGuestBanner(null);return;}
+ if(!user&&mode==='workspace'){
+  for(const s of ['#schedules-open','#history-open','#notifications-open','#todos-open','#collections-open','#guide-open'])$(s).hidden=false;
+  $('#files-open').hidden=false;$('#chat-empty').hidden=true;$('#chat-content').hidden=false;
+  $('#readonly-banner').hidden=true;$('#guest-limit-gate').hidden=true;$('#chat-controls').hidden=true;$('#rename-open').hidden=true;
+  $('#chat-title').textContent='我的助手';$('#chat-subtitle').textContent='未连接微信';
+  $('#pair-open').hidden=false;$('#pair-open').disabled=busy;$('#pair-open').textContent='连接微信';$('#pair-open').classList.remove('connected');
+  $('#connection-gate').hidden=false;$('#gate-connect').disabled=busy;
+  $('#chat-input').disabled=false;$('#send').disabled=!parseCommand($('#chat-input').value)||sending;$('#commands-open').disabled=sending;
+  $('#send').textContent=sending?'…':'↑';$('#interrupt').hidden=true;
+  $('#chat-input').placeholder='可输入 /help 或 /status，连接微信后开始对话…';
+  $('#composer-hint').textContent='输入 / 查看快捷命令 · 开始对话后自动创建游客空间';
+  $('#chat-status').textContent='';$('#chat-status').hidden=true;$('#chat-form').hidden=false;
+  $('#connection-status').textContent='准备就绪 · 开始对话即创建体验空间';
+  updateGuestBanner(null);
+  return;
+ }
+ if(empty){$('#chat-title').textContent=mode==='admin'?'用户与会话':'我的助手';$('#chat-subtitle').textContent='';$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;updateGuestBanner(null);return;}
  const a=selected,disabled=readOnly||mode!=='workspace',connected=canChat();
+ const gt=user?.role==='guest'?a.guestTurns:null,limitReached=Boolean(gt?.exceeded);
  $('#chat-title').textContent=mode==='admin'?`${adminUsers.find(u=>u.id===adminScope)?.username||'用户'} · ${a.name}`:a.name;$('#chat-subtitle').textContent=phaseNames[a.connection.phase]||a.connection.phase;
- $('#readonly-banner').hidden=!disabled;$('#rename-open').hidden=disabled;$('#pair-open').hidden=disabled;$('#pair-open').disabled=busy;
+ $('#readonly-banner').hidden=!disabled;$('#chat-controls').hidden=disabled;renderModelControls();$('#rename-open').hidden=disabled;$('#pair-open').hidden=disabled;$('#pair-open').disabled=busy;
  $('#pair-open').textContent=connected?'微信已连接':'连接微信';$('#pair-open').classList.toggle('connected',connected);
  $('#connection-gate').hidden=disabled||connected;$('#gate-connect').disabled=busy;
- $('#chat-input').disabled=disabled;$('#send').disabled=disabled||(!connected&&!parseCommand(pendingSend?.text||$('#chat-input').value))||sending||uploads.busy();$('#commands-open').disabled=disabled||sending||Boolean(pendingSend);
+ $('#guest-limit-gate').hidden=disabled||!limitReached;
+ updateGuestBanner(gt);
+ const inputText=pendingSend?.text||$('#chat-input').value,isCmd=Boolean(parseCommand(inputText));
+ $('#chat-input').disabled=disabled;$('#send').disabled=disabled||(limitReached&&!isCmd)||(!connected&&!isCmd)||sending||uploads.busy();$('#commands-open').disabled=disabled||sending||Boolean(pendingSend);
  $('#send').textContent=sending?'…':pendingSend?'重试':'↑';
  $('#interrupt').hidden=disabled||!a.running;
- $('#chat-input').placeholder=!connected?'可输入 /help 或 /status，连接微信后聊天…':a.running?'补充新的想法…':'给助手发消息…';
- $('#composer-hint').textContent=!connected?'输入 / 查看快捷命令':a.running?'正在回复 · 可以继续补充':a.connection.waitingForFirstMessage?'请先在微信发送第一条消息，收到后即可接收微信回复':'Enter 发送 · / 快捷命令';
- $('#chat-status').textContent=!connected?'':a.running?'正在处理你的消息…':a.deliveryErrors?.length?'部分微信消息发送未成功，可在网页查看完整回复。':'';
+ $('#chat-input').placeholder=limitReached?'游客 30 轮体验已用完，请绑定账号继续对话（仍可输入 /account）…':!connected?'可输入 /help 或 /status，连接微信后聊天…':a.running?'补充新的想法…':'给助手发消息…';
+ $('#composer-hint').textContent=limitReached?'绑定正式账号即可解除上限，资料完整保留':!connected?'输入 / 查看快捷命令':a.running?'正在回复 · 可以继续补充':a.connection.waitingForFirstMessage?'请先在微信发送第一条消息，收到后即可接收微信回复':'Enter 发送 · / 快捷命令';
+ const latestDeliveryErr=a.deliveryErrors?.[0];
+ $('#chat-status').textContent=!connected?'':a.running?'正在处理你的消息…':latestDeliveryErr?(latestDeliveryErr.state==='unknown'?'部分微信回复未收到微信送达回执（可能被微信侧静默拦截），请在网页查看完整回复。':'部分微信消息发送未成功，可在网页查看完整回复。'):'';
  $('#chat-status').hidden=!$('#chat-status').textContent;$('#chat-form').hidden=disabled;renderPair();
 }
 function mergeMessages(rows){for(const m of rows)messages.set(m.id,m);scheduleMessages();}
 function scheduleMessages(){if(frame)return;frame=requestAnimationFrame(()=>{frame=null;renderMessages();});}
-function renderMessages(){const scroll=$('#message-scroll'),follow=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<100;const list=[...messages.values()].sort((a,b)=>a.seq-b.seq);$('#messages').replaceChildren(...list.map(m=>{const box=node('article',`message ${m.role} ${m.kind}`);box.dataset.state=m.state;box.dataset.id=m.id;const title=m.role==='user'?(mode==='admin'?adminUsers.find(u=>u.id===adminScope)?.username||'用户':'你'):m.role==='system'?'系统':m.kind==='summary'?'最近对话总结':m.kind==='greeting'?'助手问候':m.kind==='progress'?'助手 · 进度':selected?.name||'助手';const meta=node('div','message-meta');meta.append(node('span','',title),node('time','',date.format(new Date(m.created_at))));if(!readOnly&&mode==='workspace'&&m.state==='complete'&&m.kind!=='command'){const save=node('button','text-button','收藏');save.type='button';save.onclick=()=>organizer.saveMessage(m.assistant_id,m.seq,save);meta.append(save);}box.append(meta);if(m.text||!m.attachments?.length)box.append(node('div','message-body',m.text||'…'));for(const a of m.attachments||[]){const item=node('div','message-attachment');if(a.id&&!a.error){const url=`/api/assistants/${m.assistant_id}/attachments/${a.id}`;if(a.kind==='image'&&a.mime?.startsWith('image/')){const img=node('img','attachment-preview');img.src=url;img.alt=a.name;img.loading='lazy';item.append(img);}const link=node('a','',`下载 ${a.name}${a.size?' · '+Math.ceil(a.size/1024)+' KB':''}`);link.href=url+'?download=1';link.download=a.name;item.append(link);}else item.append(node('span','',`${a.name}：${a.error||'附件不可用'}`));box.append(item);}return box;}));$('#conversation-empty').hidden=list.length>0;$('#load-history').hidden=!hasMore;$('#load-history').disabled=historyBusy;if(follow)scroll.scrollTop=scroll.scrollHeight;}
-async function selectAssistant(id){if(selected?.id===id)return;workspaceTools.reset();organizer.reset();const version=++selectionVersion;if(selected)drafts.set(selected.id,{text:$('#chat-input').value,pending:pendingSend});stream?.close();stream=null;selected=null;messages.clear();hasMore=false;pendingSend=null;renderMessages();renderChat();try{const data=await api(`/assistants/${id}`);if(version!==selectionVersion)return;selected=data.assistant;readOnly=data.readOnly||mode!=='workspace';const draft=drafts.get(id);$('#chat-input').value=draft?.text||'';pendingSend=draft?.pending||null;$('#send-error').hidden=true;render();const history=await api(`/assistants/${id}/messages`);if(version!==selectionVersion)return;hasMore=history.hasMore;mergeMessages(history.messages);connectStream(id,version);}catch(error){if(version===selectionVersion)toast(error.message);}}
+function renderModelControls(){
+ const sel=$('#model-select'),btn=$('#new-session');
+ if(!selected||readOnly||mode!=='workspace'){return;}
+ const cur=selected.model||'';
+ const list=modelOptions.length?modelOptions:(cur?[{id:cur,name:cur}]:[]);
+ const items=cur&&!list.some(m=>m.id===cur)?[{id:cur,name:cur},...list]:list;
+ const fp=items.map(m=>`${m.id}:${m.name}`).join('|');
+ if(sel.dataset.fp!==fp){
+  sel.dataset.fp=fp;
+  sel.replaceChildren(...items.map(m=>{const o=document.createElement('option');o.value=m.id;o.textContent=m.name&&m.name!==m.id?`${m.name} (${m.id})`:m.id;return o;}));
+ }
+ if(cur)sel.value=cur;
+ sel.disabled=modelSwitching||!items.length;
+ btn.disabled=resettingSession||sending;
+}
+async function loadModels(id){
+ if(!id||readOnly||mode!=='workspace'||modelLoadedFor===id)return;
+ modelLoadedFor=id;
+ try{
+  const data=await api(`/assistants/${id}/models`);
+  if(selected?.id!==id)return;
+  modelOptions=Array.isArray(data.models)?data.models:[];
+  renderModelControls();
+ }catch{}
+}
+$('#model-select').onchange=async()=>{
+ if(!selected||readOnly||mode!=='workspace'||modelSwitching)return;
+ const id=selected.id,next=$('#model-select').value;
+ if(!next||next===selected.model)return;
+ modelSwitching=true;renderModelControls();
+ try{
+  const data=await api(`/assistants/${id}/model`,{model:next});
+  if(selected?.id===id){selected=data.assistant;renderChat();}
+  toast(`已切换模型：${data.model}`);
+ }catch(error){
+  toast(error.message);
+  renderModelControls();
+ }finally{modelSwitching=false;renderModelControls();}
+};
+$('#new-session').onclick=async()=>{
+ if(!selected||readOnly||mode!=='workspace'||resettingSession)return;
+ if(selected.running&&!confirm('当前正在回复，确定中断并开启新对话吗？'))return;
+ const id=selected.id;resettingSession=true;renderModelControls();
+ try{
+  const data=await api(`/assistants/${id}/new-session`,{});
+  if(selected?.id===id){selected=data.assistant;if(data.message)mergeMessages([data.message]);renderChat();}
+  toast('已开启新对话');
+ }catch(error){toast(error.message);}
+ finally{resettingSession=false;renderModelControls();}
+};
+function openWorkspaceFileFromChat(relPath){
+ if(!selected)return;
+ const parts=relPath.split('/');
+ const filePath=parts.length>1?parts.slice(0,-1).join('/'):'';
+ const target=mode==='admin'&&adminScope
+  ?{view:'admin',userId:adminScope,dialog:'files',memory:false,filePath,file:relPath}
+  :{view:'workspace',dialog:'files',memory:false,filePath,file:relPath};
+ void navigate(target);
+}
+function findRetryPrompt(list,idx,msg){
+ if(msg.job_id){
+  const byJob=list.find(item=>item.role==='user'&&item.job_id===msg.job_id&&item.text?.trim());
+  if(byJob)return byJob.text.trim();
+ }
+ for(let j=idx-1;j>=0;j--){
+  if(list[j].role==='user'&&list[j].text?.trim())return list[j].text.trim();
+ }
+ return '';
+}
+async function retryMessage(text,button){
+ if(!selected||readOnly||mode!=='workspace'||sending||pendingSend||!text)return;
+ if(!canChat()){$('#chat-input').value=text;$('#chat-input').focus();toast('请先连接微信后再发送');return;}
+ const id=selected.id;sending=true;if(button)button.disabled=true;$('#send-error').hidden=true;renderChat();
+ try{
+  const data=await api(`/assistants/${id}/messages`,{text,requestId:newRequestId()});
+  if(selected?.id===id)mergeMessages([data.message,...(data.reply?[data.reply]:[])]);
+  toast('已重新发送');
+ }catch(error){toast(error.message);}
+ finally{if(selected?.id===id){sending=false;renderChat();}}
+}
+function renderMessages(){const scroll=$('#message-scroll'),follow=scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<100;const list=[...messages.values()].sort((a,b)=>a.seq-b.seq);$('#messages').replaceChildren(...list.map((m,idx)=>{const box=node('article',`message ${m.role} ${m.kind}`);box.dataset.state=m.state;box.dataset.id=m.id;const title=m.role==='user'?(mode==='admin'?adminUsers.find(u=>u.id===adminScope)?.username||'用户':'你'):m.role==='system'?'系统':m.kind==='summary'?'最近对话总结':m.kind==='greeting'?'助手问候':m.kind==='progress'?'助手 · 进度':selected?.name||'助手';const meta=node('div','message-meta');meta.append(node('span','',title),node('time','',date.format(new Date(m.created_at))));if(m.text&&m.text.trim()){const copyBtn=node('button','text-button msg-action','复制');copyBtn.type='button';copyBtn.onclick=async()=>{if(await copyText(m.text)){copyBtn.textContent='已复制';setTimeout(()=>{copyBtn.textContent='复制';},1500);}};meta.append(copyBtn);}if(!readOnly&&mode==='workspace'&&(m.state==='error'||m.state==='interrupted')){const retryPrompt=findRetryPrompt(list,idx,m);if(retryPrompt){const retryBtn=node('button','text-button msg-action msg-retry','重试');retryBtn.type='button';retryBtn.disabled=sending||Boolean(pendingSend);retryBtn.onclick=()=>void retryMessage(retryPrompt,retryBtn);meta.append(retryBtn);}}if(!readOnly&&mode==='workspace'&&m.state==='complete'&&m.kind!=='command'){const save=node('button','text-button msg-action','收藏');save.type='button';save.onclick=()=>organizer.saveMessage(m.assistant_id,m.seq,save);meta.append(save);}box.append(meta);if(m.text||!m.attachments?.length){const body=node('div',m.role==='assistant'&&m.text?'message-body markdown':'message-body');if(m.role==='assistant'&&m.text)body.append(renderMarkdown(m.text,{onWorkspaceFile:openWorkspaceFileFromChat}));else body.textContent=m.text||'…';box.append(body);}for(const a of m.attachments||[]){const item=node('div','message-attachment');if(a.id&&!a.error){const url=`/api/assistants/${m.assistant_id}/attachments/${a.id}`;if(a.kind==='image'&&a.mime?.startsWith('image/')){const img=node('img','attachment-preview');img.src=url;img.alt=a.name;img.loading='lazy';item.append(img);}const link=node('a','',`下载 ${a.name}${a.size?' · '+Math.ceil(a.size/1024)+' KB':''}`);link.href=url+'?download=1';link.download=a.name;item.append(link);}else item.append(node('span','',`${a.name}：${a.error||'附件不可用'}`));box.append(item);}return box;}));$('#conversation-empty').hidden=list.length>0;$('#load-history').hidden=!hasMore;$('#load-history').disabled=historyBusy;if(follow)scroll.scrollTop=scroll.scrollHeight;}
+async function selectAssistant(id){if(selected?.id===id)return;workspaceTools.reset();organizer.reset();const version=++selectionVersion;if(selected)drafts.set(selected.id,{text:$('#chat-input').value,pending:pendingSend});stream?.close();stream=null;selected=null;messages.clear();hasMore=false;pendingSend=null;renderMessages();renderChat();try{const data=await api(`/assistants/${id}`);if(version!==selectionVersion)return;selected=data.assistant;readOnly=data.readOnly||mode!=='workspace';const draft=drafts.get(id);$('#chat-input').value=draft?.text||'';pendingSend=draft?.pending||null;$('#send-error').hidden=true;render();const history=await api(`/assistants/${id}/messages`);if(version!==selectionVersion)return;hasMore=history.hasMore;mergeMessages(history.messages);connectStream(id,version);if(!readOnly&&mode==='workspace')void loadModels(id);}catch(error){if(version===selectionVersion)toast(error.message);}}
 function connectStream(id,version){const current=stream=new EventSource(`/api/assistants/${id}/events`);const valid=()=>stream===current&&version===selectionVersion;current.addEventListener('snapshot',e=>{if(!valid())return;const data=JSON.parse(e.data);selected=data.assistant;readOnly=data.readOnly||mode!=='workspace';mergeMessages(data.messages);renderChat();$('#connection-status').textContent='实时对话已连接';});current.addEventListener('update',e=>{if(!valid())return;const event=JSON.parse(e.data);if(event.type==='message')mergeMessages([event.data]);if(event.type==='assistant'){selected=event.data;assistants=assistants.map(a=>a.id===id?selected:a);render();}if(event.type==='error')toast(event.data.message);if(event.type==='status')$('#chat-status').textContent=event.data.message;});current.onerror=()=>{if(valid())$('#connection-status').textContent='实时连接中断，正在重连';};}
 $('#load-history').onclick=async()=>{if(!selected||historyBusy)return;historyBusy=true;const id=selected.id;const oldest=Math.min(...[...messages.values()].map(m=>m.seq));const scroll=$('#message-scroll'),oldHeight=scroll.scrollHeight;try{const data=await api(`/assistants/${id}/messages?before=${oldest}`);if(selected?.id!==id)return;hasMore=data.hasMore;mergeMessages(data.messages);renderMessages();scroll.scrollTop+=scroll.scrollHeight-oldHeight;}catch(error){toast(error.message);}finally{historyBusy=false;}};
-$('#chat-form').onsubmit=async e=>{e.preventDefault();if(!selected||(!canChat()&&!parseCommand(pendingSend?.text||$('#chat-input').value))||sending||uploads.busy()||readOnly||mode!=='workspace')return;const id=selected.id,text=$('#chat-input').value.trim();if(!text&&!uploads.ids().length&&!pendingSend)return;pendingSend||={text,attachments:uploads.ids(),requestId:newRequestId()};const pending=pendingSend;sending=true;$('#send-error').hidden=true;renderChat();try{const data=await api(`/assistants/${id}/messages`,pending);if(selected?.id===id){mergeMessages([data.message,...(data.reply?[data.reply]:[])]);commandMenu.reset();uploads.clear(id,pending.attachments||[]);if($('#chat-input').value.trim()===pending.text)$('#chat-input').value='';pendingSend=null;}else{uploads.clear(id,pending.attachments||[]);drafts.delete(id);}}catch(error){if(selected?.id===id){$('#send-error').hidden=false;$('#send-error').textContent=error.message;}if(selected?.id===id&&error.status&&error.status<500)pendingSend=null;}finally{if(selected?.id===id){sending=false;renderChat();}}};
+$('#chat-form').onsubmit=async e=>{e.preventDefault();if(!user&&mode==='workspace'){const raw=$('#chat-input').value.trim();if(!raw||!parseCommand(raw))return;if(!(await ensureGuestSession()))return;}if(!selected||(!canChat()&&!parseCommand(pendingSend?.text||$('#chat-input').value))||sending||uploads.busy()||readOnly||mode!=='workspace')return;const id=selected.id,text=$('#chat-input').value.trim();if(!text&&!uploads.ids().length&&!pendingSend)return;pendingSend||={text,attachments:uploads.ids(),requestId:newRequestId()};const pending=pendingSend;sending=true;$('#send-error').hidden=true;renderChat();try{const data=await api(`/assistants/${id}/messages`,pending);if(selected?.id===id){mergeMessages([data.message,...(data.reply?[data.reply]:[])]);commandMenu.reset();uploads.clear(id,pending.attachments||[]);if($('#chat-input').value.trim()===pending.text)$('#chat-input').value='';pendingSend=null;if(user?.role==='guest')void refreshList();}else{uploads.clear(id,pending.attachments||[]);drafts.delete(id);}}catch(error){if(selected?.id===id){$('#send-error').hidden=false;$('#send-error').textContent=error.message;if(error.code==='GUEST_TURN_LIMIT')void refreshList();}if(selected?.id===id&&error.status&&error.status<500)pendingSend=null;}finally{if(selected?.id===id){sending=false;renderChat();}}};
 $('#chat-input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('#chat-form').requestSubmit();}};
 $('#interrupt').onclick=async()=>{try{await api(`/assistants/${selected.id}/interrupt`,{});}catch(error){toast(error.message);}};
 $('#rename-open').onclick=()=>{setSidebar(false);$('#assistant-name').value=selected.name;$('#name-error').hidden=true;$('#name-dialog').showModal();};
@@ -95,7 +356,7 @@ $('#name-form').onsubmit=async e=>{e.preventDefault();const button=$('#name-form
 function renderPair(){
  if(!$('#pair-dialog').open||selected?.id!==pairId)return;
  const c=selected.connection,connected=c.phase==='connected'&&Boolean(c.account?.userId);
- if(connected&&(selected.lastWechatMessageSeq||0)>pairMessageSeq){$('#pair-dialog').close();return;}
+ if(connected&&(selected.lastWechatMessageSeq||0)>pairMessageSeq){autoCloseDialogs.add($('#pair-dialog'));$('#pair-dialog').close();return;}
  $('#pair-title').textContent=connected?'微信连接成功':`连接「${selected.name}」`;
  $('#pair-detail').textContent=connected?'现在可以直接在微信中输入消息，与助手对话。':c.detail;
  $('#pair-success').hidden=!connected;$('#pair-qr-panel').hidden=connected;
@@ -105,18 +366,21 @@ function renderPair(){
  $('#qr-refresh').disabled=busy||c.phase==='loading';$('#qr-refresh').textContent=c.qr?'刷新二维码':'生成二维码';
  $('#verify-form').hidden=c.phase!=='verifying';$('#disconnect').hidden=!c.account;$('#verify-form button').disabled=busy;
 }
-$('#pair-open').onclick=async()=>{
+async function openPairDialog(){
+ if(!selected||readOnly||mode!=='workspace'||busy)return false;
  const id=selected.id;busy=true;renderChat();
  try{
-  const data=await api(`/assistants/${id}`);if(selected?.id!==id)return;
+  const data=await api(`/assistants/${id}`);if(selected?.id!==id)return false;
   selected=data.assistant;pairId=id;pairMessageSeq=selected.lastWechatMessageSeq||0;
-  $('#pair-error').hidden=true;$('#pair-code').value='';$('#pair-dialog').showModal();renderPair();
- }catch(error){toast(error.message);}finally{busy=false;renderChat();}
-};
+  $('#pair-error').hidden=true;$('#pair-code').value='';if(!$('#pair-dialog').open)$('#pair-dialog').showModal();renderPair();
+  return true;
+ }catch(error){toast(error.message);return false;}finally{busy=false;renderChat();}
+}
+$('#pair-open').onclick=()=>{if(readOnly||mode!=='workspace'||busy)return;void withGuestAction(()=>{if(selected)return navigate({view:'workspace',dialog:'pair'});});};
 async function channelAction(action,body={}){const id=pairId;if(action==='login')pairMessageSeq=selected.lastWechatMessageSeq||0;busy=true;renderPair();try{const data=await api(`/assistants/${id}/channel/${action}`,body);if(selected?.id===id){selected=data.assistant;renderChat();}await refreshList();}catch(error){$('#pair-error').hidden=false;$('#pair-error').textContent=error.message;}finally{busy=false;renderChat();}}
 $('#qr-refresh').onclick=()=>channelAction('login');$('#verify-form').onsubmit=e=>{e.preventDefault();channelAction('verify',{code:$('#pair-code').value.trim()});};$('#disconnect').onclick=()=>{if(confirm('断开微信后将无法继续使用助手，当前回复也会停止。历史记录保留，重新连接后可继续。'))channelAction('disconnect');};
-async function showWorkspace(){setSidebar(false);selectionVersion++;stream?.close();stream=null;selected=null;messages.clear();mode='workspace';adminScope=null;await refreshList();render();}
-$('#workspace-nav').onclick=showWorkspace;
+$('#workspace-nav').onclick=()=>{setSidebar(false);void navigate({view:'workspace',dialog:null});};
+$('.brand').onclick=e=>{if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;e.preventDefault();setSidebar(false);void navigate({view:'workspace',dialog:null});};
 function adminTime(value){return value?fullDate.format(new Date(value)):'尚未使用';}
 function wechatBadge(u){const phase=u.wechat.phase,b=node('span','wechat-badge '+(u.wechat.connected?'online':['expired','error'].includes(phase)?'failed':['loading','waiting','scanned','verifying','connecting','reconnecting'].includes(phase)?'pending':'offline'),phaseNames[phase]||'未连接微信');return b;}
 function renderAdminDetail(){
@@ -135,7 +399,7 @@ function renderAdminUsers(){
   $('#admin-users').replaceChildren(...list.map(u=>{
    const b=node('button','admin-user');b.type='button';b.dataset.id=u.id;b.classList.toggle('selected',u.id===adminScope);b.setAttribute('aria-pressed',String(u.id===adminScope));
    const head=node('span','admin-user-heading');head.append(node('strong','',u.username));if(['admin','guest'].includes(u.role))head.append(node('small','admin-role',u.role==='guest'?'游客':'管理员'));
-   b.append(head,wechatBadge(u),node('span','admin-user-time',`创建：${adminTime(u.created_at)}`),node('span','admin-user-time',`最近使用：${adminTime(u.lastUsedAt)}`),node('span','admin-user-footer',`${u.messageCount} 条消息${u.running?' · 正在回复':''}`));b.onclick=()=>selectAdminUser(u);return b;
+   b.append(head,wechatBadge(u),node('span','admin-user-time',`创建：${adminTime(u.created_at)}`),node('span','admin-user-time',`最近使用：${adminTime(u.lastUsedAt)}`),node('span','admin-user-footer',`${u.messageCount} 条消息${u.running?' · 正在回复':''}`));b.onclick=()=>void navigate({view:'admin',userId:u.id,dialog:null});return b;
   }));
   $('#admin-users').scrollTop=scroll;if(focused)[...$('#admin-users').children].find(el=>el.dataset.id===focused)?.focus({preventScroll:true});
  }
@@ -152,14 +416,87 @@ async function selectAdminUser(u){
  if(u.assistantId)await selectAssistant(u.assistantId);
  else{selectionVersion++;stream?.close();stream=null;selected=null;messages.clear();renderChat();$('#empty-detail').textContent='该用户还没有助手会话。';}
 }
-$('#admin-dashboard-nav').onclick=async()=>{if(user?.role!=='admin')return;setSidebar(false);selectionVersion++;stream?.close();stream=null;selected=null;messages.clear();mode='dashboard';adminScope=null;assistants=[];render();await adminDashboard.refresh();};
-$('#admin-nav').onclick=async()=>{setSidebar(false);selectionVersion++;stream?.close();stream=null;selected=null;messages.clear();mode='admin';adminScope=null;adminShowList=true;assistants=[];render();renderAdminUsers();await refreshAdminUsers();};
-$('#admin-back').onclick=()=>{adminShowList=true;renderList();$('#admin-users .selected')?.focus({preventScroll:true});};
+function currentAdminListRoute(){
+ return {view:'admin',userId:null,dialog:null,q:$('#admin-search').value.trim(),filter:$('#admin-filter').value,sort:$('#admin-sort').value};
+}
+function syncAdminListQuery(){
+ renderAdminUsers();
+ if(mode==='admin'&&!adminScope)router.sync(currentAdminListRoute(),{replace:true});
+}
+function renderEmailCooldown(){
+ const btn=$('#email-send-code');
+ if(!btn)return;
+ const left=Math.max(0,Math.ceil((emailCooldownUntil-Date.now())/1000));
+ if(left>0){btn.disabled=true;btn.textContent=`${left}s 后重发`;}
+ else{clearInterval(emailCooldownTimer);emailCooldownTimer=null;btn.disabled=!emailConfigured;btn.textContent='发送验证码';}
+}
+function renderAccountSettings(){
+ const bound=Boolean(user?.email);
+ $('#account-email-badge').textContent=bound?'已绑定':'未绑定';
+ $('#account-email-badge').classList.toggle('bound',bound);
+ $('#account-email-current').textContent=bound?`当前绑定邮箱：${user.email}（重新验证新邮箱可直接换绑）`:(emailConfigured?'绑定邮箱后可用于账号标识与后续通知找回。':'平台邮件服务暂未配置，暂时无法发送验证码。');
+ $('#email-unbind').hidden=!bound;
+ $('#email-verify-submit').disabled=!emailConfigured;
+ renderEmailCooldown();
+}
+function openPasswordDialog(){
+ $('#old-password').value='';$('#new-password').value='';$('#password-error').hidden=true;
+ $('#account-email-input').value=user?.email||'';$('#account-email-code').value='';
+ $('#email-status').hidden=true;$('#email-error').hidden=true;
+ renderAccountSettings();
+ if(!$('#password-dialog').open)$('#password-dialog').showModal();
+}
+$('#email-send-code').onclick=async()=>{
+ const email=$('#account-email-input').value.trim();
+ $('#email-error').hidden=true;$('#email-status').hidden=true;
+ if(!email){$('#email-error').hidden=false;$('#email-error').textContent='请先输入邮箱地址';return;}
+ const btn=$('#email-send-code');btn.disabled=true;btn.textContent='发送中…';
+ try{
+  const data=await api('/account/email/send-code',{email});
+  emailCooldownUntil=Date.now()+(data.cooldownSeconds||60)*1000;
+  clearInterval(emailCooldownTimer);
+  emailCooldownTimer=setInterval(renderEmailCooldown,1000);
+  renderEmailCooldown();
+  $('#email-status').hidden=false;$('#email-status').textContent=`验证码已发送至 ${data.email}，10 分钟内有效`;
+  $('#account-email-code').focus();
+ }catch(error){
+  $('#email-error').hidden=false;$('#email-error').textContent=error.message;
+  renderEmailCooldown();
+ }
+};
+$('#email-bind-form').onsubmit=async e=>{
+ e.preventDefault();
+ const email=$('#account-email-input').value.trim(),code=$('#account-email-code').value.trim();
+ $('#email-error').hidden=true;$('#email-status').hidden=true;
+ const btn=$('#email-verify-submit');btn.disabled=true;
+ try{
+  const data=await api('/account/email/verify',{email,code});
+  user=data.user;renderAccount();renderAccountSettings();
+  $('#account-email-code').value='';
+  $('#email-status').hidden=false;$('#email-status').textContent=`邮箱 ${user.email} 绑定成功`;
+  toast('邮箱绑定成功');
+ }catch(error){
+  $('#email-error').hidden=false;$('#email-error').textContent=error.message;
+ }finally{btn.disabled=!emailConfigured;}
+};
+$('#email-unbind').onclick=async()=>{
+ if(!user?.email||!confirm(`确定解除当前邮箱（${user.email}）的绑定吗？`))return;
+ $('#email-error').hidden=true;$('#email-status').hidden=true;
+ try{
+  const data=await api('/account/email/unbind',{});
+  user=data.user;renderAccount();renderAccountSettings();
+  $('#account-email-input').value='';
+  toast('已解除邮箱绑定');
+ }catch(error){$('#email-error').hidden=false;$('#email-error').textContent=error.message;}
+};
+$('#admin-dashboard-nav').onclick=()=>{if(user?.role!=='admin')return;setSidebar(false);void navigate({view:'dashboard',...adminDashboard.getState()});};
+$('#admin-nav').onclick=()=>{if(user?.role!=='admin')return;setSidebar(false);void navigate(currentAdminListRoute());};
+$('#admin-back').onclick=()=>{if(user?.role!=='admin')return;void navigate(currentAdminListRoute());};
 $('#admin-refresh').onclick=refreshAdminUsers;
-$('#admin-search').oninput=renderAdminUsers;$('#admin-filter').onchange=renderAdminUsers;$('#admin-sort').onchange=renderAdminUsers;
-$('#logout').onclick=async()=>{try{await api('/logout',{});showAuth();$('#auth-view').hidden=true;$('#boot').hidden=false;await openHome();announceAccount();}catch(error){toast(error.message);}};
-$('#password-open').onclick=()=>{setSidebar(false);$('#old-password').value='';$('#new-password').value='';$('#password-error').hidden=true;$('#password-dialog').showModal();};
-$('#password-form').onsubmit=async e=>{e.preventDefault();const b=$('#password-form button[type=submit]');b.disabled=true;try{await api('/password',{oldPassword:$('#old-password').value,newPassword:$('#new-password').value});$('#password-dialog').close();toast('密码已更新，其他登录会话已失效');}catch(error){$('#password-error').hidden=false;$('#password-error').textContent=error.message;}finally{b.disabled=false;}};
+$('#admin-search').oninput=syncAdminListQuery;$('#admin-filter').onchange=syncAdminListQuery;$('#admin-sort').onchange=syncAdminListQuery;
+$('#logout').onclick=async()=>{try{await api('/logout',{});pendingRoute=null;router.sync({view:'workspace',dialog:null},{replace:true});showAuth();$('#auth-view').hidden=true;$('#boot').hidden=false;await openHome();announceAccount();}catch(error){toast(error.message);}};
+$('#password-open').onclick=()=>{if(!user||user.role==='guest')return;setSidebar(false);void navigate({view:'workspace',dialog:'password'});};
+$('#password-form').onsubmit=async e=>{e.preventDefault();const b=$('#password-form button[type=submit]');b.disabled=true;try{await api('/password',{oldPassword:$('#old-password').value,newPassword:$('#new-password').value});autoCloseDialogs.add($('#password-dialog'));$('#password-dialog').close();toast('密码已更新，其他登录会话已失效');}catch(error){$('#password-error').hidden=false;$('#password-error').textContent=error.message;}finally{b.disabled=false;}};
 $('#gate-connect').onclick=()=>$('#pair-open').click();
 const mobile=matchMedia('(max-width: 800px)');let drawerOpen=false;
 function setSidebar(open){
@@ -182,5 +519,166 @@ let dashTick=0;
 setInterval(()=>{if(!user||document.hidden)return;if(mode==='dashboard'){if(++dashTick%3===0)void adminDashboard.refresh();}else{dashTick=0;void(mode==='admin'?refreshAdminUsers():refreshList());}},5000);
 window.addEventListener('pagehide',()=>stream?.close());
 window.addEventListener('pageshow',e=>{if(e.persisted&&selected)connectStream(selected.id,selectionVersion);});
+async function applyRoute(route,{fromPopState=false}={}){
+ const rv=++routeVersion;
+ if(!user){
+  if(route.view==='auth'){openAccount(route.tab==='register',{keepBindToken:Boolean(route.bindToken)});router.setTitle(routeTitle(route));if(route.bindToken)await loadBindToken(route.bindToken,rv);return;}
+  if(route.view==='dashboard'||route.view==='admin'){
+   pendingRoute=route;openAccount(false);router.sync({view:'auth',tab:'login'},{replace:true,title:routeTitle({view:'auth',tab:'login'})});return;
+  }
+  if(route.view==='workspace'&&!route.dialog){
+   $('#auth-view').hidden=true;$('#app-view').hidden=false;closeAllDialogs();mode='workspace';render();router.setTitle(routeTitle(route));return;
+  }
+  if(route.view==='workspace'&&route.dialog){
+   if(route.dialog==='password'||route.dialog==='account'){
+    pendingRoute=route;openAccount(false);router.sync({view:'auth',tab:'login'},{replace:true,title:routeTitle({view:'auth',tab:'login'})});return;
+   }
+   const ok=await ensureGuestSession();
+   if(!ok||rv!==routeVersion)return;
+  }
+ }
+ if(route.view==='auth'){
+  if(user.role!=='guest'&&!route.bindToken){
+   const fallback={view:'workspace',dialog:null};
+   router.sync(fallback,{replace:true});
+   await applyRoute(fallback,{fromPopState:true});
+   return;
+  }
+  openAccount(route.tab==='register',{keepBindToken:Boolean(route.bindToken)});
+  router.setTitle(routeTitle(route));
+  if(route.bindToken)await loadBindToken(route.bindToken,rv);
+  return;
+ }
+ $('#auth-view').hidden=true;$('#app-view').hidden=false;$('#password').value='';setSidebar(false);
+
+ if(route.view==='dashboard'){
+  if(user.role!=='admin'){
+   toast('需要管理员权限');
+   const fallback={view:'workspace',dialog:null};
+   router.sync(fallback,{replace:true});
+   await applyRoute(fallback,{fromPopState:true});
+   return;
+  }
+  closeAllDialogs();
+  adminDashboard.setState({metric:route.metric,tokenWindow:route.tokenWindow});
+  const entering=mode!=='dashboard';
+  if(entering){selectionVersion++;stream?.close();stream=null;selected=null;messages.clear();mode='dashboard';adminScope=null;assistants=[];render();}
+  router.setTitle(routeTitle(route));
+  if(entering||!adminDashboard.hasData())await adminDashboard.refresh();
+  return;
+ }
+
+ if(route.view==='admin'){
+  if(user.role!=='admin'){
+   toast('需要管理员权限');
+   const fallback={view:'workspace',dialog:null};
+   router.sync(fallback,{replace:true});
+   await applyRoute(fallback,{fromPopState:true});
+   return;
+  }
+  if(!route.userId){
+   closeAllDialogs();
+   if($('#admin-search').value!==(route.q||''))$('#admin-search').value=route.q||'';
+   if($('#admin-filter').value!==(route.filter||'all'))$('#admin-filter').value=route.filter||'all';
+   if($('#admin-sort').value!==(route.sort||'recent'))$('#admin-sort').value=route.sort||'recent';
+   selectionVersion++;stream?.close();stream=null;selected=null;messages.clear();
+   mode='admin';adminScope=null;adminShowList=true;assistants=[];
+   render();renderAdminUsers();router.setTitle(routeTitle(route));
+   await refreshAdminUsers();
+   return;
+  }
+  if(route.dialog!=='files')closeAllDialogs();
+  if(mode!=='admin'){selectionVersion++;stream?.close();stream=null;selected=null;messages.clear();mode='admin';assistants=[];render();}
+  if(!adminUsers.some(item=>item.id===route.userId)){await refreshAdminUsers();if(rv!==routeVersion)return;}
+  const matched=adminUsers.find(item=>item.id===route.userId);
+  if(!matched){
+   toast('未找到该用户');
+   const fallback=currentAdminListRoute();
+   router.sync(fallback,{replace:true});
+   await applyRoute(fallback,{fromPopState:true});
+   return;
+  }
+  if(adminScope!==matched.id||adminShowList||(!selected&&matched.assistantId)){
+   await selectAdminUser(matched);
+   if(rv!==routeVersion)return;
+  }
+  if(route.dialog==='files'){
+   closeAllDialogs('files-dialog');
+   if(selected){
+    if(fileBrowser.isOpenFor(selected.id))fileBrowser.syncState({memory:route.memory,filePath:route.filePath,file:route.file});
+    else fileBrowser.open(selected.id,true,{memory:route.memory,path:route.filePath,file:route.file});
+   }else{
+    router.sync({view:'admin',userId:matched.id,dialog:null},{replace:true});
+   }
+  }
+  router.setTitle(routeTitle(route,{username:matched.username}));
+  return;
+ }
+
+ // Workspace view
+ const switchingToWorkspace=mode!=='workspace';
+ if(switchingToWorkspace||!selected){
+  if(switchingToWorkspace){closeAllDialogs();selectionVersion++;stream?.close();stream=null;selected=null;messages.clear();mode='workspace';adminScope=null;}
+  await refreshList();
+  if(rv!==routeVersion)return;
+  render();
+ }
+
+ const dlg=route.dialog||null;
+ const keepMap={schedules:'schedules-dialog',todos:'organizer-dialog',collections:'organizer-dialog',files:'files-dialog',history:'history-dialog',notifications:'notifications-dialog',pair:'pair-dialog',password:'password-dialog',account:'password-dialog'};
+ closeAllDialogs(dlg?keepMap[dlg]:null);
+ if(!dlg){router.setTitle(routeTitle(route,{assistantName:selected?.name}));return;}
+ if(dlg==='password'||dlg==='account'){
+  if(user.role==='guest'){router.sync({view:'workspace',dialog:null},{replace:true});router.setTitle(routeTitle({view:'workspace',dialog:null},{assistantName:selected?.name}));return;}
+  openPasswordDialog();router.setTitle(routeTitle(route));return;
+ }
+ if(!selected||readOnly){
+  router.sync({view:'workspace',dialog:null},{replace:true});
+  router.setTitle(routeTitle({view:'workspace',dialog:null},{assistantName:selected?.name}));
+  return;
+ }
+ if(dlg==='schedules'){if(!$('#schedules-dialog').open)scheduleManager.open(selected.id);}
+ else if(dlg==='todos'){if(!$('#organizer-dialog').open||organizer.currentKind()!=='todo')void organizer.open(selected.id,'todo');}
+ else if(dlg==='collections'){if(!$('#organizer-dialog').open||organizer.currentKind()!=='collection')void organizer.open(selected.id,'collection');}
+ else if(dlg==='files'){
+  if(fileBrowser.isOpenFor(selected.id))fileBrowser.syncState({memory:route.memory,filePath:route.filePath,file:route.file});
+  else fileBrowser.open(selected.id,false,{memory:route.memory,path:route.filePath,file:route.file});
+ }
+ else if(dlg==='history'){
+  if(!$('#history-dialog').open)workspaceTools.openSearch(selected.id,route.q||'');
+  else if((route.q||'')!==workspaceTools.currentQuery())workspaceTools.syncSearch(route.q||'');
+ }
+ else if(dlg==='notifications'){if(!$('#notifications-dialog').open)void workspaceTools.openNotifications(selected.id);}
+ else if(dlg==='pair'){
+  if(!$('#pair-dialog').open){
+   const ok=await openPairDialog();
+   if(!ok&&rv===routeVersion){router.sync({view:'workspace',dialog:null},{replace:true});router.setTitle(routeTitle({view:'workspace',dialog:null},{assistantName:selected?.name}));return;}
+  }
+ }
+ router.setTitle(routeTitle(route,{assistantName:selected?.name}));
+}
+
+const router=createRouter({onNavigate:(route,meta)=>applyRoute(route,meta)});
+async function navigate(route,{replace=false}={}){
+ router.sync(route,{replace});
+ await applyRoute(route,{fromPopState:false});
+}
+
+for(const [elId,expected] of [['files-dialog','files'],['schedules-dialog','schedules'],['organizer-dialog',null],['history-dialog','history'],['notifications-dialog','notifications'],['pair-dialog','pair'],['password-dialog',null]]){
+ const dlg=document.getElementById(elId);
+ dlg.addEventListener('close',()=>{
+  if(dlg.open)return;
+  if(programmaticClose.delete(dlg))return;
+  const cur=router.current();
+  const matches=expected?cur.dialog===expected:(elId==='organizer-dialog'?(cur.dialog==='todos'||cur.dialog==='collections'):(cur.dialog==='password'||cur.dialog==='account'));
+  if(!matches)return;
+  const parent=cur.view==='admin'&&cur.userId?{view:'admin',userId:cur.userId,dialog:null}:{view:'workspace',dialog:null};
+  const isAuto=autoCloseDialogs.delete(dlg);
+  const who=cur.view==='admin'?adminUsers.find(u=>u.id===cur.userId)?.username:selected?.name;
+  router.sync(parent,{replace:isAuto,title:routeTitle(parent,cur.view==='admin'?{username:who}:{assistantName:who})});
+ });
+}
+
 if(accountChannel)accountChannel.onmessage=()=>{void openHome();};
+router.start();
 await openHome();

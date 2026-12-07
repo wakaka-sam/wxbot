@@ -28,7 +28,7 @@ function fakeAPI() {
     requests.push({ url: String(url), options });
     const path = url.pathname;
     if (path.endsWith('sendmessage')) {
-      const result = sendQueue.shift() ?? { ret: 0 };
+      const result = sendQueue.shift() ?? { message_id: 'srv-msg-ok' };
       if (result instanceof Error) throw result;
       return Response.json(result);
     }
@@ -286,6 +286,13 @@ test('发送失败与结果不明不会自动重试；中断发送在重启后�
     assert.equal(recovered.delivery.status, 'unknown');
     assert.equal(recovered.messages.at(-1).status, 'unknown');
     assert.equal(upstream.requests.filter(r => r.url.endsWith('sendmessage')).length, 2);
+    const silentDropId = randomUUID();
+    upstream.sendQueue.push({ ret: 0 });
+    const silentDrop = await sendFromPage(app, '疑似静默拦截', silentDropId);
+    assert.equal(silentDrop.delivery.status, 'unknown');
+    assert.match(silentDrop.delivery.error, /message_id/);
+    assert.equal((await sendFromPage(app, '疑似静默拦截', silentDropId)).delivery.status, 'unknown');
+    assert.equal(upstream.requests.filter(r => r.url.endsWith('sendmessage')).length, 3);
     upstream.sendQueue.push({ ret: -14 });
     assert.equal((await sendFromPage(app, '凭证过期')).delivery.status, 'failed');
     assert.equal((await app.state()).canSend, false);

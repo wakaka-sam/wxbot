@@ -120,7 +120,7 @@ await page.selectOption('#admin-sort','recent');assert.match(await page.locator(
 assert.match(await page.locator('.admin-user').filter({hasText:'admin'}).textContent(),/尚未使用/);
 await page.route('**/api/admin/users',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'temporarily unavailable'})}));
 await page.click('#admin-refresh');await page.locator('#admin-users-panel.stale').waitFor();
-assert.match(await page.locator('#admin-refresh-status').textContent(),/更新失败/);assert.equal(await page.locator('.admin-user').count(),3);assert.equal(await page.locator('.admin-user').filter({hasText:'游客'}).count(),1);
+assert.match(await page.locator('#admin-refresh-status').textContent(),/更新失败/);assert.equal(await page.locator('.admin-user').count(),2);assert.equal(await page.locator('.admin-user').filter({hasText:'游客'}).count(),0);
 await page.unroute('**/api/admin/users');await page.click('#admin-refresh');await page.waitForFunction(()=>!document.querySelector('#admin-users-panel').classList.contains('stale'));
 await page.screenshot({animations:'disabled',path:join(artifacts,'admin.png')});
 for(const width of [390,320]){

@@ -1,6 +1,7 @@
 import os from 'node:os';
 import { readFileSync } from 'node:fs';
 import { assistantModel } from './models.js';
+import { RUNTIME_LIMITS } from './runtime-limits.js';
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
 
@@ -70,8 +71,9 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
   // 1. Users & WeChat status
   const roles = { admin: 0, user: 0, guest: 0 };
   let wechatConnected = 0, wechatLinked = 0, wechatProblem = 0;
-  let newToday = 0, new7d = 0;
+  let newToday = 0, new7d = 0, emailBound = 0;
   for (const u of adminUsers) {
+    if (u.email) emailBound++;
     if (roles[u.role] != null) roles[u.role]++;
     else roles[u.role] = 1;
     if (u.wechat.connected) wechatConnected++;
@@ -119,6 +121,8 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
       inputTokens: 0,
       outputTokens: 0,
       cachedReadTokens: 0,
+      visitors: 0,
+      pageViews: 0,
       _activeSet: new Set(),
     });
   }
@@ -149,6 +153,14 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     bucket.inputTokens += Number(row.input_tokens) || 0;
     bucket.outputTokens += Number(row.output_tokens) || 0;
     bucket.cachedReadTokens += Number(row.cached_read_tokens) || 0;
+  }
+  const day14Key = shanghaiDayKey(now - 13 * 86400000);
+  for (const row of db.prepare('SELECT day, COUNT(*) uv, COALESCE(SUM(views),0) pv FROM web_visits WHERE day>=? GROUP BY day').all(day14Key)) {
+    const slot = dailyMap.get(row.day);
+    if (slot) {
+      slot.visitors = Number(row.uv) || 0;
+      slot.pageViews = Number(row.pv) || 0;
+    }
   }
   const daily = [...dailyMap.values()].map(({ _activeSet, ...rest }) => ({
     ...rest,
@@ -255,7 +267,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
   const outboxFailed = outboxByState.failed || 0;
   const outboxPending = (outboxByState.pending || 0) + (outboxByState.sending || 0);
   const outboxUnknown = outboxByState.unknown || 0;
-  const outboxSettled = outboxSent + outboxFailed;
+  const outboxSettled = outboxSent + outboxFailed + outboxUnknown;
   const outboxSuccessRate = outboxSettled ? Math.round((outboxSent / outboxSettled) * 1000) / 10 : 100;
 
   // 6. Harness & Runtime status
@@ -360,23 +372,66 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     };
   });
   const failedOutbox = db.prepare(
-    "SELECT id, assistant_id, error, created_at, updated_at FROM outbox WHERE state='failed' ORDER BY seq DESC LIMIT 8"
+    "SELECT id, assistant_id, state, error, created_at, updated_at FROM outbox WHERE state IN ('failed','unknown') ORDER BY seq DESC LIMIT 8"
   ).all().map(r => {
     const u = userByAssistant.get(r.assistant_id);
     const masked = mailOwnerId && u?.id === mailOwnerId;
+    const isUnknown = r.state === 'unknown';
     return {
       type: 'outbox',
       id: r.id,
+      state: r.state,
       userId: masked ? null : (u?.id || null),
       username: masked ? '受保护账号' : (u?.username || '未知用户'),
-      detail: '微信投递失败',
-      error: masked ? '详情已隐藏' : sanitizeError(r.error || '投递失败'),
+      detail: isUnknown ? '微信投递未确认' : '微信投递失败',
+      error: masked ? '详情已隐藏' : sanitizeError(r.error || (isUnknown ? '发送结果未确认' : '投递失败')),
       at: r.updated_at || r.created_at,
     };
   });
   const recentFailures = [...failedJobs, ...failedOutbox]
     .sort((a, b) => (b.at || '').localeCompare(a.at || ''))
     .slice(0, 10);
+
+  // 9b. Web traffic (PV/UV), conversion funnel & guest quota
+  const day7Key = shanghaiDayKey(now - 6 * 86400000);
+  const visitToday = db.prepare('SELECT COUNT(*) uv, COALESCE(SUM(views),0) pv, COALESCE(SUM(is_mobile),0) mobileUv FROM web_visits WHERE day=?').get(todayKey);
+  const visit7d = db.prepare('SELECT COUNT(DISTINCT visitor_id) uv, COALESCE(SUM(views),0) pv FROM web_visits WHERE day>=?').get(day7Key);
+  const visit14d = db.prepare('SELECT COUNT(DISTINCT visitor_id) uv, COALESCE(SUM(views),0) pv FROM web_visits WHERE day>=?').get(day14Key);
+  const visitTotal = db.prepare('SELECT COUNT(DISTINCT visitor_id) uv, COALESCE(SUM(views),0) pv FROM web_visits').get();
+  const visitMobileTotal = db.prepare('SELECT COUNT(DISTINCT visitor_id) uv FROM web_visits WHERE is_mobile=1').get().uv;
+  const guestLimit = RUNTIME_LIMITS.guestTurnLimit || 30;
+  let guestNearLimit = 0, guestReachedLimit = 0;
+  for (const u of adminUsers) {
+    if (u.role !== 'guest' || !u.assistantId) continue;
+    const used = engine.store.guestTurnsUsed(u.assistantId);
+    if (used >= guestLimit) guestReachedLimit++;
+    else if (used >= Math.floor(guestLimit * 0.65)) guestNearLimit++;
+  }
+  const traffic = {
+    todayUv: Number(visitToday?.uv) || 0,
+    todayPv: Number(visitToday?.pv) || 0,
+    todayMobileUv: Number(visitToday?.mobileUv) || 0,
+    last7dUv: Number(visit7d?.uv) || 0,
+    last7dPv: Number(visit7d?.pv) || 0,
+    last14dUv: Number(visit14d?.uv) || 0,
+    totalUv: Number(visitTotal?.uv) || 0,
+    totalPv: Number(visitTotal?.pv) || 0,
+    mobileSharePct: visitTotal?.uv ? Math.round((visitMobileTotal / visitTotal.uv) * 1000) / 10 : 0,
+  };
+  const funnel = {
+    visitorsTotal: traffic.totalUv,
+    visitors7d: traffic.last7dUv,
+    usersTotal: adminUsers.length,
+    wechatLinked,
+    registered: (roles.user || 0) + (roles.admin || 0),
+    emailBound,
+  };
+  const guestQuota = {
+    limit: guestLimit,
+    guests: roles.guest || 0,
+    nearLimit: guestNearLimit,
+    reachedLimit: guestReachedLimit,
+  };
 
   // 10. System & Node process metrics
   const mem = readMemInfo();
@@ -390,6 +445,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
       registered: roles.user || 0,
       guests: roles.guest || 0,
       admins: roles.admin || 0,
+      emailBound,
       newToday,
       new7d,
       dau,
@@ -461,6 +517,9 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
       uptimeSeconds: Math.floor(process.uptime()),
       nodeRssBytes: procMem.rss,
     },
+    traffic,
+    funnel,
+    guestQuota,
     daily,
     tokens: {
       total: tokensTotal,

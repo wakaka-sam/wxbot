@@ -24,7 +24,7 @@ function toolFailed(update) {
 }
 
 export class AgyClient {
-  constructor({ command = 'agy', args = [], cwd, env, requestTimeout = 30000, turnTimeout = 10 * 60 * 1000, stallTimeout = 0, maxToolFailures = 0 } = {}) {
+  constructor({ command = 'agy', args = [], cwd, env, requestTimeout = 30000, turnTimeout = 20 * 60 * 1000, stallTimeout = 0, maxToolFailures = 0 } = {}) {
     this.nextId = 1;
     this.pending = new Map();
     this.active = null;
@@ -168,6 +168,7 @@ export class AgyClient {
       return;
     }
     if (kind === 'tool_call') {
+      if (u.toolCallId) active.inFlightTools.add(u.toolCallId);
       this.flushCurrentItem(active, 'commentary');
       const activity = ACTIVITY_LABELS[u.kind] || ACTIVITY_LABELS.other;
       active.onEvent?.({ type: 'activity', activityType: u.kind || u.name || 'tool', itemId: u.toolCallId, text: activity });
@@ -177,6 +178,7 @@ export class AgyClient {
     if (kind === 'tool_call_update') {
       if (!['completed', 'failed', 'error'].includes(u.status)) return;
       const key = u.toolCallId || `tool-${active.settledTools.size + 1}`;
+      if (u.toolCallId) active.inFlightTools.delete(u.toolCallId);
       if (active.settledTools.has(key)) return;
       active.settledTools.add(key);
       const failed = toolFailed(u);
@@ -201,6 +203,7 @@ export class AgyClient {
       items: [],
       currentItem: null,
       settledTools: new Set(),
+      inFlightTools: new Set(),
       onProgress,
       onEvent,
       lastActivity: Date.now(),
@@ -213,7 +216,11 @@ export class AgyClient {
     timer = setTimeout(() => this.abortTurn(new Error('本轮达到执行时限，已停止；请检查执行结果后重试，避免重复操作')), this.turnTimeout);
     if (this.stallTimeout) {
       watchdog = setInterval(() => {
-        if (this.active === active && Date.now() - active.lastActivity > this.stallTimeout) {
+        if (this.active !== active) return;
+        const limit = active.inFlightTools.size > 0
+          ? Math.min(this.turnTimeout || this.stallTimeout * 2, this.stallTimeout * 2)
+          : this.stallTimeout;
+        if (Date.now() - active.lastActivity > limit) {
           this.abortTurn(new Error('执行器长时间没有响应，已停止本轮；请稍后重试'));
         }
       }, Math.min(1000, this.stallTimeout));

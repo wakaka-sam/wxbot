@@ -191,3 +191,36 @@ test('agy 对话自动记录每轮 token 用量并在管理员看板按用户、
     await f.close();
   }
 });
+
+
+test('admin dashboard surfaces unconfirmed WeChat deliveries (state=unknown) in outbox metrics and recentFailures', async () => {
+  const f = await fixture();
+  try {
+    const bob = await register(f, 'bob_silent');
+    const aid = await create(bob, '测试助手');
+    const admin = f.client();
+    assert.equal((await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' })).status, 200);
+
+    f.app.store.queueDelivery('out-sent-1', aid, { text: 'ok' }, null);
+    f.app.store.deliveryState('out-sent-1', 'sent', null);
+    f.app.store.queueDelivery('out-unk-1', aid, { text: 'silent drop' }, null);
+    f.app.store.deliveryState('out-unk-1', 'unknown', '微信仅返回 ret=0 且未返回 message_id，消息可能被微信静默拦截');
+
+    const res = await admin.request('/api/admin/dashboard');
+    assert.equal(res.status, 200);
+    const d = res.data;
+    assert.equal(d.outbox.sent, 1);
+    assert.equal(d.outbox.unknown, 1);
+    assert.equal(d.outbox.failed, 0);
+    assert.equal(d.outbox.successRate, 50);
+    const unkAlert = d.recentFailures.find(item => item.id === 'out-unk-1');
+    assert.ok(unkAlert);
+    assert.equal(unkAlert.type, 'outbox');
+    assert.equal(unkAlert.state, 'unknown');
+    assert.equal(unkAlert.detail, '微信投递未确认');
+    assert.equal(unkAlert.username, 'bob_silent');
+    assert.match(unkAlert.error, /message_id/);
+  } finally {
+    await f.close();
+  }
+});

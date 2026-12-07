@@ -28,7 +28,7 @@ function fake() {
     if (url.pathname.endsWith('/sendmessage')) {
       items.push(body.msg.item_list[0]);
       if (sendError) throw new Error('timeout after submit');
-      return Response.json({ ret: 0 });
+      return Response.json({ message_id: 'srv-media-ok' });
     }
     if (url.pathname.endsWith('/getconfig')) {
       if (configError) throw new Error('typing unavailable');

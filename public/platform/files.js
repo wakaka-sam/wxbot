@@ -1,4 +1,4 @@
-export function createFileBrowser({api,toast}){
+export function createFileBrowser({api,toast,onStateChange}){
  const $=s=>document.querySelector(s),dialog=$('#files-dialog');
  let assistantId=null,readonly=false,memory=false,path='',next=null,selected=null,baseline='',dirty=false,version=0,loading=false,saving=false;
  const element=(tag,cls,text)=>{const e=document.createElement(tag);e.className=cls;if(text!=null)e.textContent=text;return e;};
@@ -17,10 +17,10 @@ export function createFileBrowser({api,toast}){
  function renderEntry(e){
   const b=element('button','file-row');b.type='button';b.dataset.path=e.path;b.disabled=e.type==='blocked';
   const icon=element('span','file-icon',e.type==='directory'?'▸':e.memory?'M':'▤');const body=element('span','file-row-body');body.append(element('strong','',e.name),element('small','',e.type==='directory'?'文件夹':e.type==='blocked'?'链接或特殊文件不可访问':`${size(e.size)}${e.modifiedAt?' · '+new Date(e.modifiedAt).toLocaleString('zh-CN',{hour12:false}):''}`));b.append(icon,body);
-  b.onclick=()=>{if(saving||!discard())return;e.type==='directory'?loadDirectory(e.path):openFile(e.path);};return b;
+  b.onclick=()=>{if(saving||!discard())return;e.type==='directory'?loadDirectory(e.path,false,true):openFile(e.path,true);};return b;
  }
- async function loadDirectory(folder,append=false){
-  const request=++version,id=assistantId;loading=true;clearError();controls();if(!append){path=folder;resetDetail();$('#files-list').replaceChildren(element('p','muted','正在读取文件…'));}
+ async function loadDirectory(folder,append=false,emit=false){
+  const request=++version,id=assistantId;loading=true;clearError();controls();if(!append){path=folder;resetDetail();if(emit)onStateChange?.({memory,filePath:path,file:''},{push:true});$('#files-list').replaceChildren(element('p','muted','正在读取文件…'));}
   $('#files-path').textContent=folder?'/workspace/'+folder:'/workspace';$('#files-path').title=$('#files-path').textContent;$('#files-up').disabled=!folder;
   try{
    const data=await api(endpoint('files')+query(folder)+`&offset=${append?next:0}&memory=${memory?1:0}`);
@@ -41,13 +41,13 @@ export function createFileBrowser({api,toast}){
   $('#file-preview-note').textContent=data.truncated?'仅展示前 64 KB，请下载查看完整文件。':data.text===null&&!image?'此格式暂不支持在线预览，可以下载查看。':readonly?'管理员只读查看。':'';
   controls();
  }
- async function openFile(file){const request=++version,id=assistantId;clearError();resetDetail();try{const data=await api(endpoint('files/preview')+query(file));if(request!==version||id!==assistantId||!dialog.open)return;renderFile(data);}catch(e){if(request===version)error(e);}}
+ async function openFile(file,emit=false){const request=++version,id=assistantId;clearError();resetDetail();try{const data=await api(endpoint('files/preview')+query(file));if(request!==version||id!==assistantId||!dialog.open)return;renderFile(data);if(emit)onStateChange?.({memory,filePath:path,file:data.path},{push:true});}catch(e){if(request===version)error(e);}}
  function close(){if(saving||!discard())return;dialog.close();version++;}
  $('#files-close').onclick=close;dialog.addEventListener('cancel',e=>{e.preventDefault();close();});
- $('#files-tab-all').onclick=()=>switchTab(false);$('#files-tab-memory').onclick=()=>switchTab(true);
- function switchTab(value){if(saving||!discard())return;memory=value;$('#files-tab-all').setAttribute('aria-selected',String(!value));$('#files-tab-memory').setAttribute('aria-selected',String(value));$('#files-description').textContent=value?'管理长期偏好与上下文，下一轮对话读取最新内容。':'上传的附件与助手生成的文件，都在这里。';$('#memory-new-form').hidden=true;loadDirectory('');}
- $('#files-refresh').onclick=()=>{if(discard())loadDirectory(path);};$('#files-up').onclick=()=>{if(!saving&&discard())loadDirectory(path.split('/').slice(0,-1).join('/'));};$('#files-more').onclick=()=>loadDirectory(path,true);
- $('#file-back').onclick=()=>{if(!saving&&discard()){resetDetail();version++;}};
+ $('#files-tab-all').onclick=()=>switchTab(false,true);$('#files-tab-memory').onclick=()=>switchTab(true,true);
+ async function switchTab(value,emit=false,initialPath=''){if(saving||!discard())return;memory=value;$('#files-tab-all').setAttribute('aria-selected',String(!value));$('#files-tab-memory').setAttribute('aria-selected',String(value));$('#files-description').textContent=value?'管理长期偏好与上下文，下一轮对话读取最新内容。':'上传的附件与助手生成的文件，都在这里。';$('#memory-new-form').hidden=true;await loadDirectory(initialPath,false,emit);}
+ $('#files-refresh').onclick=()=>{if(discard())loadDirectory(path);};$('#files-up').onclick=()=>{if(!saving&&discard())loadDirectory(path.split('/').slice(0,-1).join('/'),false,true);};$('#files-more').onclick=()=>loadDirectory(path,true);
+ $('#file-back').onclick=()=>{if(!saving&&discard()){resetDetail();version++;onStateChange?.({memory,filePath:path,file:''},{push:true});}};
  $('#memory-new').onclick=()=>{if(saving||!discard())return;$('#memory-new-form').hidden=false;$('#memory-path').value='MEMORY.md';$('#memory-path').focus();};$('#memory-new-cancel').onclick=()=>$('#memory-new-form').hidden=true;
  $('#memory-new-form').onsubmit=e=>{e.preventDefault();if(saving||!discard())return;const file=$('#memory-path').value.trim();if(!file){return;}$('#memory-new-form').hidden=true;renderFile({path:file,name:file.split('/').at(-1),text:'',size:0,editable:true,version:null,new:true});dirty=true;controls();$('#memory-editor').focus();};
  $('#file-image').onerror=()=>{$('#file-image').hidden=true;$('#file-preview-note').textContent='图片无法预览，请下载查看。';};
@@ -61,5 +61,16 @@ export function createFileBrowser({api,toast}){
   try{await api(endpoint('memory/delete'),{path:selected.path,version:selected.version});dirty=false;toast('记忆文件已删除');await loadDirectory(path);}catch(e){error(e);}finally{saving=false;controls();}
  };
  window.addEventListener('beforeunload',e=>{if(dirty&&dialog.open){e.preventDefault();e.returnValue='';}});
- return{open(id,readOnly){assistantId=id;readonly=readOnly;version++;resetDetail();dialog.showModal();switchTab(false);},reset(){assistantId=null;version++;dirty=false;dialog.close();resetDetail();}};
+ async function applyState({memory:mem=false,path:folder='',file=''}={}){
+  const needDir=mem!==memory||folder!==path||!$('#files-list').children.length;
+  if(needDir)await switchTab(Boolean(mem),false,folder||'');
+  else if(!file&&selected){resetDetail();version++;}
+  if(file&&selected?.path!==file)await openFile(file,false);
+ }
+ return{
+  open(id,readOnly,opts={}){assistantId=id;readonly=readOnly;version++;resetDetail();if(!dialog.open)dialog.showModal();void applyState({memory:Boolean(opts.memory),path:opts.path||'',file:opts.file||''});},
+  syncState(opts={}){if(!dialog.open||!assistantId)return;void applyState({memory:Boolean(opts.memory),path:opts.filePath||opts.path||'',file:opts.file||''});},
+  isOpenFor(id){return dialog.open&&assistantId===id;},
+  reset(){assistantId=null;version++;dirty=false;if(dialog.open)dialog.close();resetDetail();}
+ };
 }

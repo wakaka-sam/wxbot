@@ -6,6 +6,18 @@ import { trustedBase } from './weixin.js';
 import { downloadMedia, describeMedia, saveMedia } from './media.js';
 import { downloadNotice } from './downloads.js';
 
+function hasWechatMessageId(response) {
+  if (!response || typeof response !== 'object') return false;
+  const id = response.message_id;
+  return typeof id === 'string' ? Boolean(id.trim()) : id != null && id !== '';
+}
+
+function isUnconfirmedWechatSend(response) {
+  if (!response || typeof response !== 'object') return false;
+  if (hasWechatMessageId(response)) return false;
+  return response.ret != null && response.ret !== '' && Number(response.ret) === 0;
+}
+
 export class Bridge extends EventEmitter {
   constructor(store, api, dir, { media = downloadMedia, pollDelay = 300, retryDelay = 2000, validateAccount = () => {}, replyLimit = 0, publishDownload } = {}) {
     super();
@@ -215,10 +227,15 @@ export class Bridge extends EventEmitter {
       const current = this.store.get('account');
       if (current?.id !== account.id || current?.userId !== account.userId) throw new Error('微信绑定账号已变更，附件未发送');
       submitted = true;
-      if (item) await this.api.sendItem(account, item, `clawbot-local-${requestId}`,
-        this.store.get(`context:${account.id}:${account.userId}`));
-      else await this.api.sendText(account, message.text, `clawbot-local-${requestId}`,
-        this.store.get(`context:${account.id}:${account.userId}`));
+      const response = item
+        ? await this.api.sendItem(account, item, `clawbot-local-${requestId}`,
+          this.store.get(`context:${account.id}:${account.userId}`))
+        : await this.api.sendText(account, message.text, `clawbot-local-${requestId}`,
+          this.store.get(`context:${account.id}:${account.userId}`));
+      if (isUnconfirmedWechatSend(response)) {
+        status = 'unknown';
+        error = '微信仅返回 ret=0 且未返回 message_id，消息可能被微信静默拦截，请在网页查看完整回复（切勿重复发送）';
+      }
     } catch (cause) {
       if (!submitted && typeof cause.code !== 'number') {
         status = 'failed'; error = `附件准备或上传失败：${cause.message}`;

@@ -1,6 +1,6 @@
 const $=s=>document.querySelector(s),el=(tag,text)=>{const n=document.createElement(tag);n.textContent=text;return n;};
 const at=value=>new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'short',hour12:false}).format(new Date(value));
-export function createWorkspaceTools({api,toast,saveMessage}){
+export function createWorkspaceTools({api,toast,saveMessage,onSearchChange}){
  let assistantId=null,generation=0,nextBefore=null,query='',busy=false;
  const search=$('#history-dialog'),notify=$('#notifications-dialog');
  function error(e){toast(e.message);}
@@ -26,7 +26,7 @@ export function createWorkspaceTools({api,toast,saveMessage}){
    nextBefore=data.nextBefore;$('#history-more').hidden=!nextBefore;
   }catch(e){if(g===generation)error(e);}finally{if(g===generation){busy=false;$('#history-submit').disabled=false;}}
  }
- $('#history-form').onsubmit=e=>{e.preventDefault();void find();};$('#history-more').onclick=()=>find(true);
+ $('#history-form').onsubmit=e=>{e.preventDefault();onSearchChange?.($('#history-query').value.trim());void find();};$('#history-more').onclick=()=>find(true);
  $('#history-back').onclick=()=>{$('#history-context').hidden=true;$('#history-back').hidden=true;$('#history-results').hidden=false;$('#history-more').hidden=!nextBefore;};
  $('#history-close').onclick=()=>search.close();$('#notifications-close').onclick=()=>notify.close();
  const quietFields=()=>{for(const s of ['#notify-start','#notify-end'])$(s).disabled=!$('#notify-quiet').checked;};$('#notify-quiet').onchange=quietFields;
@@ -35,10 +35,10 @@ export function createWorkspaceTools({api,toast,saveMessage}){
   try{await api(`/assistants/${id}/notifications`,{quiet:$('#notify-quiet').checked?{start:$('#notify-start').value,end:$('#notify-end').value}:null,finalOnly:$('#notify-final').checked,digestMinutes:Number($('#notify-digest').value)});if(g===generation){notify.close();toast('通知偏好已保存');}}
   catch(e){if(g===generation)error(e);}finally{if(g===generation){busy=false;$('#notify-save').disabled=false;}}
  };
- function reset(){generation++;assistantId=null;busy=false;search.close();notify.close();$('#history-results').replaceChildren();$('#history-context').replaceChildren();}
+ function reset(){generation++;assistantId=null;busy=false;if(search.open)search.close();if(notify.open)notify.close();$('#history-results').replaceChildren();$('#history-context').replaceChildren();}
  for(const dialog of [search,notify])dialog.addEventListener('close',()=>{if(search.open||notify.open)return;generation++;assistantId=null;busy=false;});
- return {reset,openSearch(id){reset();assistantId=id;$('#history-query').value='';$('#history-context').hidden=true;$('#history-back').hidden=true;$('#history-results').hidden=false;$('#history-more').hidden=true;$('#history-submit').disabled=false;search.showModal();$('#history-query').focus();},async openNotifications(id){
-  reset();assistantId=id;const g=generation;$('#notify-save').disabled=true;notify.showModal();
+ return {reset,currentQuery(){return query;},syncSearch(q=''){if(!search.open||!assistantId)return;const next=q||'';$('#history-query').value=next;if(next){void find();}else{query='';nextBefore=null;$('#history-results').replaceChildren();$('#history-context').hidden=true;$('#history-back').hidden=true;$('#history-results').hidden=false;$('#history-more').hidden=true;}},openSearch(id,initialQuery=''){reset();assistantId=id;$('#history-query').value=initialQuery||'';$('#history-context').hidden=true;$('#history-back').hidden=true;$('#history-results').hidden=false;$('#history-more').hidden=true;$('#history-submit').disabled=false;if(!search.open)search.showModal();if(initialQuery){void find();}else{$('#history-query').focus();}},async openNotifications(id){
+  reset();assistantId=id;const g=generation;$('#notify-save').disabled=true;if(!notify.open)notify.showModal();
   try{const p=await api(`/assistants/${id}/notifications`);if(g!==generation||!notify.open)return;$('#notify-quiet').checked=Boolean(p.quiet);$('#notify-start').value=p.quiet?.start||'23:00';$('#notify-end').value=p.quiet?.end||'08:00';$('#notify-final').checked=p.finalOnly;$('#notify-digest').value=p.digestMinutes;quietFields();$('#notify-save').disabled=false;}
   catch(e){if(g===generation){error(e);notify.close();}}
  }};

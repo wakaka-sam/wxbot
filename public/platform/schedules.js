@@ -97,5 +97,5 @@ export function createScheduleManager({api,newRequestId}){
  $('#schedule-preview').onclick=async()=>{const id=assistantId,g=generation,spec=formSpec(),fingerprint=JSON.stringify(spec);$('#schedule-preview').disabled=true;try{const data=await api(`/assistants/${id}/schedules/preview`,{spec});if(g===generation&&fingerprint===JSON.stringify(formSpec()))$('#schedule-preview-result').textContent='接下来：'+data.times.map(t=>at(t)).join('；')+'（北京时间）';}catch(e){if(g===generation)fail(e);}finally{$('#schedule-preview').disabled=false;}};
  setInterval(()=>{if(dialog.open&&!document.hidden&&!busy&&!editing&&!openHistory.size)void refresh().catch(fail);},10000);
  fields();
- return {open(id){generation++;assistantId=id;error.hidden=true;$('#schedules-list').replaceChildren();$('#schedules-empty').hidden=true;dialog.showModal();void refresh().catch(fail);},reset(){generation++;assistantId=null;pending=null;runRequests.clear();dialog.close();resetForm();}};
+ return {open(id){generation++;assistantId=id;error.hidden=true;$('#schedules-list').replaceChildren();$('#schedules-empty').hidden=true;if(!dialog.open)dialog.showModal();void refresh().catch(fail);},reset(){generation++;assistantId=null;pending=null;runRequests.clear();if(dialog.open)dialog.close();resetForm();}};
 }
