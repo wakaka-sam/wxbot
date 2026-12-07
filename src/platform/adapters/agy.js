@@ -220,11 +220,14 @@ export class AgyHarness {
       const runner = process.env.PLATFORM_SYSTEMD_RUN || '/usr/bin/systemd-run';
       if (!existsSync(runner)) throw new Error('平台执行器需要 systemd 资源隔离');
       this.scope = 'wxbot-agent-' + randomUUID() + '.scope';
+      const memMax = process.env.PLATFORM_AGENT_MEMORY_MAX || '1280M';
+      const swapMax = process.env.PLATFORM_AGENT_SWAP_MAX || '512M';
       args = [
         '--scope', '--quiet', '--collect',
         '--unit=' + this.scope,
-        '-p', 'MemoryMax=768M',
-        '-p', 'MemorySwapMax=256M',
+        '-p', `MemoryMax=${memMax}`,
+        '-p', `MemorySwapMax=${swapMax}`,
+        '-p', 'OOMPolicy=continue',
         '-p', 'CPUQuota=100%',
         '-p', 'TasksMax=192',
         '-p', 'TimeoutStopSec=5s',
