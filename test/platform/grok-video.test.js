@@ -87,3 +87,60 @@ test('生成取消或失败不会自动重试，不向助手泄漏内部异常',
   const response=await jobs.request(request);assert.equal(response.status,'unknown');assert.ok(!JSON.stringify(response).includes('SECRET'));
  }finally{await jobs?.close();await rm(dir,{recursive:true,force:true});}
 });
+
+test('Grok 视频 API 模式：经 GROK_MODELS_BASE_URL 提交、轮询、下载 MP4 并脱敏上游失败',async()=>{
+ const dir=await mkdtemp(join(tmpdir(),'wxbot-video-api-'));let jobs;
+ const PNG=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aTfoAAAAASUVORK5CYII=','base64');
+ try{
+  const calls=[];let polls=0;
+  const fetchImpl=async(url,opts={})=>{
+   const u=String(url);calls.push({url:u,method:opts.method||'GET',headers:opts.headers,body:opts.body?JSON.parse(opts.body):null});
+   if(u==='https://sub2api.example.test/v1/videos/generations'){
+    if(calls.at(-1).body.prompt==='bad-prompt')return new Response(JSON.stringify({error:{message:'blocked sk-secret1234567890'}}),{status:400});
+    if(calls.at(-1).body.prompt==='upstream-fail')return new Response(JSON.stringify({request_id:'req-fail-1'}),{status:200});
+    return new Response(JSON.stringify({request_id:'req-ok-1'}),{status:200});
+   }
+   if(u==='https://sub2api.example.test/v1/videos/req-ok-1'){
+    polls++;
+    if(polls===1)return new Response(JSON.stringify({status:'pending'}),{status:200});
+    return new Response(JSON.stringify({status:'done',video:{url:'https://cdn.example.test/out.mp4'}}),{status:200});
+   }
+   if(u==='https://sub2api.example.test/v1/videos/req-fail-1'){
+    return new Response(JSON.stringify({status:'failed',error:{message:'Invalid PNG image sk-leak999999999'}}),{status:200});
+   }
+   if(u==='https://cdn.example.test/out.mp4'){
+    return new Response(MP4,{status:200,headers:{'Content-Type':'video/mp4'}});
+   }
+   throw new Error('unexpected url: '+u);
+  };
+  const env={GROK_MODELS_BASE_URL:'https://sub2api.example.test/v1/',XAI_API_KEY:'xai-test-key',PLATFORM_GROK_VIDEO_MODEL:'grok-imagine-video-1.5'};
+  jobs=new GrokVideoJobs({dir:join(dir,'jobs'),authFile:null,env,fetchImpl,pollIntervalMs:5});
+
+  // 1. Image-to-video succeeds without authFile
+  const req1={action:'generate',jobId:randomUUID(),prompt:'小猫轻触玻璃',duration:6,resolution:'720p',image:PNG.toString('base64')};
+  await jobs.request(req1);
+  await until(()=>!jobs.running.size);
+  const done=await jobs.request({action:'status',jobId:req1.jobId});
+  assert.equal(done.status,'complete');assert.equal(done.size,MP4.length);
+  const dl=await jobs.request({action:'download',jobId:req1.jobId});
+  assert.deepEqual(Buffer.from(dl.data,'base64'),MP4);
+  assert.equal(calls[0].headers.Authorization,'Bearer xai-test-key');
+  assert.equal(calls[0].body.model,'grok-imagine-video-1.5');
+  assert.equal(calls[0].body.duration,6);assert.equal(calls[0].body.resolution,'720p');
+  assert.equal(calls[0].body.image.url,`data:image/png;base64,${PNG.toString('base64')}`);
+  const saved=JSON.parse(await readFile(join(dir,'jobs',req1.jobId,'job.json'),'utf8'));
+  assert.equal(saved.upstreamRequestId,'req-ok-1');
+
+  // 2. Upstream polling failure -> failed (not unknown), redacted
+  const req2={action:'generate',jobId:randomUUID(),prompt:'upstream-fail',duration:6,resolution:'480p'};
+  await jobs.request(req2);await until(()=>!jobs.running.size);
+  const failed1=await jobs.request({action:'status',jobId:req2.jobId});
+  assert.equal(failed1.status,'failed');assert.match(failed1.error,/Invalid PNG image/);assert.doesNotMatch(failed1.error,/sk-leak/);
+
+  // 3. Upstream HTTP 400 -> failed, redacted
+  const req3={action:'generate',jobId:randomUUID(),prompt:'bad-prompt',duration:6,resolution:'480p'};
+  await jobs.request(req3);await until(()=>!jobs.running.size);
+  const failed2=await jobs.request({action:'status',jobId:req3.jobId});
+  assert.equal(failed2.status,'failed');assert.match(failed2.error,/HTTP 400/);assert.doesNotMatch(failed2.error,/sk-secret/);
+ }finally{await jobs?.close();await rm(dir,{recursive:true,force:true});}
+});
