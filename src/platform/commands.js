@@ -62,6 +62,37 @@ function perform(engine,id,command,requestId,now,source){
   const p=patch?updateNotifications(engine.store,id,patch):notificationPreferences(engine.store,id);
   return {text:`通知偏好${patch?'已保存':''}\n免打扰：${p.quiet?p.quiet.start+'–'+p.quiet.end+'（北京时间）':'关闭'}\n只推最终回复：${p.finalOnly?'开启':'关闭'}\n任务文字摘要：${p.digestMinutes?p.digestMinutes+' 分钟合并一次':'关闭'}\n24 小时回复提醒：${p.windowReminder?'开启（满 23 小时提醒，优先于免打扰）':'关闭'}\n免打扰仅延后自动回复和任务通知，网页照常显示；命令回执、主动发送与 24 小时回复提醒不受免打扰限制。附件不合并，轻量提醒也受免打扰和摘要设置影响；待办提醒受免打扰影响，但不合并摘要。`};
  }
+ if(name==='webhook'){
+  const base=(engine.publicUrl||'').replace(/\/+$/,'');
+  const sub=(words[0]||'list').toLowerCase();
+  if(!args||sub==='list'){
+   const {webhooks}=engine.webhooks.list(id,{limit:1});
+   if(!webhooks.length)return {text:`还没有创建 Webhook。\n发送 /webhook create 监控告警 创建第一条推送链接${base?`，或打开网页管理：${base}/webhooks`:''}。`};
+   return {text:`我的 Webhook（共 ${webhooks.length} 个）\n`+webhooks.map(w=>`${short(w.name,40)} [${w.enabled?'已启用':'已停用'} · ${w.bypassQuiet?'直达':'遵循免打扰'}]\nID：${w.id}\n前缀：${w.tokenPrefix}… · 调用 ${w.totalCalls} 次`).join('\n\n')+(base?`\n\n网页管理：${base}/webhooks`:'')};
+  }
+  if(sub==='create'){
+   const hookName=args.slice(words[0].length).trim();
+   if(!hookName)invalid('用法：/webhook create 名称，例如 /webhook create 监控告警');
+   const created=engine.webhooks.create(id,{name:hookName},{publicUrl:base,actorId:a.user_id});
+   return {text:`已创建 Webhook「${created.webhook.name}」\nID：${created.webhook.id}\n推送地址（仅展示这一次，请妥善保存）：\n${created.url}\n\n支持 POST application/json（title/text/images）、multipart/form-data（上传本地图片）和 text/plain。`};
+  }
+  if(['pause','resume','rotate','delete'].includes(sub)){
+   const ref=words[1];
+   if(!ref||words.length>2)invalid(`用法：/webhook ${sub} <ID前缀>`);
+   const row=engine.webhooks.resolveByRef(id,ref);
+   if(sub==='pause'||sub==='resume'){
+    const updated=engine.webhooks.update(id,row.id,{enabled:sub==='resume'},{actorId:a.user_id}).webhook;
+    return {text:`Webhook「${short(updated.name)}」已${sub==='resume'?'启用':'停用'}。\nID：${updated.id}`};
+   }
+   if(sub==='rotate'){
+    const rotated=engine.webhooks.rotate(id,row.id,{publicUrl:base,actorId:a.user_id});
+    return {text:`已重置 Webhook「${short(rotated.webhook.name)}」链接，旧地址已立即失效。\n新推送地址（仅展示这一次）：\n${rotated.url}`};
+   }
+   engine.webhooks.remove(id,row.id,{actorId:a.user_id});
+   return {text:`已删除 Webhook「${short(row.name)}」（ID：${row.id}）。`};
+  }
+  invalid(help('webhook'));
+ }
  if(name==='templates'){
   if(args)invalid('用法：/templates');
   return {text:'任务模板\n'+TASK_TEMPLATES.map(t=>`${t.id} — ${t.name}\n/template ${t.id} preview ${t.time} ${t.topic}`).join('\n\n')+'\n先 preview 预览，改为 create 才会创建。网页“自动任务”也可选择模板。'};

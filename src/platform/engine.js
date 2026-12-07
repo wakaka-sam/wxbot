@@ -11,6 +11,7 @@ import {submitModelCommand,assistantModel,savedAssistantModel} from './models.js
 import {notificationPreferences,isQuiet,notificationKind,buildDigests,tickWindowReminders,windowReminderInvalid} from './notification-preferences.js';
 import {Organizer} from './organizer.js';
 import { Operations } from './ops.js';
+import { Webhooks } from './webhooks.js';
 import { Schedules } from './schedules.js';
 import { migrateSingleAssistant } from './single-assistant.js';
 import { WechatChannel } from './adapters/wechat.js';
@@ -43,8 +44,8 @@ function buildMigratedHistory(messages,excludeIds,maxBytes=24576){
   return '以下是该助手切换到新执行器前的近期历史对话记录（仅作上下文衔接参考，以用户最新输入和 /workspace 记忆文件为准）：\n'+kept.join('\n')+'\n\n';
 }
 export class Engine extends EventEmitter {
-  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl}={}){
-    super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels,publicUrl:publicUrl||''});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);this.ops=new Operations(store,dir);
+  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl,webhookOptions={}}={}){
+    super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels,publicUrl:publicUrl||''});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);this.ops=new Operations(store,dir);this.webhooks=new Webhooks(store,dir,webhookOptions);
   }
   publish(id,type,data){this.emit('event',{assistantId:id,type,data});}
   async init(){await migrateSingleAssistant(this.store,this.dir);this.store.recover();this.schedules.settle();for(const a of this.store.assistants()){const r=await this.runtime(a);if(a.active){await r.channel.start();this.reconcile(a.id,r);this.wake(a.id);this.deliver(a.id);}}this.tickSchedules();this.scheduleTimer=setInterval(()=>this.tickSchedules(),10000);this.scheduleTimer.unref();}
@@ -274,10 +275,11 @@ export class Engine extends EventEmitter {
         if(!this.organizer.reminderValid(id,p)){this.store.deliveryState(row.id,'skipped','待办已完成或修改');continue;}
         if(notice==='window'){const reason=windowReminderInvalid(this,id,p,prefs,now);if(reason){this.store.deliveryState(row.id,'skipped',reason);continue;}}
         if(notice==='progress'&&prefs.finalOnly){this.store.deliveryState(row.id,'skipped','按通知偏好仅推送最终回复');continue;}
-        if((!['direct','window','admin'].includes(notice)&&isQuiet(prefs,now))||(notice==='task'&&!p.attachment&&prefs.digestMinutes)){r.notificationDeferred=true;continue;}
+        if((!['direct','window','admin','webhook-direct'].includes(notice)&&isQuiet(prefs,now))||(notice==='task'&&!p.attachment&&prefs.digestMinutes)){r.notificationDeferred=true;continue;}
         if(!p.attachment&&TOOL_STATUS_TEXTS.has(p.text.trim())){this.store.deliveryState(row.id,'skipped');continue;}
         this.store.deliveryState(row.id,'sending');
-        try{const result=p.attachment?await r.channel.sendAttachment(p.attachment,row.id,p.binding,p.attachmentSource==='ops'?await this.ops.readImage(p.attachment.id):undefined):await r.channel.send(p.text,row.id,p.binding);
+        try{const preReadBytes=p.attachment?(p.attachmentSource==='ops'?await this.ops.readImage(p.attachment.id):p.attachmentSource==='webhook'?await this.webhooks.readImage(p.attachment.id):undefined):undefined;
+          const result=p.attachment?await r.channel.sendAttachment(p.attachment,row.id,p.binding,preReadBytes):await r.channel.send(p.text,row.id,p.binding);
           if(result.status==='blocked'){
             this.store.deliveryState(row.id,'pending',result.error);
             r.blockedQuotaEpoch=result.budgetEpoch??r.channel.snapshot().replyBudget?.epoch??0;
@@ -373,7 +375,7 @@ export class Engine extends EventEmitter {
       }finally{this.schedules.settle();r.active=null;this.publish(id,'assistant',this.snapshot(id));}
     }
   }
-  async readAttachment(id,attachment,r=this.runtimes.get(id)){if(this.uploads?.has(id,attachment.id))return this.uploads.read(id,attachment.id);if(this.ops?.hasImage(attachment.id))return this.ops.readImage(attachment.id);return r.channel.readAttachment(attachment);}
+  async readAttachment(id,attachment,r=this.runtimes.get(id)){if(this.uploads?.has(id,attachment.id))return this.uploads.read(id,attachment.id);if(this.ops?.hasImage(attachment.id))return this.ops.readImage(attachment.id);if(this.webhooks?.hasImage(attachment.id))return this.webhooks.readImage(attachment.id);return r.channel.readAttachment(attachment);}
   async interrupt(id){const r=this.runtimes.get(id);this.store.cancelPending(id);this.schedules.settle();if(r?.active){r.active.interrupted=true;r.active.inputAbort.abort();await r.harness.interrupt();}}
   async resetSession(id){
     this.requireActive(id);

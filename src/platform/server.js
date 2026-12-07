@@ -20,9 +20,59 @@ import {listWorkspace,previewWorkspaceFile,openWorkspaceFile,changeMemory} from 
 import { describeMedia } from '../media.js';
 import { Downloads, handleDownloads } from '../downloads.js';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
-const publicFiles={'/router.js':['router.js','text/javascript; charset=utf-8'],'/markdown.js':['markdown.js','text/javascript; charset=utf-8'],'/organizer.js':['organizer.js','text/javascript; charset=utf-8'],'/workspace-tools.js':['workspace-tools.js','text/javascript; charset=utf-8'],'/task-templates.js':['../../src/platform/task-templates.js','text/javascript; charset=utf-8'],'/':['index.html','text/html; charset=utf-8'],'/commands.js':['commands.js','text/javascript; charset=utf-8'],'/command-catalog.js':['../../src/platform/command-catalog.js','text/javascript; charset=utf-8'],'/app.js':['app.js','text/javascript; charset=utf-8'],'/dashboard.js':['dashboard.js','text/javascript; charset=utf-8'],'/ops.js':['ops.js','text/javascript; charset=utf-8'],'/uploads.js':['uploads.js','text/javascript; charset=utf-8'],'/files.js':['files.js','text/javascript; charset=utf-8'],'/schedules.js':['schedules.js','text/javascript; charset=utf-8'],'/style.css':['style.css','text/css; charset=utf-8'],'/favicon.svg':['../favicon.svg','image/svg+xml']};
-const appRoutePatterns=[/^\/$/,/^\/(?:login|register|dashboard|schedules|todos|collections|files|history|notifications|pair|password|account)$/,/^\/admin\/ops$/,/^\/admin\/users$/,/^\/admin\/users\/[a-f0-9-]+(?:\/files)?$/i];
+const publicFiles={'/router.js':['router.js','text/javascript; charset=utf-8'],'/markdown.js':['markdown.js','text/javascript; charset=utf-8'],'/organizer.js':['organizer.js','text/javascript; charset=utf-8'],'/workspace-tools.js':['workspace-tools.js','text/javascript; charset=utf-8'],'/webhooks.js':['webhooks.js','text/javascript; charset=utf-8'],'/task-templates.js':['../../src/platform/task-templates.js','text/javascript; charset=utf-8'],'/':['index.html','text/html; charset=utf-8'],'/commands.js':['commands.js','text/javascript; charset=utf-8'],'/command-catalog.js':['../../src/platform/command-catalog.js','text/javascript; charset=utf-8'],'/app.js':['app.js','text/javascript; charset=utf-8'],'/dashboard.js':['dashboard.js','text/javascript; charset=utf-8'],'/ops.js':['ops.js','text/javascript; charset=utf-8'],'/uploads.js':['uploads.js','text/javascript; charset=utf-8'],'/files.js':['files.js','text/javascript; charset=utf-8'],'/schedules.js':['schedules.js','text/javascript; charset=utf-8'],'/style.css':['style.css','text/css; charset=utf-8'],'/favicon.svg':['../favicon.svg','image/svg+xml']};
+const appRoutePatterns=[/^\/$/,/^\/(?:login|register|dashboard|schedules|todos|collections|files|history|notifications|webhooks|pair|password|account)$/,/^\/admin\/ops$/,/^\/admin\/users$/,/^\/admin\/users\/[a-f0-9-]+(?:\/files)?$/i];
 const isAppRoute=p=>{const c=p.length>1?p.replace(/\/+$/,''):p;return appRoutePatterns.some(r=>r.test(c));};
+async function readLimitedBody(req,maxBytes,overMsg='请求体过大'){
+ const declared=Number(req.headers['content-length']);
+ if(Number.isFinite(declared)&&declared>maxBytes)throw new AppError(413,overMsg);
+ const chunks=[];let total=0;
+ for await(const chunk of req){total+=chunk.length;if(total>maxBytes)throw new AppError(413,overMsg);chunks.push(chunk);}
+ return Buffer.concat(chunks);
+}
+async function parseWebhookBody(req){
+ const rawType=String(req.headers['content-type']||'').trim();
+ const mediaType=rawType.split(';')[0].trim().toLowerCase();
+ const headerReqId=req.headers['idempotency-key']||req.headers['x-idempotency-key']||req.headers['x-request-id'];
+ const fallbackRequestId=typeof headerReqId==='string'&&headerReqId.trim()?headerReqId.trim():undefined;
+ if(mediaType==='multipart/form-data'){
+  const buf=await readLimitedBody(req,22*1024*1024,'表单请求体不能超过 22 MB');
+  let form;
+  try{form=await new Response(buf,{headers:{'content-type':rawType}}).formData();}
+  catch{throw new AppError(400,'multipart/form-data 格式解析失败');}
+  const input={images:[]};
+  for(const [key,value] of form.entries()){
+   if(typeof value==='string'){
+    if(key==='title')input.title=value;
+    else if(key==='text'||key==='content'||key==='message')input.text=value;
+    else if(key==='format')input.format=value;
+    else if(key==='requestId'||key==='idempotencyKey')input.requestId=value;
+    else if((key==='imageUrl'||key==='image_url'||key==='image')&&value.trim())input.images.push(value.trim());
+   }else if(value&&typeof value.arrayBuffer==='function'){
+    const bytes=Buffer.from(await value.arrayBuffer());
+    input.images.push({bytes,name:value.name||'image.png'});
+   }
+  }
+  if(!input.requestId&&fallbackRequestId)input.requestId=fallbackRequestId;
+  return input;
+ }
+ if(mediaType==='text/plain'){
+  const buf=await readLimitedBody(req,16*1024,'纯文本请求不能超过 16 KB');
+  return {text:buf.toString('utf8'),...(fallbackRequestId?{requestId:fallbackRequestId}:{})};
+ }
+ if(!mediaType||mediaType==='application/json'||mediaType.endsWith('+json')){
+  const buf=await readLimitedBody(req,28*1024*1024,'JSON 请求体不能超过 28 MB');
+  let parsed={};
+  if(buf.length){
+   try{parsed=JSON.parse(buf.toString('utf8'));}
+   catch{throw new AppError(400,'JSON 格式无效');}
+  }
+  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw new AppError(400,'JSON 请求体须为对象');
+  if(!parsed.requestId&&!parsed.idempotencyKey&&fallbackRequestId)parsed.requestId=fallbackRequestId;
+  return parsed;
+ }
+ throw new AppError(415,'不支持的 Content-Type，请使用 application/json、multipart/form-data 或 text/plain');
+}
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY',
  'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"};
 export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR||join(root,'platform-data')),publicUrl=process.env.PLATFORM_PUBLIC_URL,adminUsername=process.env.PLATFORM_ADMIN_USERNAME||'admin',adminPassword=process.env.PLATFORM_ADMIN_PASSWORD,engineOptions={},downloadTokenFile=process.env.WXBOT_DOWNLOAD_TOKEN_FILE,sendMail}={}){
@@ -48,6 +98,32 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
    if(!origins.some(o=>new URL(o).host===req.headers.host))return send(403,{error:'不允许此访问地址'});
    const url=new URL(req.url,origins[0]);let body={};
    if(await handleDownloads(req,res,url,downloads,downloadTokenFile))return;
+   // Open third-party webhook ingestion endpoint: authenticated solely by high-entropy webhook token (never cookies).
+   const webhookMatch=url.pathname.match(/^\/webhooks(?:\/([^/]+))?\/?$/);
+   if(webhookMatch&&(req.method!=='GET'||webhookMatch[1])){
+    if(req.method!=='POST')return send(405,{error:'Webhook 仅支持 POST 请求',code:'METHOD_NOT_ALLOWED'});
+    const ip=req.socket.remoteAddress||'unknown';
+    auth.rate(`webhook-ip:${ip}`,60,60000);
+    let rawToken='';
+    if(webhookMatch[1]){
+     try{rawToken=decodeURIComponent(webhookMatch[1]);}
+     catch{throw new AppError(400,'Webhook Token 编码无效','WEBHOOK_TOKEN_INVALID');}
+    }
+    if(!rawToken){
+     const headerToken=req.headers['x-webhook-token'];
+     if(typeof headerToken==='string'&&headerToken.trim())rawToken=headerToken.trim();
+     else if(typeof req.headers.authorization==='string'&&/^Bearer\s+(.+)$/i.test(req.headers.authorization.trim())){
+      rawToken=req.headers.authorization.trim().replace(/^Bearer\s+/i,'').trim();
+     }
+    }
+    if(!rawToken)throw new AppError(401,'缺少 Webhook Token，请放在 URL 路径或 Authorization: Bearer 请求头中','WEBHOOK_TOKEN_REQUIRED');
+    const hook=engine.webhooks.findByToken(rawToken);
+    if(!hook)throw new AppError(404,'Webhook 不存在或已失效','WEBHOOK_NOT_FOUND');
+    auth.rate(`webhook:${hook.id}`,30,60000);
+    const input=await parseWebhookBody(req);
+    const result=await engine.webhooks.dispatch(engine,hook,input,{sourceIp:ip});
+    return send(result.duplicate?200:202,result);
+   }
    // External links may load the public shell. Never exempt API requests or writes.
    const publicGet=req.method==='GET'&&(Object.hasOwn(publicFiles,url.pathname)||isAppRoute(url.pathname));
    if(!publicGet){
@@ -236,6 +312,28 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     if(req.method==='GET')return send(200,engine.schedules.request(id,{action:'list'}));
     auth.rate(`schedule:${user.id}`,60,60000);
     return send(200,engine.requestSchedule(id,body));
+   }
+   if(action==='webhooks'||action.startsWith('webhooks/')){
+    if(readOnly)throw new AppError(403,'只能管理自己的 Webhook');
+    const baseUrl=(publicUrl||`http://${req.headers.host}`).replace(/\/+$/,'');
+    if(action==='webhooks'){
+     if(req.method==='GET'){const limit=url.searchParams.get('limit');return send(200,{...engine.webhooks.list(id,{limit:limit?Number(limit):30}),publicBaseUrl:baseUrl});}
+     if(req.method==='POST'){auth.rate(`webhook-mgmt:${user.id}`,30,60000);return send(201,engine.webhooks.create(id,body,{publicUrl:baseUrl,actorId:user.id}));}
+     throw new AppError(405,'请求方法不支持');
+    }
+    const wm=action.match(/^webhooks\/([a-f0-9-]+)\/(update|rotate|delete|test)$/);
+    if(!wm)throw new AppError(404,'接口不存在');
+    if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
+    const[,wid,op]=wm;
+    if(op==='update'){auth.rate(`webhook-mgmt:${user.id}`,60,60000);return send(200,engine.webhooks.update(id,wid,body,{actorId:user.id}));}
+    if(op==='rotate'){auth.rate(`webhook-mgmt:${user.id}`,30,60000);return send(200,engine.webhooks.rotate(id,wid,{publicUrl:baseUrl,actorId:user.id}));}
+    if(op==='delete'){auth.rate(`webhook-mgmt:${user.id}`,30,60000);return send(200,engine.webhooks.remove(id,wid,{actorId:user.id}));}
+    if(op==='test'){
+     auth.rate(`webhook-test:${user.id}`,10,60000);
+     const hook=engine.webhooks.getOwned(id,wid);
+     const result=await engine.webhooks.dispatch(engine,hook,{title:'连通性测试',text:'这是一条来自 Webhook 管理页的测试推送，收到即表示图文推送通道正常。'},{sourceIp:ip});
+     return send(200,result);
+    }
    }
    const workspace=join(dir,'assistants',id,'harness','workspace');
    if(action==='files'){
