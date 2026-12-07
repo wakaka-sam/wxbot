@@ -8,8 +8,9 @@ import { splitWechatText } from './wechat-split.js';
 import { parseCommand,submitCommand } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
 import {submitModelCommand,assistantModel,savedAssistantModel} from './models.js';
-import {notificationPreferences,isQuiet,notificationKind,buildDigests} from './notification-preferences.js';
+import {notificationPreferences,isQuiet,notificationKind,buildDigests,tickWindowReminders,windowReminderInvalid} from './notification-preferences.js';
 import {Organizer} from './organizer.js';
+import { Operations } from './ops.js';
 import { Schedules } from './schedules.js';
 import { migrateSingleAssistant } from './single-assistant.js';
 import { WechatChannel } from './adapters/wechat.js';
@@ -42,15 +43,16 @@ function buildMigratedHistory(messages,excludeIds,maxBytes=24576){
   return '以下是该助手切换到新执行器前的近期历史对话记录（仅作上下文衔接参考，以用户最新输入和 /workspace 记忆文件为准）：\n'+kept.join('\n')+'\n\n';
 }
 export class Engine extends EventEmitter {
-  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl}={}){ 
-    super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels,publicUrl:publicUrl||''});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);
+  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl}={}){
+    super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels,publicUrl:publicUrl||''});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);this.ops=new Operations(store);
   }
   publish(id,type,data){this.emit('event',{assistantId:id,type,data});}
   async init(){await migrateSingleAssistant(this.store,this.dir);this.store.recover();this.schedules.settle();for(const a of this.store.assistants()){const r=await this.runtime(a);if(a.active){await r.channel.start();this.reconcile(a.id,r);this.wake(a.id);this.deliver(a.id);}}this.tickSchedules();this.scheduleTimer=setInterval(()=>this.tickSchedules(),10000);this.scheduleTimer.unref();}
   tickSchedules(now=Date.now()){
     if(this.closed)return;
     try{this.organizer.tick(this,now);}catch(error){for(const id of this.runtimes.keys())this.publish(id,'error',{message:`待办检查失败：${error.message}`});}
-    for(const id of this.runtimes.keys())this.deliver(id);
+    tickWindowReminders(this,now);
+    for(const id of this.runtimes.keys())this.deliver(id,now);
     for(const task of this.schedules.due(now)){
       if(!this.connected(task.assistant_id))continue;
       try{const result=this.schedules.enqueue(task.id,now);if(result){this.publish(result.assistantId,'message',result.message);this.wake(result.assistantId);}}
@@ -257,21 +259,22 @@ export class Engine extends EventEmitter {
     return {id:deliveryId,status:unresolved?'unknown':receipt.state,error:receipt.error||(unresolved?
       (r.blockedQuotaEpoch!=null?'消息已入队等待微信回复额度；请让用户在微信发送消息后继续，不要换 request-id 重发':'消息已入队，尚未确认微信接收；请先核实，不要换 request-id 重发'):null)};
   }
-  deliver(id){
+  deliver(id,now=Date.now()){
     const r=this.runtimes.get(id);if(!r||r.delivering||this.closed||!this.store.assistant(id)?.active)return;
     if(!this.connected(id))return;
     if(r.blockedQuotaEpoch!=null&&r.blockedQuotaEpoch===(r.channel.snapshot().replyBudget?.epoch??0))return;
     r.blockedQuotaEpoch=null;r.notificationDeferred=false;
     // Install the drain guard before send() can synchronously emit channel state.
     r.delivering=Promise.resolve().then(async()=>{
-      const prefs=notificationPreferences(this.store,id);buildDigests(this,id,prefs);
+      const prefs=notificationPreferences(this.store,id);buildDigests(this,id,prefs,now);
       for(const row of this.store.deliveries(id)){
         if(this.closed||!this.store.assistant(id)?.active||!this.connected(id))break;
         if(this.store.delivery(row.id)?.state!=='pending')continue;
         const p=JSON.parse(row.payload),notice=notificationKind(this.store,row,p);
         if(!this.organizer.reminderValid(id,p)){this.store.deliveryState(row.id,'skipped','待办已完成或修改');continue;}
+        if(notice==='window'){const reason=windowReminderInvalid(this,id,p,prefs,now);if(reason){this.store.deliveryState(row.id,'skipped',reason);continue;}}
         if(notice==='progress'&&prefs.finalOnly){this.store.deliveryState(row.id,'skipped','按通知偏好仅推送最终回复');continue;}
-        if((notice!=='direct'&&isQuiet(prefs))||(notice==='task'&&!p.attachment&&prefs.digestMinutes)){r.notificationDeferred=true;continue;}
+        if((!['direct','window','admin'].includes(notice)&&isQuiet(prefs,now))||(notice==='task'&&!p.attachment&&prefs.digestMinutes)){r.notificationDeferred=true;continue;}
         if(!p.attachment&&TOOL_STATUS_TEXTS.has(p.text.trim())){this.store.deliveryState(row.id,'skipped');continue;}
         this.store.deliveryState(row.id,'sending');
         try{const result=p.attachment?await r.channel.sendAttachment(p.attachment,row.id,p.binding):await r.channel.send(p.text,row.id,p.binding);

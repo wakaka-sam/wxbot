@@ -19,7 +19,7 @@ export class WechatChannel extends EventEmitter {
   }
   snapshot(){const s=this.bridge.state,a=this.store.get('account');
     const budget=a?this.store.replyBudget(a,10):null;
-    const replyBudget=budget?{epoch:budget.epoch,used:budget.used,remaining:budget.remaining,limit:budget.limit}:null;
+    const replyBudget=budget?{epoch:budget.epoch,used:budget.used,remaining:budget.remaining,limit:budget.limit,lastInboundAt:budget.lastInboundAt}:null;
     const waitingForFirstMessage=Boolean(a?.userId)&&budget.epoch===0;
     return {phase:s.phase,waitingForFirstMessage,detail:waitingForFirstMessage&&s.phase==='connected'?'微信已连接，请在微信中发送第一条消息开始对话':replyBudget?.remaining===0?'已达微信连续回复上限，请在微信里再发一条消息以接收后续回复':s.detail,qr:s.qr,account:a?{id:a.id,userId:a.userId}:null,replyBudget};}
   history(){return this.store.messages(-1).filter(m=>m.direction!=='outbound').map(inputMessage);}

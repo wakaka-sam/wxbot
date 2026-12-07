@@ -25,7 +25,7 @@
 | `/remind every 2h 起身活动` | 每 2 小时提醒 |
 | `/remind at 2027-01-01T09:00:00+08:00 新年计划` | 在包含时区的 ISO 时间提醒 |
 | `/search 关键词` | 搜索自己的历史，使用 `/message 编号` 查看原文 |
-| `/notify` | 查看通知偏好，支持免打扰、最终回复和任务摘要 |
+| `/notify` | 查看通知偏好，支持免打扰、最终回复、任务摘要和 24 小时回复提醒（`/notify window on\|off`） |
 | `/memory` | 查看记忆，`add 内容` 添加，`delete ID` 删除快捷记忆 |
 | `/templates` | 列出模板；`/template morning preview 09:00 科技动态` 预览，改为 create 创建 |
 | `/stop` | 请求停止当前执行，取消当前已排队作业；保留会话、文件和周期规则 |

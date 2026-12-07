@@ -82,17 +82,20 @@ export class Store {
   receipt(id) { return this.db.prepare('SELECT * FROM send_receipts WHERE id=?').get(id); }
   replyBudget(account, limit) {
     const prefix = `${account.id}:`;
-    const epoch = this.db.prepare(`SELECT COALESCE(MAX(seq),0) n FROM messages
+    const latest = this.db.prepare(`SELECT seq, json_extract(payload,'$.receivedAt') AS receivedAt FROM messages
       WHERE substr(id,1,length(?))=? AND json_extract(payload,'$.sender')=?
-      AND COALESCE(json_extract(payload,'$.direction'),'inbound')!='outbound'`)
-      .get(prefix, prefix, account.userId).n;
+      AND COALESCE(json_extract(payload,'$.direction'),'inbound')!='outbound'
+      ORDER BY seq DESC LIMIT 1`)
+      .get(prefix, prefix, account.userId);
+    const epoch = latest?.seq || 0;
+    const lastInboundAt = latest?.receivedAt || null;
     const key = `reply-budget:${account.id}:${account.userId}`, saved = this.get(key);
     // Bootstrap existing installations from receipts after the latest real input.
     const outbound = `out:${account.id}:`;
     const used = saved?.epoch === epoch ? saved.used : this.db.prepare(`SELECT COUNT(*) n FROM messages
       WHERE seq>? AND substr(id,1,length(?))=? AND json_extract(payload,'$.recipient')=?`)
       .get(epoch, outbound, outbound, account.userId).n;
-    return { key, epoch, used, limit, remaining: Math.max(0, limit - used) };
+    return { key, epoch, used, limit, remaining: Math.max(0, limit - used), lastInboundAt };
   }
   beginSend(message, hash, quota) {
     this.db.exec('BEGIN IMMEDIATE');

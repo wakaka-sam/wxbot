@@ -56,10 +56,11 @@ function perform(engine,id,command,requestId,now,source){
    else if(/^quiet ([01]\d|2[0-3]):[0-5]\d ([01]\d|2[0-3]):[0-5]\d$/.test(args))patch={quiet:{start:words[1],end:words[2]}};
    else if(/^final (on|off)$/.test(args))patch={finalOnly:words[1]==='on'};
    else if(/^digest (off|[0-9]+)$/.test(args))patch={digestMinutes:words[1]==='off'?0:Number(words[1])};
-   else invalid('用法：/notify；/notify quiet 23:00 08:00；/notify quiet off；/notify final on|off；/notify digest 30|off');
+   else if(/^window (on|off)$/.test(args))patch={windowReminder:words[1]==='on'};
+   else invalid('用法：/notify；/notify quiet 23:00 08:00；/notify quiet off；/notify final on|off；/notify digest 30|off；/notify window on|off');
   }
   const p=patch?updateNotifications(engine.store,id,patch):notificationPreferences(engine.store,id);
-  return {text:`通知偏好${patch?'已保存':''}\n免打扰：${p.quiet?p.quiet.start+'–'+p.quiet.end+'（北京时间）':'关闭'}\n只推最终回复：${p.finalOnly?'开启':'关闭'}\n任务文字摘要：${p.digestMinutes?p.digestMinutes+' 分钟合并一次':'关闭'}\n免打扰仅延后自动回复和任务通知，网页照常显示；命令回执与主动发送不受影响。附件不合并，轻量提醒也受免打扰和摘要设置影响；待办提醒受免打扰影响，但不合并摘要。`};
+  return {text:`通知偏好${patch?'已保存':''}\n免打扰：${p.quiet?p.quiet.start+'–'+p.quiet.end+'（北京时间）':'关闭'}\n只推最终回复：${p.finalOnly?'开启':'关闭'}\n任务文字摘要：${p.digestMinutes?p.digestMinutes+' 分钟合并一次':'关闭'}\n24 小时回复提醒：${p.windowReminder?'开启（满 23 小时提醒，优先于免打扰）':'关闭'}\n免打扰仅延后自动回复和任务通知，网页照常显示；命令回执、主动发送与 24 小时回复提醒不受免打扰限制。附件不合并，轻量提醒也受免打扰和摘要设置影响；待办提醒受免打扰影响，但不合并摘要。`};
  }
  if(name==='templates'){
   if(args)invalid('用法：/templates');

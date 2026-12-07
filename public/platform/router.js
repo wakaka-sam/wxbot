@@ -37,6 +37,10 @@ export function parseRoute(pathname = '/', search = '') {
     const tokenWindow = DASH_WINDOWS.has(params.get('window')) ? params.get('window') : 'total';
     return { view: 'dashboard', metric, tokenWindow };
   }
+  if (clean === '/admin/ops') {
+    const userId = params.get('user') || '';
+    return { view: 'ops', userId: UUID_RE.test(userId) ? userId : '' };
+  }
   if (clean === '/admin/users') {
     const q = params.get('q') || '';
     const filter = ADMIN_FILTERS.has(params.get('filter')) ? params.get('filter') : 'all';
@@ -105,6 +109,11 @@ export function buildRouteUrl(route) {
     const qs = params.toString();
     return `/dashboard${qs ? '?' + qs : ''}`;
   }
+  if (route.view === 'ops') {
+    return route.userId && UUID_RE.test(route.userId)
+      ? `/admin/ops?user=${encodeURIComponent(route.userId)}`
+      : '/admin/ops';
+  }
   if (route.view === 'admin') {
     if (!route.userId) {
       const params = new URLSearchParams();
@@ -135,6 +144,12 @@ export function routeTitle(route, extra = {}) {
   }
   if (route.view === 'auth') return route.tab === 'register' ? '注册与绑定 · ClawBot' : '登录 · ClawBot';
   if (route.view === 'dashboard') return '数据看板 · ClawBot';
+  if (route.view === 'ops') return '运营平台 · ClawBot';
+  if (route.view === 'ops') {
+    return route.userId && UUID_RE.test(route.userId)
+      ? `/admin/ops?user=${encodeURIComponent(route.userId)}`
+      : '/admin/ops';
+  }
   if (route.view === 'admin') {
     if (!route.userId) return '用户与会话 · ClawBot';
     const who = extra.username || '用户会话';
