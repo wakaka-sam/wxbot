@@ -134,7 +134,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
   let data = null;
   let loading = false;
   let metric = 'messages';
-  let tokenWindow = 'total';
+  let tokenWindow = 'today';
   let lastError = '';
 
   function render() {
@@ -181,11 +181,130 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
       byModel: [],
     };
 
-    // 1. KPI Grid
     const tr = data.traffic || { todayUv: 0, todayPv: 0, todayMobileUv: 0, last7dUv: 0, last7dPv: 0, last14dUv: 0, totalUv: 0, totalPv: 0, mobileSharePct: 0 };
     const fn = data.funnel || { visitorsTotal: 0, visitors7d: 0, usersTotal: u.total, wechatLinked: u.wechatLinked, registered: u.registered + u.admins, emailBound: u.emailBound || 0 };
+    const fnToday = fn.today || { visitors: tr.todayUv, pageViews: tr.todayPv, users: u.newToday || 0, wechatLinked: 0, registered: 0, emailBound: 0 };
     const gq = data.guestQuota || { limit: 30, guests: u.guests, nearLimit: 0, reachedLimit: 0 };
+    const addKv = (parent, k, v) => {
+      const row = el('div', 'dash-kv');
+      row.append(el('span', 'dash-kv-k', k), el('strong', 'dash-kv-v', v));
+      parent.append(row);
+    };
 
+    // 1. Token Analytics 2-col section (Top of dashboard, default sorted by today)
+    const tokGrid = el('section', 'dash-two-col');
+
+    // Per-user Token Ranking
+    const tokUserCard = el('article', 'dash-card');
+    const tokUserHead = el('div', 'dash-card-head');
+    const tokUserTitle = el('div');
+    const winTurns = tokenWindow === 'today' ? (tok.today.turns || 0) : tokenWindow === '7d' ? (tok.last7d.turns || 0) : (tok.total.turns || 0);
+    const winLabel = tokenWindow === 'today' ? '今日' : tokenWindow === '7d' ? '近 7 日' : '累计';
+    tokUserTitle.append(
+      el('h3', '', '用户 Token 用量排行'),
+      el('p', 'dash-card-sub', `${winLabel} ${winTurns} 轮对话 · 缓存命中率 ${tok.cacheHitRate}% · 点击查会话`)
+    );
+    const winSwitch = el('div', 'dash-switch');
+    for (const [key, label] of [['today', '今日'], ['7d', '近7日'], ['total', '累计']]) {
+      const b = el('button', `dash-switch-btn${tokenWindow === key ? ' selected' : ''}`, label);
+      b.type = 'button';
+      b.onclick = () => { tokenWindow = key; onStateChange?.({ metric, tokenWindow }); render(); };
+      winSwitch.append(b);
+    }
+    tokUserHead.append(tokUserTitle, winSwitch);
+    tokUserCard.append(tokUserHead);
+
+    const pickVal = row => tokenWindow === 'today' ? row.todayTokens : tokenWindow === '7d' ? row.last7dTokens : row.totalTokens;
+    const pickTurns = row => tokenWindow === 'today' ? (row.todayTurns ?? row.turns) : tokenWindow === '7d' ? (row.last7dTurns ?? row.turns) : row.turns;
+    const pickInput = row => tokenWindow === 'today' ? (row.todayInputTokens ?? row.inputTokens) : tokenWindow === '7d' ? (row.last7dInputTokens ?? row.inputTokens) : row.inputTokens;
+    const pickCached = row => tokenWindow === 'today' ? (row.todayCachedReadTokens ?? row.cachedReadTokens) : tokenWindow === '7d' ? (row.last7dCachedReadTokens ?? row.cachedReadTokens) : row.cachedReadTokens;
+    const pickOutput = row => tokenWindow === 'today' ? (row.todayOutputTokens ?? row.outputTokens) : tokenWindow === '7d' ? (row.last7dOutputTokens ?? row.outputTokens) : row.outputTokens;
+    const rankedUsers = [...tok.byUser]
+      .filter(row => tokenWindow === 'total' || pickVal(row) > 0)
+      .sort((a, b) => pickVal(b) - pickVal(a) || b.totalTokens - a.totalTokens)
+      .slice(0, 12);
+    const windowTotal = tokenWindow === 'today' ? tok.today.totalTokens : tokenWindow === '7d' ? tok.last7d.totalTokens : tok.total.totalTokens;
+
+    if (!rankedUsers.length) {
+      tokUserCard.append(el('p', 'muted', tok.byUser.length ? '所选时间范围内暂无 Token 消耗。' : '尚无 Token 统计记录（部署后的 agy 对话将自动累计）。'));
+    } else {
+      const list = el('div', 'dash-list');
+      rankedUsers.forEach((tu, idx) => {
+        const val = pickVal(tu);
+        const sharePct = windowTotal ? Math.round((val / windowTotal) * 1000) / 10 : 0;
+        const btn = el('button', 'dash-user-row dash-token-row');
+        btn.type = 'button';
+        btn.onclick = () => onOpenUser?.(tu);
+        const left = el('div', 'dash-user-main');
+        const nameRow = el('div', 'dash-user-name-row');
+        nameRow.append(
+          el('span', 'dash-rank', String(idx + 1)),
+          el('strong', '', tu.username),
+          el('span', 'dash-pill model', tu.model)
+        );
+        if (tu.role !== 'user') {
+          nameRow.append(el('span', 'dash-pill role', tu.role === 'admin' ? '管理员' : '游客'));
+        }
+        const meta = el('small', 'muted', `${pickTurns(tu)} 轮 · 输入 ${fmtTokens(pickInput(tu))} / 缓存 ${fmtTokens(pickCached(tu))} / 输出 ${fmtTokens(pickOutput(tu))}`);
+        left.append(nameRow, meta, progressBar(sharePct, 'green'));
+
+        const right = el('div', 'dash-user-stats');
+        right.append(
+          el('strong', '', fmtTokens(val)),
+          el('small', 'muted', `占比 ${sharePct}%`),
+          el('small', 'muted', tokenWindow === 'total' ? `今日 ${fmtTokens(tu.todayTokens)}` : `总 ${fmtTokens(tu.totalTokens)}`)
+        );
+        btn.append(left, right);
+        list.append(btn);
+      });
+      tokUserCard.append(list);
+    }
+
+    // Per-model Token Breakdown
+    const tokModelCard = el('article', 'dash-card');
+    const tokModelHead = el('div', 'dash-card-head');
+    tokModelHead.append(
+      el('h3', '', '按模型 Token 分布'),
+      el('span', 'dash-tag tone-neutral', `今日 ${fmtTokens(tok.today.totalTokens)} · 7日 ${fmtTokens(tok.last7d.totalTokens)}`)
+    );
+    tokModelCard.append(tokModelHead);
+
+    const tokStrip = el('div', 'dash-token-summary');
+    for (const [k, v] of [
+      ['今日用量', fmtTokens(tok.today.totalTokens)],
+      ['近 7 日', fmtTokens(tok.last7d.totalTokens)],
+      ['近 30 日', fmtTokens(tok.last30d.totalTokens)],
+      ['思考 Token', fmtTokens(tok.total.thoughtTokens)],
+    ]) {
+      const box = el('div', 'dash-feature-item');
+      box.append(el('span', 'dash-kv-k', k), el('strong', '', v));
+      tokStrip.append(box);
+    }
+    tokModelCard.append(tokStrip);
+
+    if (!tok.byModel.length) {
+      tokModelCard.append(el('p', 'muted', '暂无按模型 Token 消耗记录。'));
+    } else {
+      const list = el('div', 'dash-list');
+      for (const bm of tok.byModel) {
+        const sharePct = tok.total.totalTokens ? Math.round((bm.totalTokens / tok.total.totalTokens) * 1000) / 10 : 0;
+        const row = el('div', 'dash-model-row');
+        const headRow = el('div', 'dash-meter-head');
+        headRow.append(
+          el('strong', '', bm.model),
+          el('span', '', `${fmtTokens(bm.totalTokens)}（${sharePct}%）`)
+        );
+        const subRow = el('small', 'muted', `${bm.turns} 轮 · 输入 ${fmtTokens(bm.inputTokens)} · 缓存 ${fmtTokens(bm.cachedReadTokens)} · 输出 ${fmtTokens(bm.outputTokens)}${bm.thoughtTokens ? ` · 思考 ${fmtTokens(bm.thoughtTokens)}` : ''}`);
+        row.append(headRow, progressBar(sharePct, 'green'), subRow);
+        list.append(row);
+      }
+      tokModelCard.append(list);
+    }
+
+    tokGrid.append(tokUserCard, tokModelCard);
+    wrap.append(tokGrid);
+
+    // 2. KPI Grid
     const kpiGrid = el('section', 'dash-kpi-grid');
     const wechatTotal = Math.max(1, u.total);
     const wechatRate = fmtPct(u.wechatConnected, wechatTotal);
@@ -250,22 +369,22 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
     );
     wrap.append(kpiGrid);
 
-    // 1b. Growth Funnel & Guest Quota 2-col section
+    // 3. Today Growth Funnel & Guest Quota 2-col section
     const growthGrid = el('section', 'dash-two-col');
 
     const funnelCard = el('article', 'dash-card');
     const funnelHead = el('div', 'dash-card-head');
     funnelHead.append(
-      el('h3', '', '访客转化漏斗'),
-      el('span', 'dash-tag tone-green', `累计 PV ${tr.totalPv.toLocaleString('zh-CN')}`)
+      el('h3', '', '今日访客转化漏斗'),
+      el('span', 'dash-tag tone-green', `今日 PV ${(fnToday.pageViews || 0).toLocaleString('zh-CN')}`)
     );
-    const funnelBase = Math.max(1, fn.visitorsTotal, fn.usersTotal);
+    const funnelBase = Math.max(1, fnToday.visitors, fnToday.users);
     const funnelSteps = [
-      ['网页独立访客 UV', fn.visitorsTotal, '100%'],
-      ['创建体验 / 正式账号', fn.usersTotal, fn.visitorsTotal ? fmtPct(fn.usersTotal, fn.visitorsTotal) : '—'],
-      ['已绑定微信', fn.wechatLinked, fmtPct(fn.wechatLinked, Math.max(1, fn.usersTotal))],
-      ['已绑定正式账号', fn.registered, fmtPct(fn.registered, Math.max(1, fn.usersTotal))],
-      ['已验证绑定邮箱', fn.emailBound, fmtPct(fn.emailBound, Math.max(1, fn.registered))],
+      ['今日网页独立访客 UV', fnToday.visitors, '100%'],
+      ['今日新建体验 / 正式账号', fnToday.users, fnToday.visitors ? fmtPct(fnToday.users, fnToday.visitors) : '—'],
+      ['今日新增中已绑定微信', fnToday.wechatLinked, fnToday.users ? fmtPct(fnToday.wechatLinked, fnToday.users) : '—'],
+      ['今日新增中已绑定正式账号', fnToday.registered, fnToday.users ? fmtPct(fnToday.registered, fnToday.users) : '—'],
+      ['今日新增中已验证绑定邮箱', fnToday.emailBound, fnToday.registered ? fmtPct(fnToday.emailBound, fnToday.registered) : '—'],
     ];
     const funnelList = el('div', 'dash-funnel-list');
     for (const [label, count, rate] of funnelSteps) {
@@ -285,55 +404,17 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
       el('span', `dash-tag ${gq.reachedLimit > 0 ? 'tone-warn' : 'tone-green'}`, `上限 ${gq.limit} 轮`)
     );
     const quotaRows = el('div', 'dash-kv-list');
-    const addQKv = (k, v) => {
-      const row = el('div', 'dash-kv');
-      row.append(el('span', 'dash-kv-k', k), el('strong', 'dash-kv-v', v));
-      quotaRows.append(row);
-    };
-    addQKv('当前未绑定游客数', `${gq.guests} 位`);
-    addQKv('接近上限（≥20 轮）', `${gq.nearLimit} 位`);
-    addQKv('已达 30 轮上限（待转化）', `${gq.reachedLimit} 位`);
-    addQKv('正式账号邮箱绑定率', `${fn.emailBound} / ${fn.registered}（${fmtPct(fn.emailBound, Math.max(1, fn.registered))}）`);
-    addQKv('今日网页移动端访客', `${tr.todayMobileUv} / ${tr.todayUv} UV`);
+    addKv(quotaRows, '当前未绑定游客数', `${gq.guests} 位`);
+    addKv(quotaRows, '接近上限（≥20 轮）', `${gq.nearLimit} 位`);
+    addKv(quotaRows, '已达 30 轮上限（待转化）', `${gq.reachedLimit} 位`);
+    addKv(quotaRows, '正式账号邮箱绑定率', `${fn.emailBound} / ${fn.registered}（${fmtPct(fn.emailBound, Math.max(1, fn.registered))}）`);
+    addKv(quotaRows, '今日网页移动端访客', `${tr.todayMobileUv} / ${tr.todayUv} UV`);
     quotaCard.append(quotaHead, quotaRows);
 
     growthGrid.append(funnelCard, quotaCard);
     wrap.append(growthGrid);
 
-    // 2. Runtime & System 2-col section
-    const midGrid = el('section', 'dash-two-col');
-
-    // Card A: Agent Runtime & Migration
-    const rtCard = el('article', 'dash-card');
-    const rtHead = el('div', 'dash-card-head');
-    rtHead.append(
-      el('h3', '', '执行器与迁移进度'),
-      el('span', 'dash-tag tone-green', `默认 ${rt.defaultHarness.toUpperCase()}`)
-    );
-    const totalHarness = (rt.harnessCounts.agy || 0) + (rt.harnessCounts.codex || 0);
-    const agyPct = totalHarness ? Math.round(((rt.harnessCounts.agy || 0) / totalHarness) * 1000) / 10 : 0;
-    const rtRows = el('div', 'dash-kv-list');
-    const addKv = (parent, k, v) => {
-      const row = el('div', 'dash-kv');
-      row.append(el('span', 'dash-kv-k', k), el('strong', 'dash-kv-v', v));
-      parent.append(row);
-    };
-    addKv(rtRows, '当前默认模型', rt.defaultModel);
-    addKv(rtRows, '正在回复 / 常驻存活进程', `${rt.runningCount} 正在回复 · ${rt.liveProcesses} 存活实例`);
-    addKv(rtRows, '空闲回收与堆上限', rt.defaultHarness === 'agy'
-      ? `${Math.round((rt.idleTimeoutMs || 0) / 60000)} 分钟自动 close() · GOMEMLIMIT=${rt.goMemLimit || '未设'}`
-      : 'Codex 常驻模式');
-    addKv(rtRows, '已建立会话助手', `${rt.withThread} / ${totalHarness}`);
-    const migBox = el('div', 'dash-meter');
-    const migHead = el('div', 'dash-meter-head');
-    migHead.append(
-      el('span', '', `agy 已迁移 ${rt.harnessCounts.agy || 0} / ${totalHarness}（${agyPct}%）`),
-      el('span', 'muted', `剩余未触发 codex：${rt.harnessCounts.codex || 0}`)
-    );
-    migBox.append(migHead, progressBar(agyPct, 'green'));
-    rtCard.append(rtHead, rtRows, migBox);
-
-    // Card B: Server Resources
+    // 4. Server Resources (includes running / live agent processes; migration card removed)
     const sysCard = el('article', 'dash-card');
     const sysHead = el('div', 'dash-card-head');
     const memTone = sys.memory.usedPct >= 85 ? 'danger' : sys.memory.usedPct >= 70 ? 'warn' : 'green';
@@ -342,6 +423,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
       el('span', `dash-tag tone-${memTone}`, `内存 ${sys.memory.usedPct}%`)
     );
     const sysRows = el('div', 'dash-kv-list');
+    addKv(sysRows, '正在回复 / 常驻存活进程', `${rt.runningCount} 正在回复 · ${rt.liveProcesses} 存活实例`);
     addKv(sysRows, '服务器内存', `已用 ${fmtBytes(sys.memory.usedBytes)} / ${fmtBytes(sys.memory.totalBytes)}（可用 ${fmtBytes(sys.memory.availableBytes)}）`);
     addKv(sysRows, 'Swap 交换区', sys.memory.swapTotalBytes
       ? `已用 ${fmtBytes(sys.memory.swapUsedBytes)} / ${fmtBytes(sys.memory.swapTotalBytes)}`
@@ -353,9 +435,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
     memHead.append(el('span', '', '宿主机内存占用率'), el('span', 'muted', `${sys.memory.usedPct}%`));
     memBox.append(memHead, progressBar(sys.memory.usedPct, memTone));
     sysCard.append(sysHead, sysRows, memBox);
-
-    midGrid.append(rtCard, sysCard);
-    wrap.append(midGrid);
+    wrap.append(sysCard);
 
     // 3. 14-day Trend Chart Card
     const chartCard = el('article', 'dash-card');
@@ -399,114 +479,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
     chartCard.append(featStrip);
     wrap.append(chartCard);
 
-    // 3b. Token Analytics 2-col section: Per-user Token Ranking & Per-model Breakdown
-    const tokGrid = el('section', 'dash-two-col');
-
-    // Per-user Token Ranking
-    const tokUserCard = el('article', 'dash-card');
-    const tokUserHead = el('div', 'dash-card-head');
-    const tokUserTitle = el('div');
-    tokUserTitle.append(
-      el('h3', '', '用户 Token 用量排行'),
-      el('p', 'dash-card-sub', `累计 ${tok.total.turns} 轮对话 · 缓存命中率 ${tok.cacheHitRate}% · 点击查会话`)
-    );
-    const winSwitch = el('div', 'dash-switch');
-    for (const [key, label] of [['total', '累计'], ['7d', '近7日'], ['today', '今日']]) {
-      const b = el('button', `dash-switch-btn${tokenWindow === key ? ' selected' : ''}`, label);
-      b.type = 'button';
-      b.onclick = () => { tokenWindow = key; onStateChange?.({ metric, tokenWindow }); render(); };
-      winSwitch.append(b);
-    }
-    tokUserHead.append(tokUserTitle, winSwitch);
-    tokUserCard.append(tokUserHead);
-
-    const pickVal = row => tokenWindow === 'today' ? row.todayTokens : tokenWindow === '7d' ? row.last7dTokens : row.totalTokens;
-    const rankedUsers = [...tok.byUser]
-      .filter(row => tokenWindow === 'total' || pickVal(row) > 0)
-      .sort((a, b) => pickVal(b) - pickVal(a) || b.totalTokens - a.totalTokens)
-      .slice(0, 12);
-    const windowTotal = tokenWindow === 'today' ? tok.today.totalTokens : tokenWindow === '7d' ? tok.last7d.totalTokens : tok.total.totalTokens;
-
-    if (!rankedUsers.length) {
-      tokUserCard.append(el('p', 'muted', tok.byUser.length ? '所选时间范围内暂无 Token 消耗。' : '尚无 Token 统计记录（部署后的 agy 对话将自动累计）。'));
-    } else {
-      const list = el('div', 'dash-list');
-      rankedUsers.forEach((tu, idx) => {
-        const val = pickVal(tu);
-        const sharePct = windowTotal ? Math.round((val / windowTotal) * 1000) / 10 : 0;
-        const btn = el('button', 'dash-user-row dash-token-row');
-        btn.type = 'button';
-        btn.onclick = () => onOpenUser?.(tu);
-        const left = el('div', 'dash-user-main');
-        const nameRow = el('div', 'dash-user-name-row');
-        nameRow.append(
-          el('span', 'dash-rank', String(idx + 1)),
-          el('strong', '', tu.username),
-          el('span', 'dash-pill model', tu.model)
-        );
-        if (tu.role !== 'user') {
-          nameRow.append(el('span', 'dash-pill role', tu.role === 'admin' ? '管理员' : '游客'));
-        }
-        const meta = el('small', 'muted', `${tu.turns} 轮 · 输入 ${fmtTokens(tu.inputTokens)} / 缓存 ${fmtTokens(tu.cachedReadTokens)} / 输出 ${fmtTokens(tu.outputTokens)}`);
-        left.append(nameRow, meta, progressBar(sharePct, 'green'));
-
-        const right = el('div', 'dash-user-stats');
-        right.append(
-          el('strong', '', fmtTokens(val)),
-          el('small', 'muted', `占比 ${sharePct}%`),
-          el('small', 'muted', tokenWindow === 'total' ? `今日 ${fmtTokens(tu.todayTokens)}` : `总 ${fmtTokens(tu.totalTokens)}`)
-        );
-        btn.append(left, right);
-        list.append(btn);
-      });
-      tokUserCard.append(list);
-    }
-
-    // Per-model Token Breakdown
-    const tokModelCard = el('article', 'dash-card');
-    const tokModelHead = el('div', 'dash-card-head');
-    tokModelHead.append(
-      el('h3', '', '按模型 Token 分布'),
-      el('span', 'dash-tag tone-neutral', `今日 ${fmtTokens(tok.today.totalTokens)} · 7日 ${fmtTokens(tok.last7d.totalTokens)}`)
-    );
-    tokModelCard.append(tokModelHead);
-
-    const tokStrip = el('div', 'dash-token-summary');
-    for (const [k, v] of [
-      ['今日用量', fmtTokens(tok.today.totalTokens)],
-      ['近 7 日', fmtTokens(tok.last7d.totalTokens)],
-      ['近 30 日', fmtTokens(tok.last30d.totalTokens)],
-      ['思考 Token', fmtTokens(tok.total.thoughtTokens)],
-    ]) {
-      const box = el('div', 'dash-feature-item');
-      box.append(el('span', 'dash-kv-k', k), el('strong', '', v));
-      tokStrip.append(box);
-    }
-    tokModelCard.append(tokStrip);
-
-    if (!tok.byModel.length) {
-      tokModelCard.append(el('p', 'muted', '暂无按模型 Token 消耗记录。'));
-    } else {
-      const list = el('div', 'dash-list');
-      for (const bm of tok.byModel) {
-        const sharePct = tok.total.totalTokens ? Math.round((bm.totalTokens / tok.total.totalTokens) * 1000) / 10 : 0;
-        const row = el('div', 'dash-model-row');
-        const headRow = el('div', 'dash-meter-head');
-        headRow.append(
-          el('strong', '', bm.model),
-          el('span', '', `${fmtTokens(bm.totalTokens)}（${sharePct}%）`)
-        );
-        const subRow = el('small', 'muted', `${bm.turns} 轮 · 输入 ${fmtTokens(bm.inputTokens)} · 缓存 ${fmtTokens(bm.cachedReadTokens)} · 输出 ${fmtTokens(bm.outputTokens)}${bm.thoughtTokens ? ` · 思考 ${fmtTokens(bm.thoughtTokens)}` : ''}`);
-        row.append(headRow, progressBar(sharePct, 'green'), subRow);
-        list.append(row);
-      }
-      tokModelCard.append(list);
-    }
-
-    tokGrid.append(tokUserCard, tokModelCard);
-    wrap.append(tokGrid);
-
-    // 4. Bottom 2-col: Top Users & Recent Failures
+    // 6. Bottom 2-col: Top Users & Recent Failures
     const botGrid = el('section', 'dash-two-col');
 
     // Top 10 Users

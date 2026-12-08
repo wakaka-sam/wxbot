@@ -35,7 +35,7 @@ export function parseRoute(pathname = '/', search = '') {
   }
   if (clean === '/dashboard') {
     const metric = DASH_METRICS.has(params.get('metric')) ? params.get('metric') : 'messages';
-    const tokenWindow = DASH_WINDOWS.has(params.get('window')) ? params.get('window') : 'total';
+    const tokenWindow = DASH_WINDOWS.has(params.get('window')) ? params.get('window') : 'today';
     return { view: 'dashboard', metric, tokenWindow };
   }
   if (clean === '/admin/ops') {
@@ -106,7 +106,7 @@ export function buildRouteUrl(route) {
   if (route.view === 'dashboard') {
     const params = new URLSearchParams();
     if (route.metric && route.metric !== 'messages' && DASH_METRICS.has(route.metric)) params.set('metric', route.metric);
-    if (route.tokenWindow && route.tokenWindow !== 'total' && DASH_WINDOWS.has(route.tokenWindow)) params.set('window', route.tokenWindow);
+    if (route.tokenWindow && route.tokenWindow !== 'today' && DASH_WINDOWS.has(route.tokenWindow)) params.set('window', route.tokenWindow);
     const qs = params.toString();
     return `/dashboard${qs ? '?' + qs : ''}`;
   }

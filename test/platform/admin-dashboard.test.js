@@ -53,6 +53,9 @@ test('admin dashboard enforces admin-only access and reports accurate platform m
     assert.equal(d.users.wechatConnected, 1);
     assert.equal(d.users.dau, 1);
     assert.equal(d.users.wau, 1);
+    assert.equal(d.funnel.today.users, 3);
+    assert.equal(d.funnel.today.wechatLinked, 1);
+    assert.equal(d.funnel.today.registered, 2);
 
     // Verify messages & source split
     assert.equal(d.messages.userTotal, 2);
@@ -171,6 +174,10 @@ test('agy 对话自动记录每轮 token 用量并在管理员看板按用户、
     assert.equal(tokens.byUser[0].username, 'alice');
     assert.equal(tokens.byUser[0].totalTokens, 10800);
     assert.equal(tokens.byUser[0].todayTokens, 8300);
+    assert.equal(tokens.byUser[0].todayTurns, 1);
+    assert.equal(tokens.byUser[0].todayInputTokens, 2000);
+    assert.equal(tokens.byUser[0].todayCachedReadTokens, 6000);
+    assert.equal(tokens.byUser[0].todayOutputTokens, 300);
     assert.equal(tokens.byUser[0].turns, 2);
     assert.equal(tokens.byUser[1].username, 'bob');
     assert.equal(tokens.byUser[1].totalTokens, 5000);

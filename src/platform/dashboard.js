@@ -216,12 +216,23 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
         COALESCE(SUM(cached_write_tokens), 0) cachedWriteTokens,
         COALESCE(SUM(thought_tokens), 0) thoughtTokens,
         COALESCE(SUM(total_tokens), 0) totalTokens,
+        COALESCE(SUM(CASE WHEN created_at>=? THEN 1 ELSE 0 END), 0) todayTurns,
+        COALESCE(SUM(CASE WHEN created_at>=? THEN input_tokens ELSE 0 END), 0) todayInputTokens,
+        COALESCE(SUM(CASE WHEN created_at>=? THEN output_tokens ELSE 0 END), 0) todayOutputTokens,
+        COALESCE(SUM(CASE WHEN created_at>=? THEN cached_read_tokens ELSE 0 END), 0) todayCachedReadTokens,
         COALESCE(SUM(CASE WHEN created_at>=? THEN total_tokens ELSE 0 END), 0) todayTokens,
+        COALESCE(SUM(CASE WHEN created_at>=? THEN 1 ELSE 0 END), 0) last7dTurns,
+        COALESCE(SUM(CASE WHEN created_at>=? THEN input_tokens ELSE 0 END), 0) last7dInputTokens,
+        COALESCE(SUM(CASE WHEN created_at>=? THEN output_tokens ELSE 0 END), 0) last7dOutputTokens,
+        COALESCE(SUM(CASE WHEN created_at>=? THEN cached_read_tokens ELSE 0 END), 0) last7dCachedReadTokens,
         COALESCE(SUM(CASE WHEN created_at>=? THEN total_tokens ELSE 0 END), 0) last7dTokens,
         MAX(created_at) lastUsageAt
       FROM token_usage
       GROUP BY assistant_id
-    `).all(todayStart, day7Start).map(r => [r.assistant_id, r])
+    `).all(
+      todayStart, todayStart, todayStart, todayStart, todayStart,
+      day7Start, day7Start, day7Start, day7Start, day7Start
+    ).map(r => [r.assistant_id, r])
   );
 
   const tokensByModel = db.prepare(`
@@ -328,7 +339,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
       };
     });
 
-  const tokensByUser = adminUsers
+  const allTokensByUser = adminUsers
     .filter(u => tokenRowsByAssistant.has(u.assistantId))
     .map(u => {
       const tu = tokenRowsByAssistant.get(u.assistantId);
@@ -348,13 +359,24 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
         cachedWriteTokens: Number(tu.cachedWriteTokens) || 0,
         thoughtTokens: Number(tu.thoughtTokens) || 0,
         totalTokens: Number(tu.totalTokens) || 0,
+        todayTurns: Number(tu.todayTurns) || 0,
+        todayInputTokens: Number(tu.todayInputTokens) || 0,
+        todayOutputTokens: Number(tu.todayOutputTokens) || 0,
+        todayCachedReadTokens: Number(tu.todayCachedReadTokens) || 0,
         todayTokens: Number(tu.todayTokens) || 0,
+        last7dTurns: Number(tu.last7dTurns) || 0,
+        last7dInputTokens: Number(tu.last7dInputTokens) || 0,
+        last7dOutputTokens: Number(tu.last7dOutputTokens) || 0,
+        last7dCachedReadTokens: Number(tu.last7dCachedReadTokens) || 0,
         last7dTokens: Number(tu.last7dTokens) || 0,
         lastUsageAt: tu.lastUsageAt || null,
       };
     })
-    .sort((a, b) => b.totalTokens - a.totalTokens || b.last7dTokens - a.last7dTokens)
-    .slice(0, 20);
+    .sort((a, b) => b.totalTokens - a.totalTokens || b.last7dTokens - a.last7dTokens);
+  const topByTotal = allTokensByUser.slice(0, 20);
+  const includedTokenIds = new Set(topByTotal.map(u => u.id));
+  const extraTodayUsers = allTokensByUser.filter(u => u.todayTokens > 0 && !includedTokenIds.has(u.id));
+  const tokensByUser = [...topByTotal, ...extraTodayUsers];
 
   // 9. Recent failures (sanitized & privacy-safe)
   const failedJobs = db.prepare(
@@ -419,6 +441,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     totalPv: Number(visitTotal?.pv) || 0,
     mobileSharePct: visitTotal?.uv ? Math.round((visitMobileTotal / visitTotal.uv) * 1000) / 10 : 0,
   };
+  const todayUsers = adminUsers.filter(u => u.created_at >= todayStart);
   const funnel = {
     visitorsTotal: traffic.totalUv,
     visitors7d: traffic.last7dUv,
@@ -426,6 +449,14 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     wechatLinked,
     registered: (roles.user || 0) + (roles.admin || 0),
     emailBound,
+    today: {
+      visitors: traffic.todayUv,
+      pageViews: traffic.todayPv,
+      users: todayUsers.length,
+      wechatLinked: todayUsers.filter(u => u.wechat.linked).length,
+      registered: todayUsers.filter(u => u.role === 'user' || u.role === 'admin').length,
+      emailBound: todayUsers.filter(u => Boolean(u.email)).length,
+    },
   };
   const guestQuota = {
     limit: guestLimit,

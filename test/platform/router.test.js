@@ -8,8 +8,9 @@ test('parseRoute and buildRouteUrl round-trip all supported paths and query para
   const uid = randomUUID();
   const cases = [
     ['/', '', { view: 'workspace', dialog: null }, '/'],
-    ['/dashboard', '', { view: 'dashboard', metric: 'messages', tokenWindow: 'total' }, '/dashboard'],
+    ['/dashboard', '', { view: 'dashboard', metric: 'messages', tokenWindow: 'today' }, '/dashboard'],
     ['/dashboard', '?metric=tokens&window=7d', { view: 'dashboard', metric: 'tokens', tokenWindow: '7d' }, '/dashboard?metric=tokens&window=7d'],
+    ['/dashboard', '?window=total', { view: 'dashboard', metric: 'messages', tokenWindow: 'total' }, '/dashboard?window=total'],
     ['/admin/users', '', { view: 'admin', userId: null, dialog: null, q: '', filter: 'all', sort: 'recent' }, '/admin/users'],
     ['/admin/users/', '?q=alice&filter=connected&sort=name', { view: 'admin', userId: null, dialog: null, q: 'alice', filter: 'connected', sort: 'name' }, '/admin/users?q=alice&filter=connected&sort=name'],
     ['/admin/users', '?filter=active', { view: 'admin', userId: null, dialog: null, q: '', filter: 'active', sort: 'recent' }, '/admin/users?filter=active'],
