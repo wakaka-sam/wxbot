@@ -12,6 +12,8 @@ test('parseRoute and buildRouteUrl round-trip all supported paths and query para
     ['/dashboard', '?metric=tokens&window=7d', { view: 'dashboard', metric: 'tokens', tokenWindow: '7d' }, '/dashboard?metric=tokens&window=7d'],
     ['/admin/users', '', { view: 'admin', userId: null, dialog: null, q: '', filter: 'all', sort: 'recent' }, '/admin/users'],
     ['/admin/users/', '?q=alice&filter=connected&sort=name', { view: 'admin', userId: null, dialog: null, q: 'alice', filter: 'connected', sort: 'name' }, '/admin/users?q=alice&filter=connected&sort=name'],
+    ['/admin/users', '?filter=active', { view: 'admin', userId: null, dialog: null, q: '', filter: 'active', sort: 'recent' }, '/admin/users?filter=active'],
+    ['/admin/users', '?filter=inactive', { view: 'admin', userId: null, dialog: null, q: '', filter: 'inactive', sort: 'recent' }, '/admin/users?filter=inactive'],
     [`/admin/users/${uid}`, '', { view: 'admin', userId: uid, dialog: null }, `/admin/users/${uid}`],
     [`/admin/users/${uid}/files`, '?memory=1&path=notes&file=notes%2FMEMORY.md', { view: 'admin', userId: uid, dialog: 'files', memory: true, filePath: 'notes', file: 'notes/MEMORY.md' }, `/admin/users/${uid}/files?memory=1&path=notes&file=notes%2FMEMORY.md`],
     ['/schedules', '', { view: 'workspace', dialog: 'schedules' }, '/schedules'],

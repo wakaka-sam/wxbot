@@ -393,26 +393,36 @@ $('#workspace-nav').onclick=()=>{setSidebar(false);void navigate({view:'workspac
 $('.brand').onclick=e=>{if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||e.button!==0)return;e.preventDefault();setSidebar(false);void navigate({view:'workspace',dialog:null});};
 function adminTime(value){return value?fullDate.format(new Date(value)):'尚未使用';}
 function wechatBadge(u){const phase=u.wechat.phase,b=node('span','wechat-badge '+(u.wechat.connected?'online':['expired','error'].includes(phase)?'failed':['loading','waiting','scanned','verifying','connecting','reconnecting'].includes(phase)?'pending':'offline'),phaseNames[phase]||'未连接微信');return b;}
+function activityBadge(u){return node('span','activity-badge '+(u.active24h?'active':'inactive'),u.active24h?'24h活跃':'非活跃');}
 function renderAdminDetail(){
  const u=adminUsers.find(u=>u.id===adminScope),el=$('#admin-user-detail');el.hidden=mode!=='admin'||!u||!selected;
  if(!el.hidden){
-  const sendBtn=node('button','secondary admin-send-notice','发站内信');sendBtn.type='button';
+  const sendBtn=node('button','secondary admin-send-notice',u.active24h?'发站内信':'仅活跃可发');sendBtn.type='button';
+  sendBtn.disabled=!u.active24h;
+  sendBtn.title=u.active24h?'在运营平台向该活跃用户发送微信站内信':'该用户近 24 小时未发过消息，运营平台不可发送';
   sendBtn.onclick=()=>void navigate({view:'ops',userId:u.id});
-  el.replaceChildren(wechatBadge(u),node('span','',`创建时间：${adminTime(u.created_at)}`),node('span','',`最近使用：${adminTime(u.lastUsedAt)}`),node('span','',`${u.messageCount} 条消息`),sendBtn);
+  el.replaceChildren(activityBadge(u),wechatBadge(u),node('span','',`创建时间：${adminTime(u.created_at)}`),node('span','',`最近使用：${adminTime(u.lastUsedAt)}`),node('span','',`${u.messageCount} 条消息`),sendBtn);
  }
 }
 function renderAdminUsers(){
  const query=$('#admin-search').value.trim().toLocaleLowerCase(),filter=$('#admin-filter').value,sort=$('#admin-sort').value;
- const list=adminUsers.filter(u=>u.username.toLocaleLowerCase().includes(query)&&(filter==='all'||u.wechat.connected===(filter==='connected')));
+ const list=adminUsers.filter(u=>{
+  if(!u.username.toLocaleLowerCase().includes(query))return false;
+  if(filter==='active')return Boolean(u.active24h);
+  if(filter==='inactive')return !u.active24h;
+  if(filter==='connected')return Boolean(u.wechat.connected);
+  if(filter==='disconnected'||filter==='offline')return !u.wechat.connected;
+  return true;
+ });
  list.sort((a,b)=>sort==='name'?a.username.localeCompare(b.username,'zh-CN'):sort==='created'?b.created_at.localeCompare(a.created_at):((b.lastUsedAt||'').localeCompare(a.lastUsedAt||'')||b.created_at.localeCompare(a.created_at)));
- $('#admin-total').textContent=adminUsers.length;$('#admin-connected').textContent=adminUsers.filter(u=>u.wechat.connected).length;
+ $('#admin-total').textContent=adminUsers.length;$('#admin-active').textContent=adminUsers.filter(u=>u.active24h).length;$('#admin-connected').textContent=adminUsers.filter(u=>u.wechat.connected).length;
  $('#admin-results').textContent=`显示 ${list.length} / ${adminUsers.length} 位用户`;$('#admin-empty').hidden=list.length>0;
  const fingerprint=JSON.stringify([list,adminScope]);
  if(fingerprint!==adminFingerprint){
   const focused=document.activeElement?.closest('.admin-user')?.dataset.id,scroll=$('#admin-users').scrollTop;adminFingerprint=fingerprint;
   $('#admin-users').replaceChildren(...list.map(u=>{
    const b=node('button','admin-user');b.type='button';b.dataset.id=u.id;b.classList.toggle('selected',u.id===adminScope);b.setAttribute('aria-pressed',String(u.id===adminScope));
-   const head=node('span','admin-user-heading');head.append(node('strong','',u.username));if(['admin','guest'].includes(u.role))head.append(node('small','admin-role',u.role==='guest'?'游客':'管理员'));
+   const head=node('span','admin-user-heading');head.append(node('strong','',u.username),activityBadge(u));if(['admin','guest'].includes(u.role))head.append(node('small','admin-role',u.role==='guest'?'游客':'管理员'));
    b.append(head,wechatBadge(u),node('span','admin-user-time',`创建：${adminTime(u.created_at)}`),node('span','admin-user-time',`最近使用：${adminTime(u.lastUsedAt)}`),node('span','admin-user-footer',`${u.messageCount} 条消息${u.running?' · 正在回复':''}`));b.onclick=()=>void navigate({view:'admin',userId:u.id,dialog:null});return b;
   }));
   $('#admin-users').scrollTop=scroll;if(focused)[...$('#admin-users').children].find(el=>el.dataset.id===focused)?.focus({preventScroll:true});

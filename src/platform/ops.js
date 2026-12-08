@@ -12,6 +12,27 @@ const uuidFor = value => {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
 };
 const MAX_NOTICE_IMAGES = 5;
+export const ACTIVE_USER_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+export function latestActivityAt(...values) {
+  let best = null;
+  let bestTs = -Infinity;
+  for (const value of values) {
+    if (!value) continue;
+    const ts = Date.parse(value);
+    if (Number.isFinite(ts) && ts > bestTs) {
+      bestTs = ts;
+      best = value;
+    }
+  }
+  return best;
+}
+
+export function isActiveUser(lastMessageAt, nowMs = Date.now()) {
+  if (!lastMessageAt) return false;
+  const ts = Date.parse(lastMessageAt);
+  return Number.isFinite(ts) && (nowMs - ts) <= ACTIVE_USER_WINDOW_MS;
+}
 
 export function formatAdminNotice(title = '', content = '') {
   const cleanTitle = String(title || '').trim();
@@ -336,6 +357,8 @@ export class Operations {
 
     const formattedText = formatAdminNotice(title, content);
     const assistantsByUser = new Map(this.store.assistants().map(a => [a.user_id, a]));
+    const statsByAssistant = new Map(this.store.conversationStats().map(s => [s.assistant_id, s]));
+    const nowMs = Date.now();
 
     let users;
     if (scope === 'user') {
@@ -353,6 +376,11 @@ export class Operations {
       const account = connection?.account || null;
       const linked = Boolean(account?.id && account?.userId);
       const connected = Boolean(assistant?.active && linked && connection?.phase === 'connected');
+      const lastActiveAt = latestActivityAt(
+        statsByAssistant.get(assistant?.id)?.lastUsedAt,
+        connection?.replyBudget?.lastInboundAt
+      );
+      const active24h = isActiveUser(lastActiveAt, nowMs);
 
       if (!assistant) {
         return { user: u, assistant: null, status: 'skipped', reason: '用户尚无助手' };
@@ -362,6 +390,9 @@ export class Operations {
       }
       if (!linked) {
         return { user: u, assistant, status: 'skipped', reason: '未绑定微信' };
+      }
+      if (!active24h) {
+        return { user: u, assistant, status: 'skipped', reason: '近 24 小时未发过消息（非活跃用户）' };
       }
       if (onlyConnected && !connected) {
         return { user: u, assistant, status: 'skipped', reason: '当前微信未在线' };
@@ -380,7 +411,7 @@ export class Operations {
       throw new AppError(409, `无法发送：${plan[0]?.reason || '该用户暂不可投递'}`);
     }
     if (scope === 'all' && !queuedPlan.length) {
-      throw new AppError(409, onlyConnected ? '当前没有微信在线的目标用户' : '当前没有已绑定微信的目标用户');
+      throw new AppError(409, onlyConnected ? '当前没有微信在线的近 24 小时活跃用户' : '当前没有已绑定微信的近 24 小时活跃用户');
     }
 
     const noticeId = randomUUID();

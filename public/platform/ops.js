@@ -57,7 +57,7 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
   let detailSeq = 0;
   let historyFilter = 'all'; // 'all' | 'user' | 'all-scope'
   let recipientFilter = 'all'; // 'all' | 'sent' | 'pending' | 'failed' | 'skipped'
-  let userPickerFilter = 'all'; // 'all' | 'connected' | 'linked'
+  let userPickerFilter = 'active'; // 'active' | 'all' | 'connected' | 'linked'
 
   let draft = {
     scope: 'user',
@@ -77,7 +77,11 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
 
   function sortedUsers() {
     return [...users].sort((a, b) => {
-      const rank = u => (u.wechat?.connected ? 0 : u.wechat?.linked ? 1 : 2);
+      const rank = u => {
+        const activeBase = u.active24h ? 0 : 3;
+        const wxRank = u.wechat?.connected ? 0 : u.wechat?.linked ? 1 : 2;
+        return activeBase + wxRank;
+      };
       const diff = rank(a) - rank(b);
       if (diff !== 0) return diff;
       return a.username.localeCompare(b.username, 'zh-CN');
@@ -87,17 +91,36 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
   function ensureSelectedUser() {
     if (draft.targetUserId && users.some(u => u.id === draft.targetUserId)) return;
     const list = sortedUsers();
-    const preferred = list.find(u => u.wechat?.connected) || list.find(u => u.wechat?.linked) || list[0];
+    const preferred = list.find(u => u.active24h && u.wechat?.connected)
+      || list.find(u => u.active24h && u.wechat?.linked)
+      || list.find(u => u.active24h)
+      || list[0];
     draft.targetUserId = preferred?.id || '';
   }
 
   function targetCounts() {
     const total = users.length;
+    const active = users.filter(u => u.active24h).length;
+    const activeConnected = users.filter(u => u.active24h && u.wechat?.connected).length;
+    const activeLinked = users.filter(u => u.active24h && u.wechat?.linked).length;
+    const activeOfflineLinked = Math.max(0, activeLinked - activeConnected);
     const connected = users.filter(u => u.wechat?.connected).length;
     const linked = users.filter(u => u.wechat?.linked).length;
     const offlineLinked = Math.max(0, linked - connected);
     const unbound = Math.max(0, total - linked);
-    return { total, connected, linked, offlineLinked, unbound };
+    const inactive = Math.max(0, total - active);
+    return {
+      total,
+      active,
+      activeConnected,
+      activeLinked,
+      activeOfflineLinked,
+      connected,
+      linked,
+      offlineLinked,
+      unbound,
+      inactive,
+    };
   }
 
   function openLightbox(src, caption) {
@@ -185,9 +208,9 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
     const counts = targetCounts();
     const grid = el('div', 'dash-kpi-grid ops-kpi-grid');
     const items = [
-      { label: '平台用户', value: counts.total, sub: '注册与游客总计', tone: 'neutral' },
-      { label: '微信在线', value: counts.connected, badge: '立即送达', sub: '发出后秒级直达微信窗口', tone: counts.connected ? 'green' : 'neutral' },
-      { label: '已绑定微信', value: counts.linked, sub: counts.offlineLinked ? `含 ${counts.offlineLinked} 人离线（重连后送达）` : `${counts.unbound} 人暂未绑定微信`, tone: counts.linked ? 'green' : 'neutral' },
+      { label: '平台用户', value: counts.total, sub: `含 ${counts.inactive} 人近 24h 非活跃`, tone: 'neutral' },
+      { label: '24h 活跃用户', value: counts.active, badge: '仅限发送', sub: `${counts.activeLinked} 人已绑微信（${counts.activeConnected} 人在线）`, tone: counts.active ? 'green' : 'neutral' },
+      { label: '微信在线', value: counts.connected, badge: '立即送达', sub: `活跃在线 ${counts.activeConnected} 人 · 已绑定共 ${counts.linked} 人`, tone: counts.activeConnected ? 'green' : 'neutral' },
       { label: '站内信记录', value: notices.length, sub: '支持图文与单发 / 群发追踪', tone: 'neutral' },
     ];
     for (const item of items) {
@@ -248,18 +271,18 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
     const card = el('section', 'dash-card ops-composer-card');
 
     const head = el('div', 'dash-card-head');
-    head.append(el('h3', '', '发送微信站内信'), el('span', 'dash-muted', '直达微信窗口 · 优先于免打扰 · 零模型消耗'));
+    head.append(el('h3', '', '发送微信站内信'), el('span', 'dash-muted', '仅限近 24h 活跃用户 · 直达微信窗口 · 优先于免打扰 · 零模型消耗'));
     card.append(head);
 
     const form = el('form', 'ops-form');
 
     // Step 1: Target scope
     const scopeRow = el('div', 'ops-field');
-    scopeRow.append(el('span', 'ops-label', '1. 选择发送对象'));
+    scopeRow.append(el('span', 'ops-label', '1. 选择发送对象（仅限近 24 小时发过消息的活跃用户）'));
     const scopeTabs = el('div', 'ops-scope-tabs');
     for (const [value, label, badge] of [
-      ['user', '单个用户', '精准触达'],
-      ['all', '全部用户', `${draft.onlyConnected ? counts.connected : counts.linked} 人可达`],
+      ['user', '单个活跃用户', '精准触达'],
+      ['all', '全部活跃用户', `${draft.onlyConnected ? counts.activeConnected : counts.activeLinked} 人可达`],
     ]) {
       const btn = el('button', `ops-scope-card${draft.scope === value ? ' active' : ''}`);
       btn.type = 'button';
@@ -286,8 +309,8 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
         const u = users.find(item => item.id === draft.targetUserId);
         parts.push(u ? `收件人：${u.username}` : '未选择用户');
       } else {
-        const reach = draft.onlyConnected ? counts.connected : counts.linked;
-        parts.push(`群发 ${reach} 位用户`);
+        const reach = draft.onlyConnected ? counts.activeConnected : counts.activeLinked;
+        parts.push(`群发 ${reach} 位活跃用户`);
       }
       const hasText = Boolean(formatPreviewText(draft.title, draft.content));
       if (hasText && draft.images.length) parts.push(`图文（${draft.images.length} 图）`);
@@ -306,7 +329,7 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
       search.disabled = sending;
 
       const filterPills = el('div', 'ops-mini-pills');
-      for (const [val, text] of [['all', '全部'], ['connected', '在线'], ['linked', '已绑定']]) {
+      for (const [val, text] of [['active', '24h活跃'], ['all', '全部'], ['connected', '在线'], ['linked', '已绑定']]) {
         const b = el('button', `ops-mini-pill${userPickerFilter === val ? ' active' : ''}`, text);
         b.type = 'button';
         b.onclick = () => {
@@ -324,17 +347,20 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
       function updateSelectedHint() {
         const u = users.find(item => item.id === draft.targetUserId);
         if (!u) {
-          selectedHint.textContent = '请从上方列表选择一位用户';
+          selectedHint.textContent = '请从上方列表选择一位近 24 小时活跃用户';
           selectedHint.className = 'ops-hint is-warn';
-        } else if (u.wechat?.connected) {
-          selectedHint.textContent = `已选「${u.username}」· 微信在线，发出后立即送达`;
-          selectedHint.className = 'ops-hint is-ok';
-        } else if (u.wechat?.linked) {
-          selectedHint.textContent = `已选「${u.username}」· 微信已绑定但当前离线，将排队待重连送达`;
-          selectedHint.className = 'ops-hint';
-        } else {
+        } else if (!u.wechat?.linked) {
           selectedHint.textContent = `已选「${u.username}」· 尚未绑定微信，暂不可发送`;
           selectedHint.className = 'ops-hint is-warn';
+        } else if (!u.active24h) {
+          selectedHint.textContent = `已选「${u.username}」· 近 24 小时未发过消息（非活跃用户），运营平台不可发送`;
+          selectedHint.className = 'ops-hint is-warn';
+        } else if (u.wechat?.connected) {
+          selectedHint.textContent = `已选「${u.username}」· 近 24h 活跃且微信在线，发出后立即送达`;
+          selectedHint.className = 'ops-hint is-ok';
+        } else {
+          selectedHint.textContent = `已选「${u.username}」· 近 24h 活跃，微信当前离线，将排队待重连送达`;
+          selectedHint.className = 'ops-hint';
         }
         updateFooterSummary();
       }
@@ -343,19 +369,21 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
         const q = draft.userQuery.trim().toLocaleLowerCase();
         const filtered = sortedUsers().filter(u => {
           if (q && !u.username.toLocaleLowerCase().includes(q)) return false;
+          if (userPickerFilter === 'active' && !u.active24h) return false;
           if (userPickerFilter === 'connected' && !u.wechat?.connected) return false;
           if (userPickerFilter === 'linked' && !u.wechat?.linked) return false;
           return true;
         });
         userListEl.replaceChildren();
         if (!filtered.length) {
-          userListEl.append(el('p', 'ops-user-empty', '没有匹配的用户'));
+          userListEl.append(el('p', 'ops-user-empty', userPickerFilter === 'active' ? '当前没有近 24 小时活跃用户' : '没有匹配的用户'));
           updateSelectedHint();
           return;
         }
         for (const u of filtered) {
           const isSelected = u.id === draft.targetUserId;
-          const row = el('button', `ops-user-option${isSelected ? ' selected' : ''}${!u.wechat?.linked ? ' is-unbound' : ''}`);
+          const eligible = Boolean(u.active24h && u.wechat?.linked);
+          const row = el('button', `ops-user-option${isSelected ? ' selected' : ''}${!eligible ? ' is-unbound' : ''}`);
           row.type = 'button';
           row.disabled = sending;
           row.dataset.id = u.id;
@@ -370,7 +398,10 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
           const statusCls = u.wechat?.connected ? 'tone-green' : u.wechat?.linked ? 'tone-amber' : 'tone-neutral';
           const statusTxt = u.wechat?.connected ? '微信在线' : u.wechat?.linked ? '离线已绑定' : '未绑定微信';
           const right = el('span', 'ops-user-right');
-          right.append(el('span', `dash-tag ${statusCls}`, statusTxt));
+          right.append(
+            el('span', `dash-tag ${u.active24h ? 'tone-green' : 'tone-neutral'}`, u.active24h ? '24h活跃' : '非活跃'),
+            el('span', `dash-tag ${statusCls}`, statusTxt)
+          );
           if (isSelected) right.append(el('span', 'ops-check-mark', '✓'));
 
           row.append(avatar, info, right);
@@ -397,31 +428,32 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
     } else {
       const allBox = el('div', 'ops-broadcast-box');
       const total = Math.max(1, counts.total);
+      const skippedCount = Math.max(0, counts.total - (draft.onlyConnected ? counts.activeConnected : counts.activeLinked));
       const bar = el('div', 'ops-reach-bar');
-      if (counts.connected) {
+      if (counts.activeConnected) {
         const seg = el('span', 'ops-reach-seg is-online');
-        seg.style.width = `${(counts.connected / total) * 100}%`;
-        seg.title = `在线 ${counts.connected} 人`;
+        seg.style.width = `${(counts.activeConnected / total) * 100}%`;
+        seg.title = `24h 活跃且在线 ${counts.activeConnected} 人`;
         bar.append(seg);
       }
-      if (counts.offlineLinked) {
+      if (counts.activeOfflineLinked) {
         const seg = el('span', `ops-reach-seg is-offline${draft.onlyConnected ? ' is-muted' : ''}`);
-        seg.style.width = `${(counts.offlineLinked / total) * 100}%`;
-        seg.title = `离线已绑定 ${counts.offlineLinked} 人`;
+        seg.style.width = `${(counts.activeOfflineLinked / total) * 100}%`;
+        seg.title = `24h 活跃离线已绑定 ${counts.activeOfflineLinked} 人`;
         bar.append(seg);
       }
-      if (counts.unbound) {
+      if (skippedCount) {
         const seg = el('span', 'ops-reach-seg is-unbound');
-        seg.style.width = `${(counts.unbound / total) * 100}%`;
-        seg.title = `未绑定 ${counts.unbound} 人`;
+        seg.style.width = `${(skippedCount / total) * 100}%`;
+        seg.title = `非活跃或未绑定 ${skippedCount} 人`;
         bar.append(seg);
       }
 
       const legend = el('div', 'ops-reach-legend');
       legend.append(
-        el('span', 'ops-legend-item is-online', `在线直达 ${counts.connected}`),
-        el('span', 'ops-legend-item is-offline', `离线排队 ${draft.onlyConnected ? 0 : counts.offlineLinked}`),
-        el('span', 'ops-legend-item is-unbound', `自动跳过 ${draft.onlyConnected ? counts.offlineLinked + counts.unbound : counts.unbound}`)
+        el('span', 'ops-legend-item is-online', `活跃在线直达 ${counts.activeConnected}`),
+        el('span', 'ops-legend-item is-offline', `活跃离线排队 ${draft.onlyConnected ? 0 : counts.activeOfflineLinked}`),
+        el('span', 'ops-legend-item is-unbound', `自动跳过（非活跃/未绑定） ${skippedCount}`)
       );
 
       const checkLabel = el('label', 'check-label ops-online-toggle');
@@ -436,7 +468,7 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
         resetRequestId();
         render();
       };
-      checkLabel.append(check, document.createTextNode('仅发送给当前微信在线的用户（不给离线用户入队）'));
+      checkLabel.append(check, document.createTextNode('仅发送给当前微信在线的 24h 活跃用户（不给离线活跃用户入队）'));
 
       allBox.append(bar, legend, checkLabel);
       form.append(allBox);
@@ -576,7 +608,7 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
     const submitBtn = el(
       'button',
       'primary',
-      sending ? '正在发送…' : draft.scope === 'all' ? '群发给目标用户' : '发送微信站内信'
+      sending ? '正在发送…' : draft.scope === 'all' ? '群发给活跃用户' : '发送微信站内信'
     );
     submitBtn.id = 'ops-send-submit';
     submitBtn.type = 'submit';
@@ -597,22 +629,37 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
         errEl.hidden = false;
         return;
       }
-      if (draft.scope === 'user' && !draft.targetUserId) {
-        draft.error = '请选择目标用户';
-        errEl.textContent = draft.error;
-        errEl.hidden = false;
-        return;
+      if (draft.scope === 'user') {
+        if (!draft.targetUserId) {
+          draft.error = '请选择目标用户';
+          errEl.textContent = draft.error;
+          errEl.hidden = false;
+          return;
+        }
+        const target = users.find(item => item.id === draft.targetUserId);
+        if (target && !target.wechat?.linked) {
+          draft.error = '该用户尚未绑定微信，暂不可发送';
+          errEl.textContent = draft.error;
+          errEl.hidden = false;
+          return;
+        }
+        if (target && !target.active24h) {
+          draft.error = '无法发送：近 24 小时未发过消息（非活跃用户）';
+          errEl.textContent = draft.error;
+          errEl.hidden = false;
+          return;
+        }
       }
       if (draft.scope === 'all') {
-        const reach = draft.onlyConnected ? counts.connected : counts.linked;
+        const reach = draft.onlyConnected ? counts.activeConnected : counts.activeLinked;
         if (!reach) {
-          draft.error = draft.onlyConnected ? '当前没有微信在线的目标用户' : '当前没有已绑定微信的目标用户';
+          draft.error = draft.onlyConnected ? '当前没有微信在线的近 24 小时活跃用户' : '当前没有已绑定微信的近 24 小时活跃用户';
           errEl.textContent = draft.error;
           errEl.hidden = false;
           return;
         }
         const mediaNote = imageIds.length ? `（含 ${imageIds.length} 张图片）` : '';
-        if (!confirm(`确定要向 ${reach} 位用户群发微信站内信${mediaNote}吗？发出后无法撤回。`)) return;
+        if (!confirm(`确定要向 ${reach} 位近 24 小时活跃用户群发微信站内信${mediaNote}吗？发出后无法撤回。`)) return;
       }
 
       sending = true;

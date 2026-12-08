@@ -10,7 +10,7 @@ import {submitMemoryCommand} from './memory-commands.js';
 import {submitModelCommand,assistantModel,savedAssistantModel} from './models.js';
 import {notificationPreferences,isQuiet,notificationKind,buildDigests,tickWindowReminders,windowReminderInvalid} from './notification-preferences.js';
 import {Organizer} from './organizer.js';
-import { Operations } from './ops.js';
+import { Operations, latestActivityAt, isActiveUser } from './ops.js';
 import { Webhooks } from './webhooks.js';
 import { Schedules } from './schedules.js';
 import { migrateSingleAssistant } from './single-assistant.js';
@@ -135,12 +135,15 @@ export class Engine extends EventEmitter {
   adminUsers(){
     const assistants=new Map(this.store.assistants().map(a=>[a.user_id,a]));
     const stats=new Map(this.store.conversationStats().map(s=>[s.assistant_id,s]));
+    const nowMs=Date.now();
     return this.store.users().map(u=>{
       const a=assistants.get(u.id),runtime=a&&this.runtimes.get(a.id),connection=runtime?.channel.snapshot();
       const linked=Boolean(connection?.account?.userId),connected=Boolean(a?.active&&linked&&connection.phase==='connected');
       const phase=connection?.phase==='connected'&&!connected?'offline':connection?.phase||'offline';
+      const lastUsedAt=stats.get(a?.id)?.lastUsedAt||null;
+      const active24h=isActiveUser(latestActivityAt(lastUsedAt,connection?.replyBudget?.lastInboundAt),nowMs);
       return {...u,assistantId:a?.id||null,assistantName:a?.name||null,
-        messageCount:stats.get(a?.id)?.messageCount||0,lastUsedAt:stats.get(a?.id)?.lastUsedAt||null,
+        messageCount:stats.get(a?.id)?.messageCount||0,lastUsedAt,active24h,
         running:Boolean(runtime?.active),wechat:{phase,connected,linked}};
     });
   }

@@ -52,9 +52,21 @@ test('运营平台站内信权限隔离、参数校验、单发幂等与免打�
     assert.equal(unboundRes.status, 409);
     assert.match(unboundRes.data.error, /未绑定微信/);
 
-    // Pair Alice and enable quiet hours covering current time; admin notice must bypass quiet hours
+    // Pair Alice, verify inactive user (never messaged or >24h ago) is rejected with 409
     const rAlice = f.app.engine.runtimes.get(aid);
     await rAlice.channel.pair({ id: 'bot-alice', userId: 'wx-alice' });
+    const neverActiveRes = await admin.request('/api/admin/notices', { scope: 'user', targetUserId: aliceUser.id, content: '未发言测试' });
+    assert.equal(neverActiveRes.status, 409);
+    assert.match(neverActiveRes.data.error, /近 24 小时未发过消息/);
+
+    const oldMsg = f.app.store.addMessage(aid, { role: 'user', text: '25小时前的消息', source: 'wechat' });
+    f.app.store.db.prepare('UPDATE messages SET created_at=? WHERE id=?').run(new Date(Date.now() - 25 * 3600 * 1000).toISOString(), oldMsg.id);
+    const staleActiveRes = await admin.request('/api/admin/notices', { scope: 'user', targetUserId: aliceUser.id, content: '超过24h测试' });
+    assert.equal(staleActiveRes.status, 409);
+    assert.match(staleActiveRes.data.error, /近 24 小时未发过消息/);
+
+    // Alice sends a recent message within 24h -> now active and eligible; enable quiet hours covering current time
+    f.app.store.addMessage(aid, { role: 'user', text: '你好', source: 'wechat' });
     const minutes = (Math.floor(Date.now() / 60000) + 480) % 1440;
     const hhmm = n => `${Math.floor(((n + 1440) % 1440) / 60)}`.padStart(2, '0') + ':' + `${(n + 1440) % 60}`.padStart(2, '0');
     updateNotifications(f.app.store, aid, { quiet: { start: hhmm(minutes - 60), end: hhmm(minutes + 60) }, finalOnly: true, digestMinutes: 30 });
@@ -79,10 +91,10 @@ test('运营平台站内信权限隔离、参数校验、单发幂等与免打�
 
     // Stored in Alice's messages as system/notice, not in Bob's
     const aliceMsgs = f.app.store.messages(aid);
-    assert.equal(aliceMsgs.length, 1);
-    assert.equal(aliceMsgs[0].role, 'system');
-    assert.equal(aliceMsgs[0].kind, 'notice');
-    assert.equal(aliceMsgs[0].source, 'admin-notice');
+    const noticeMsg = aliceMsgs.find(m => m.source === 'admin-notice');
+    assert.ok(noticeMsg);
+    assert.equal(noticeMsg.role, 'system');
+    assert.equal(noticeMsg.kind, 'notice');
     assert.equal(f.app.store.messages(bid).length, 0);
 
     // Idempotent retry with same requestId
@@ -124,7 +136,7 @@ test('运营平台站内信权限隔离、参数校验、单发幂等与免打�
   }
 });
 
-test('运营平台全量站内信：在线直达、离线排队重连送达、未绑定跳过、支持仅在线过滤与跨重启保留', async () => {
+test('运营平台全量站内信：仅向近24h活跃用户发送，在线直达、离线排队重连送达、非活跃与未绑定跳过、支持仅在线过滤与跨重启保留', async () => {
   const f = await fixture();
   try {
     const alice = await register(f, 'alice');
@@ -133,20 +145,35 @@ test('运营平台全量站内信：在线直达、离线排队重连送达、�
     const bid = await create(bob, 'Bob助手');
     const charlie = await register(f, 'charlie');
     await create(charlie, 'Charlie助手');
+    const dave = await register(f, 'dave');
+    const did = await create(dave, 'Dave助手');
     const admin = f.client();
     assert.equal((await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' })).status, 200);
 
     // Before anyone binds WeChat: broadcast returns 409
     assert.equal((await admin.request('/api/admin/notices', { scope: 'all', content: '全员通知' })).status, 409);
 
-    // Alice online, Bob bound then paused/offline, Charlie unbound, admin unbound
+    // Alice online, Bob bound then paused/offline, Dave online but inactive (>24h), Charlie unbound, admin unbound
     const rAlice = f.app.engine.runtimes.get(aid);
     const rBob = f.app.engine.runtimes.get(bid);
+    const rDave = f.app.engine.runtimes.get(did);
     await rAlice.channel.pair({ id: 'bot-a', userId: 'wx-a' });
     await rBob.channel.pair({ id: 'bot-b', userId: 'wx-b' });
+    await rDave.channel.pair({ id: 'bot-d', userId: 'wx-d' });
     await rBob.channel.stop();
 
-    // 1. Broadcast to all bound users (default onlyConnected=false)
+    // Bound users exist, but none active within 24h -> 409
+    const staleDave = f.app.store.addMessage(did, { role: 'user', text: '旧消息', source: 'wechat' });
+    f.app.store.db.prepare('UPDATE messages SET created_at=? WHERE id=?').run(new Date(Date.now() - 26 * 3600 * 1000).toISOString(), staleDave.id);
+    const noActiveRes = await admin.request('/api/admin/notices', { scope: 'all', content: '无人活跃测试' });
+    assert.equal(noActiveRes.status, 409);
+    assert.match(noActiveRes.data.error, /近 24 小时活跃用户/);
+
+    // Mark Alice & Bob active within 24h
+    f.app.store.addMessage(aid, { role: 'user', text: 'alice active', source: 'wechat' });
+    f.app.store.addMessage(bid, { role: 'user', text: 'bob active', source: 'web' });
+
+    // 1. Broadcast to all active bound users (default onlyConnected=false)
     const allRes = await admin.request('/api/admin/notices', {
       requestId: randomUUID(),
       scope: 'all',
@@ -157,15 +184,17 @@ test('运营平台全量站内信：在线直达、离线排队重连送达、�
     await until(() => !rAlice.delivering && f.fake.sent.length === 1);
     assert.equal(f.fake.sent[0].binding.userId, 'wx-a');
 
-    // Check live stats: Alice sent, Bob pending, Charlie & admin skipped
+    // Check live stats: Alice sent, Bob pending, Dave (inactive), Charlie & admin skipped
     let detail = (await admin.request(`/api/admin/notices/${allRes.data.notice.id}`)).data.notice;
-    assert.equal(detail.stats.total, 4);
+    assert.equal(detail.stats.total, 5);
     assert.equal(detail.stats.queued, 2);
     assert.equal(detail.stats.sent, 1);
     assert.equal(detail.stats.pending, 1);
-    assert.equal(detail.stats.skipped, 2);
+    assert.equal(detail.stats.skipped, 3);
     assert.equal(detail.recipients.find(r => r.username === 'alice').status, 'sent');
     assert.equal(detail.recipients.find(r => r.username === 'bob').status, 'pending');
+    assert.equal(detail.recipients.find(r => r.username === 'dave').status, 'skipped');
+    assert.equal(detail.recipients.find(r => r.username === 'dave').reason, '近 24 小时未发过消息（非活跃用户）');
     assert.equal(detail.recipients.find(r => r.username === 'charlie').status, 'skipped');
     assert.equal(detail.recipients.find(r => r.username === 'charlie').reason, '未绑定微信');
 
@@ -192,8 +221,9 @@ test('运营平台全量站内信：在线直达、离线排队重连送达、�
 
     const onlineDetail = (await admin.request(`/api/admin/notices/${onlineOnlyRes.data.notice.id}`)).data.notice;
     assert.equal(onlineDetail.stats.sent, 1);
-    assert.equal(onlineDetail.stats.skipped, 3);
+    assert.equal(onlineDetail.stats.skipped, 4);
     assert.equal(onlineDetail.recipients.find(r => r.username === 'bob').reason, '当前微信未在线');
+    assert.equal(onlineDetail.recipients.find(r => r.username === 'dave').reason, '近 24 小时未发过消息（非活跃用户）');
 
     // 3. Survives restart & audit logged
     await f.restart();
@@ -224,6 +254,7 @@ test('运营平台站内信支持图片上传、图文同发、纯图发送、�
 
     const rAlice = f.app.engine.runtimes.get(aid);
     await rAlice.channel.pair({ id: 'bot-a', userId: 'wx-a' });
+    f.app.store.addMessage(aid, { role: 'user', text: 'active for image notice', source: 'wechat' });
     const aliceUser = f.app.store.userByName('alice');
 
     const upload = (client, name, body, contentType = 'image/png') => fetch(

@@ -324,6 +324,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
         tokens7d: Number(tu?.last7dTokens) || 0,
         tokensTotal: Number(tu?.totalTokens) || 0,
         lastUsedAt: u.lastUsedAt,
+        active24h: Boolean(u.active24h),
       };
     });
 
@@ -448,6 +449,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
       emailBound,
       newToday,
       new7d,
+      active24h: adminUsers.filter(u => u.active24h).length,
       dau,
       wau,
       mau,
