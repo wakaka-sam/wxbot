@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { syncAgyAuth } from '../../src/platform/adapters/agy-auth.js';
-import { AgyClient } from '../../src/agy-client.js';
+import { AgyClient, parseUpstreamWarning } from '../../src/agy-client.js';
 import { AgyHarness } from '../../src/platform/adapters/agy.js';
 import { PlatformStore } from '../../src/platform/store.js';
 import { Engine } from '../../src/platform/engine.js';
@@ -223,5 +223,112 @@ test('Engine 从 codex 切到 agy 时忽略旧 thread_id、注入近期对话历
     await engine.close();
     store.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('AgyClient 捕获上游 ⚠ 404/5xx 告警：静默拦截、按是否跑过工具自动重试一次，失败转友好中文提示且不误伤正常 ⚠ 回复', async () => {
+  assert.deepEqual(
+    parseUpstreamWarning('\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n'),
+    { status: 'NOT_FOUND', code: 404, detail: 'Requested entity was not found.' }
+  );
+  assert.equal(parseUpstreamWarning('⚠ UNAVAILABLE (code 503): Service unavailable')?.code, 503);
+  assert.equal(parseUpstreamWarning('⚠ (HTTP 502): Bad Gateway')?.code, 502);
+  assert.equal(parseUpstreamWarning('⚠ 注意：第 404 页有错别字'), null);
+  assert.equal(parseUpstreamWarning('⚠ WARNING: 请先备份再操作'), null);
+
+  const warningAcpScript = `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+const counts = {};
+const seenPrompts = [];
+rl.on("line", line => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === "initialize") return send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+  if (m.method === "session/new") return send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-warn" } });
+  if (m.method === "session/prompt") {
+    const sid = m.params.sessionId;
+    const text = m.params.prompt[0]?.text || "";
+    seenPrompts.push(text);
+    if (text.includes("RETRY_PLAIN_404")) {
+      counts.plain = (counts.plain || 0) + 1;
+      if (counts.plain === 1) {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\\n⚠ NOT_FOUND (code 404): Requested entity was not found.\\n" } } } });
+        return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+      }
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "重试后成功返回" } } } });
+      return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
+    if (text.includes("RETRY_AFTER_TOOL_404")) {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "t1", kind: "execute" } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed", rawOutput: { output: "ok" } } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\\n⚠ NOT_FOUND " } } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "(code 404): Requested entity was not found.\\n" } } } });
+      return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
+    if (text.includes("请直接基于当前会话中已完成的步骤和工具输出继续完成本轮回复")) {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "基于已有工具结果续写完成" } } } });
+      return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
+    if (text.includes("ALWAYS_503")) {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "⚠ UNAVAILABLE (code 503): Service unavailable" } } } });
+      return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
+    if (text.includes("NORMAL_WARN_PREFIX")) {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "⚠ WARNING: 请先备份数据" } } } });
+      return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
+    if (text.includes("INTERRUPT_BACKOFF")) {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "⚠ INTERNAL (code 500): Internal error" } } } });
+      return send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+`;
+  const client = new AgyClient({
+    command: process.execPath,
+    args: ['-e', warningAcpScript],
+    upstreamMaxRetries: 1,
+    upstreamRetryDelayMs: 20,
+  });
+  try {
+    await client.initialize();
+    const s = await client.newSession({ cwd: '/workspace' });
+
+    // 1. Plain 404 before any tool call -> retries original prompt and succeeds cleanly without leaking raw warning
+    const ev1 = [];
+    const r1 = await client.run({ sessionId: s.sessionId, prompt: [{ type: 'text', text: 'RETRY_PLAIN_404' }], onEvent: e => ev1.push(e) });
+    assert.equal(r1.text, '重试后成功返回');
+    assert.ok(!JSON.stringify(ev1).includes('NOT_FOUND'));
+
+    // 2. 404 after tool call -> sends safe continuation prompt (not re-running tool) and succeeds
+    const ev2 = [];
+    const r2 = await client.run({ sessionId: s.sessionId, prompt: [{ type: 'text', text: 'RETRY_AFTER_TOOL_404' }], onEvent: e => ev2.push(e) });
+    assert.equal(r2.text, '基于已有工具结果续写完成');
+    assert.ok(!JSON.stringify(ev2).includes('NOT_FOUND'));
+
+    // 3. Persistent 503 after retry -> rejects with friendly Chinese error, zero raw English leaked
+    const ev3 = [];
+    await assert.rejects(
+      client.run({ sessionId: s.sessionId, prompt: [{ type: 'text', text: 'ALWAYS_503' }], onEvent: e => ev3.push(e) }),
+      err => err.code === 'upstream_error' && err.httpStatus === 503 && err.message.includes('模型服务临时异常（HTTP 503）') && err.message.includes('自动重试后仍未恢复')
+    );
+    assert.ok(!JSON.stringify(ev3).includes('UNAVAILABLE'));
+
+    // 4. Normal reply starting with ⚠ is preserved intact
+    const ev4 = [];
+    const r4 = await client.run({ sessionId: s.sessionId, prompt: [{ type: 'text', text: 'NORMAL_WARN_PREFIX' }], onEvent: e => ev4.push(e) });
+    assert.equal(r4.text, '⚠ WARNING: 请先备份数据');
+    assert.ok(ev4.some(e => e.type === 'message' && e.text === '⚠ WARNING: 请先备份数据'));
+
+    // 5. Interrupt during retry backoff cancels cleanly
+    client.upstreamRetryDelayMs = 5000;
+    const p5 = client.run({ sessionId: s.sessionId, prompt: [{ type: 'text', text: 'INTERRUPT_BACKOFF' }] });
+    await delay(50);
+    await client.interrupt();
+    await assert.rejects(p5, err => err.code === 'interrupted');
+  } finally {
+    await client.close();
   }
 });

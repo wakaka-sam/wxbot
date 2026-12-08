@@ -12,6 +12,55 @@ const ACTIVITY_LABELS = {
   other: '正在调用工具…',
 };
 
+const UPSTREAM_WARNING_RE = /^⚠\s*(?:([A-Z][A-Z0-9_]*)\s*)?\((?:code|status|http)\s+(404|5\d\d)\)\s*(?::\s*(.+))?$/is;
+const UPSTREAM_WARNING_PREFIX_RE = /^⚠(?:\s*(?:[A-Z][A-Z0-9_]*(?:\s*\([^)]*\)?)?|\([^)]*\)?))?(?:\s*:\s*.*)?\s*$/is;
+const UPSTREAM_WARNING_MAX_LEN = 500;
+
+export function parseUpstreamWarning(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed || trimmed.length > UPSTREAM_WARNING_MAX_LEN) return null;
+  const match = UPSTREAM_WARNING_RE.exec(trimmed);
+  if (!match) return null;
+  return {
+    status: (match[1] || '').toUpperCase(),
+    code: Number(match[2]),
+    detail: (match[3] || '').trim(),
+  };
+}
+
+function couldBeUpstreamWarning(text) {
+  const trimmedStart = String(text || '').trimStart();
+  if (!trimmedStart) return true;
+  if (trimmedStart.length > UPSTREAM_WARNING_MAX_LEN || trimmedStart.includes('\n\n')) return false;
+  if (!trimmedStart.startsWith('⚠')) return false;
+  return UPSTREAM_WARNING_PREFIX_RE.test(trimmedStart);
+}
+
+function mergeUsage(prev, next) {
+  if (!prev) return next;
+  if (!next) return prev;
+  const merged = { ...prev, ...next };
+  for (const key of Object.keys(next)) {
+    if (typeof prev[key] === 'number' && typeof next[key] === 'number') {
+      merged[key] = prev[key] + next[key];
+    }
+  }
+  return merged;
+}
+
+function buildRetryPrompt(originalPrompt, hadTools, code) {
+  if (!hadTools) return originalPrompt;
+  return [{
+    type: 'text',
+    text: `上一步模型服务返回临时错误（HTTP ${code}）导致中断。请直接基于当前会话中已完成的步骤和工具输出继续完成本轮回复；不要重复执行已经成功的写操作或发送操作。`,
+  }];
+}
+
+function formatUpstreamError(warning, retried) {
+  const suffix = retried ? '，自动重试后仍未恢复，请稍后再试。' : '，请稍后再试。';
+  return `模型服务临时异常（HTTP ${warning.code}）${suffix}`;
+}
+
 function toolFailed(update) {
   if (update.status === 'failed' || update.status === 'error') return true;
   const raw = update.rawOutput;
@@ -24,7 +73,7 @@ function toolFailed(update) {
 }
 
 export class AgyClient {
-  constructor({ command = 'agy', args = [], cwd, env, requestTimeout = 30000, turnTimeout = 20 * 60 * 1000, stallTimeout = 0, maxToolFailures = 0 } = {}) {
+  constructor({ command = 'agy', args = [], cwd, env, requestTimeout = 30000, turnTimeout = 20 * 60 * 1000, stallTimeout = 0, maxToolFailures = 0, upstreamMaxRetries = 1, upstreamRetryDelayMs = 1500 } = {}) {
     this.nextId = 1;
     this.pending = new Map();
     this.active = null;
@@ -33,6 +82,8 @@ export class AgyClient {
     this.turnTimeout = turnTimeout;
     this.stallTimeout = stallTimeout;
     this.maxToolFailures = maxToolFailures;
+    this.upstreamMaxRetries = upstreamMaxRetries;
+    this.upstreamRetryDelayMs = upstreamRetryDelayMs;
     const finalArgs = args.length ? args : ['acp', '--stdio', '--dangerously-skip-permissions', '--disable-telemetry'];
     this.child = spawn(command, finalArgs, {
       cwd,
@@ -126,6 +177,13 @@ export class AgyClient {
     if (phase) item.phase = phase;
     active.currentItem = null;
     if (!item.text) return;
+    if (item.buffered) {
+      item.buffered = false;
+      if (parseUpstreamWarning(item.text)) {
+        item.suppressedWarning = true;
+        return;
+      }
+    }
     active.onEvent?.({ type: 'message', itemId: item.id, text: item.text, phase: item.phase });
   }
 
@@ -158,16 +216,31 @@ export class AgyClient {
       const delta = u.content?.type === 'text' ? (u.content.text || '') : '';
       if (!delta) return;
       if (!active.currentItem) {
-        const item = { id: `msg-${active.turnId}-${++active.itemSeq}`, text: '', phase: undefined, completed: false };
+        const item = {
+          id: `msg-${active.turnId}-${++active.itemSeq}`,
+          text: '',
+          phase: undefined,
+          completed: false,
+          buffered: couldBeUpstreamWarning(delta),
+        };
         active.currentItem = item;
         active.items.push(item);
       }
-      active.currentItem.text += delta;
-      active.onEvent?.({ type: 'delta', itemId: active.currentItem.id, delta, phase: active.currentItem.phase });
-      active.onProgress?.({ draft: active.currentItem.text.slice(-20000), activity: 'Agy 正在回复…', turnId: active.turnId });
+      const item = active.currentItem;
+      item.text += delta;
+      if (item.buffered) {
+        if (couldBeUpstreamWarning(item.text)) return;
+        item.buffered = false;
+        active.onEvent?.({ type: 'delta', itemId: item.id, delta: item.text, phase: item.phase });
+        active.onProgress?.({ draft: item.text.slice(-20000), activity: 'Agy 正在回复…', turnId: active.turnId });
+        return;
+      }
+      active.onEvent?.({ type: 'delta', itemId: item.id, delta, phase: item.phase });
+      active.onProgress?.({ draft: item.text.slice(-20000), activity: 'Agy 正在回复…', turnId: active.turnId });
       return;
     }
     if (kind === 'tool_call') {
+      active.toolCallsCount++;
       if (u.toolCallId) active.inFlightTools.add(u.toolCallId);
       this.flushCurrentItem(active, 'commentary');
       const activity = ACTIVITY_LABELS[u.kind] || ACTIVITY_LABELS.other;
@@ -193,6 +266,8 @@ export class AgyClient {
     if (this.active) throw new Error('当前 Agy 轮次尚未结束');
     let timer, watchdog;
     const turnId = randomUUID();
+    const maxRetries = this.upstreamMaxRetries ?? 1;
+    const retryDelayMs = this.upstreamRetryDelayMs ?? 1500;
     let resolveDone, rejectDone;
     const done = new Promise((resolve, reject) => { resolveDone = resolve; rejectDone = reject; });
     done.catch(() => {});
@@ -204,13 +279,16 @@ export class AgyClient {
       currentItem: null,
       settledTools: new Set(),
       inFlightTools: new Set(),
+      toolCallsCount: 0,
       onProgress,
       onEvent,
       lastActivity: Date.now(),
       toolFailures: 0,
+      retryTimer: null,
+      interrupted: false,
       settled: false,
-      resolve: value => { if (active.settled) return; active.settled = true; resolveDone(value); },
-      reject: error => { if (active.settled) return; active.settled = true; rejectDone(error); },
+      resolve: value => { if (active.settled) return; active.settled = true; if (active.retryTimer) { clearTimeout(active.retryTimer); active.retryTimer = null; } resolveDone(value); },
+      reject: error => { if (active.settled) return; active.settled = true; if (active.retryTimer) { clearTimeout(active.retryTimer); active.retryTimer = null; } rejectDone(error); },
     };
     this.active = active;
     timer = setTimeout(() => this.abortTurn(new Error('本轮达到执行时限，已停止；请检查执行结果后重试，避免重复操作')), this.turnTimeout);
@@ -225,25 +303,74 @@ export class AgyClient {
         }
       }, Math.min(1000, this.stallTimeout));
     }
+    let totalUsage = null;
+    const runAttempt = (attemptPrompt, attempt) => {
+      if (active.settled) return;
+      if (active.interrupted) {
+        active.reject(Object.assign(new Error('Agy 本轮已停止'), { code: 'interrupted', usage: totalUsage || undefined }));
+        return;
+      }
+      const attemptStartIdx = active.items.length;
+      const attemptToolsBefore = active.toolCallsCount + active.settledTools.size;
+      const rpc = this.request('session/prompt', { sessionId, prompt: attemptPrompt }, { timeout: 0 });
+      rpc.then(result => {
+        if (active.settled) return;
+        totalUsage = mergeUsage(totalUsage, result?.usage);
+        if (result?.stopReason === 'cancelled') {
+          this.flushCurrentItem(active, 'final_answer');
+          active.reject(Object.assign(new Error('Agy 本轮已停止'), { code: 'interrupted', usage: totalUsage || undefined }));
+          return;
+        }
+        const warning = active.currentItem && parseUpstreamWarning(active.currentItem.text);
+        if (warning) {
+          const warnItem = active.currentItem;
+          active.currentItem = null;
+          warnItem.completed = true;
+          warnItem.suppressedWarning = true;
+          const idx = active.items.indexOf(warnItem);
+          if (idx >= 0) active.items.splice(idx, 1);
+          const attemptHadTools = (active.toolCallsCount + active.settledTools.size) > attemptToolsBefore;
+          if (attempt < maxRetries && !active.interrupted && !this.dead) {
+            active.lastActivity = Date.now();
+            active.onProgress?.({ activity: `模型服务临时异常（HTTP ${warning.code}），正在自动重试…`, turnId });
+            const nextPrompt = buildRetryPrompt(prompt, attemptHadTools || attempt > 0, warning.code);
+            if (retryDelayMs > 0) {
+              active.retryTimer = setTimeout(() => {
+                active.retryTimer = null;
+                if (active.settled) return;
+                active.lastActivity = Date.now();
+                runAttempt(nextPrompt, attempt + 1);
+              }, retryDelayMs);
+            } else {
+              runAttempt(nextPrompt, attempt + 1);
+            }
+            return;
+          }
+          active.reject(Object.assign(
+            new Error(formatUpstreamError(warning, attempt > 0)),
+            { code: 'upstream_error', httpStatus: warning.code, upstreamStatus: warning.status, usage: totalUsage || undefined }
+          ));
+          return;
+        }
+        this.flushCurrentItem(active, 'final_answer');
+        const attemptItems = active.items.slice(attemptStartIdx).filter(i => !i.suppressedWarning);
+        const finals = attemptItems.filter(i => i.phase === 'final_answer' && i.text);
+        const allFinals = active.items.filter(i => !i.suppressedWarning && i.phase === 'final_answer' && i.text);
+        const text = (finals.length ? finals.map(i => i.text).join('\n\n')
+          : allFinals.length ? allFinals.map(i => i.text).join('\n\n')
+          : active.items.filter(i => !i.suppressedWarning).at(-1)?.text || '').trim();
+        active.resolve({ text, turnId, usage: totalUsage || undefined });
+      }, error => active.reject(error));
+    };
     try {
       onEvent?.({ type: 'started', turnId });
       onProgress?.({ turnId, activity: 'Agy 正在处理…' });
-      const rpc = this.request('session/prompt', { sessionId, prompt }, { timeout: 0 });
-      rpc.then(result => {
-        if (active.settled) return;
-        this.flushCurrentItem(active, 'final_answer');
-        if (result?.stopReason === 'cancelled') {
-          active.reject(Object.assign(new Error('Agy 本轮已停止'), { code: 'interrupted', usage: result?.usage }));
-          return;
-        }
-        const finals = active.items.filter(i => i.phase === 'final_answer' && i.text);
-        const text = (finals.length ? finals.map(i => i.text).join('\n\n') : active.items.at(-1)?.text || '').trim();
-        active.resolve({ text, turnId, usage: result?.usage });
-      }, error => active.reject(error));
+      runAttempt(prompt, 0);
       return await done;
     } finally {
       clearTimeout(timer);
       clearInterval(watchdog);
+      if (active.retryTimer) { clearTimeout(active.retryTimer); active.retryTimer = null; }
       if (this.active === active) this.active = null;
     }
   }
@@ -251,13 +378,23 @@ export class AgyClient {
   abortTurn(error) {
     const active = this.active;
     if (!active) return;
+    active.interrupted = true;
     void this.interrupt().catch(() => {});
     active.reject(error);
   }
 
   async interrupt() {
-    if (this.active && !this.dead) {
-      this.notify('session/cancel', { sessionId: this.active.sessionId });
+    if (this.active) {
+      this.active.interrupted = true;
+      if (this.active.retryTimer) {
+        clearTimeout(this.active.retryTimer);
+        this.active.retryTimer = null;
+        this.active.reject(Object.assign(new Error('Agy 本轮已停止'), { code: 'interrupted' }));
+        return;
+      }
+      if (!this.dead) {
+        this.notify('session/cancel', { sessionId: this.active.sessionId });
+      }
     }
   }
 
