@@ -6,7 +6,14 @@ import { normalizeAttachments, readChannelAttachment } from '../attachments.js';
 import { describeMedia, saveMedia } from '../../media.js';
 import { validateSend } from '../../send-client.js';
 
-const inputMessage=m=>({id:m.id,text:m.text||((m.attachments||[]).length?'':'[空消息]'),attachments:normalizeAttachments(m.attachments)});
+function formatInputText(m) {
+  const quotes = Array.isArray(m.quotes) ? m.quotes.map(q => String(q || '').trim()).filter(Boolean) : [];
+  if (!quotes.length) return m.text || ((m.attachments || []).length ? '' : '[空消息]');
+  const body = String(m.text || '').trim();
+  const quoteBlock = quotes.map(q => `引用消息：\n${q}`).join('\n\n');
+  return body ? `${quoteBlock}\n\n${body}` : quoteBlock;
+}
+const inputMessage=m=>({id:m.id,text:formatInputText(m),attachments:normalizeAttachments(m.attachments)});
 
 // Channel contract: start/stop/login/verify/disconnect/send/snapshot/history/close.
 // Events: input {id,text}, paired, state. No harness or platform users here.

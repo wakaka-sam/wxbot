@@ -2,6 +2,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { formatQuoteEntry, sanitizeQuoteFileName } from './quote-index.js';
+
+const QUOTE_TEXT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const QUOTE_MEDIA_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const QUOTE_MAX_ENTRIES = 2048;
+const QUOTE_MAX_BYTES = 4 * 1024 * 1024;
+const QUOTE_MAX_ID_LEN = 256;
 
 export class Store {
   constructor(dir) {
@@ -19,7 +26,10 @@ export class Store {
         id TEXT PRIMARY KEY, hash TEXT NOT NULL, status TEXT NOT NULL, error TEXT);
       CREATE TABLE IF NOT EXISTS codex_jobs (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
-        scope TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL);`);
+        scope TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS quote_index (
+        id TEXT PRIMARY KEY, text TEXT NOT NULL, media TEXT NOT NULL,
+        stored_at INTEGER NOT NULL);`);
   }
   get(key) {
     const row = this.db.prepare('SELECT value FROM settings WHERE key=?').get(key);
@@ -142,6 +152,85 @@ export class Store {
   clear() {
     // Keep deduplication receipts so a replay cannot resurrect cleared messages.
     this.db.exec('DELETE FROM messages; DELETE FROM codex_jobs;');
+  }
+  putQuote(scope, serverId, { text = '', media = [] } = {}, now = Date.now()) {
+    const cleanScope = String(scope || '').trim();
+    const cleanId = String(serverId || '').trim();
+    if (!cleanScope || !cleanId) return;
+    const key = `${cleanScope}:${cleanId}`;
+    if (key.length > QUOTE_MAX_ID_LEN) return;
+    const cleanText = String(text || '').trim();
+    const cleanMedia = Array.isArray(media) ? media.slice(0, 20).map(md => ({
+      kind: String(md?.kind || '').trim(),
+      ...(sanitizeQuoteFileName(md?.name) ? { name: sanitizeQuoteFileName(md.name) } : {}),
+      ...(Number.isSafeInteger(md?.size) && md.size > 0 ? { size: md.size } : {}),
+    })).filter(md => md.kind) : [];
+    if (!cleanText && !cleanMedia.length) return;
+    const mediaJson = JSON.stringify(cleanMedia);
+    if (Buffer.byteLength(key) + Buffer.byteLength(cleanText) + Buffer.byteLength(mediaJson) > QUOTE_MAX_BYTES) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('INSERT OR REPLACE INTO quote_index (id, text, media, stored_at) VALUES (?, ?, ?, ?)')
+        .run(key, cleanText, mediaJson, Math.floor(now));
+      this.#pruneQuotesLocked(Math.floor(now));
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  lookupQuote(scope, serverId, now = Date.now()) {
+    const cleanScope = String(scope || '').trim();
+    const cleanId = String(serverId || '').trim();
+    if (!cleanScope || !cleanId) return '';
+    const key = `${cleanScope}:${cleanId}`;
+    this.pruneQuotes(now);
+    const row = this.db.prepare('SELECT text, media FROM quote_index WHERE id=?').get(key);
+    if (!row) return '';
+    let media = [];
+    try { media = JSON.parse(row.media); } catch { media = []; }
+    return formatQuoteEntry({ text: row.text, media });
+  }
+  pruneQuotes(now = Date.now()) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.#pruneQuotesLocked(Math.floor(now));
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  #pruneQuotesLocked(now) {
+    const rows = this.db.prepare('SELECT id, text, media, stored_at FROM quote_index ORDER BY stored_at ASC, id ASC').all();
+    const kept = [];
+    let totalBytes = 0;
+    for (const row of rows) {
+      const storedAt = row.stored_at > now ? now : row.stored_at;
+      const age = now - storedAt;
+      let text = row.text || '';
+      let media = [];
+      try { media = JSON.parse(row.media); } catch { media = []; }
+      let changed = storedAt !== row.stored_at;
+      if (text && age >= QUOTE_TEXT_TTL_MS) { text = ''; changed = true; }
+      if (media.length && age >= QUOTE_MEDIA_TTL_MS) { media = []; changed = true; }
+      if (!text && !media.length) {
+        this.db.prepare('DELETE FROM quote_index WHERE id=?').run(row.id);
+        continue;
+      }
+      const mediaJson = JSON.stringify(media);
+      if (changed) {
+        this.db.prepare('UPDATE quote_index SET text=?, media=?, stored_at=? WHERE id=?')
+          .run(text, mediaJson, storedAt, row.id);
+      }
+      const bytes = Buffer.byteLength(row.id) + Buffer.byteLength(text) + Buffer.byteLength(mediaJson);
+      totalBytes += bytes;
+      kept.push({ id: row.id, bytes });
+    }
+    let idx = 0;
+    while ((kept.length - idx) > QUOTE_MAX_ENTRIES || totalBytes > QUOTE_MAX_BYTES) {
+      if (idx >= kept.length) break;
+      const victim = kept[idx++];
+      this.db.prepare('DELETE FROM quote_index WHERE id=?').run(victim.id);
+      totalBytes -= victim.bytes;
+    }
+  }
+  clearQuotes() {
+    this.db.exec('DELETE FROM quote_index;');
   }
   close() { this.db.close(); }
 }

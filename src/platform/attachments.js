@@ -13,6 +13,11 @@ export const MEDIA_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-
 const TEXT_EXT = new Set('.txt .md .csv .tsv .json .jsonl .yaml .yml .xml .html .css .js .mjs .ts .tsx .jsx .py .java .c .h .cpp .go .rs .sh .sql .log .ini .toml .conf .rtf'.split(' '));
 const TEXT_LIMIT = 60000;
 
+const ALLOWED_ATTACHMENT_MIME = new Set([
+  'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'video/mp4',
+  'audio/wav', 'audio/silk', 'audio/amr', 'audio/ogg', 'audio/mpeg', 'audio/mp4', 'audio/adpcm', 'audio/speex',
+]);
+
 // Channel-neutral metadata. Never accept filesystem paths or media URLs from clients.
 export function normalizeAttachments(values = []) {
   if (!Array.isArray(values)) return [];
@@ -21,7 +26,7 @@ export function normalizeAttachments(values = []) {
     const name = basename(String(a.name || '附件').replaceAll('\\', '/')).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 240) || '附件';
     const id = MEDIA_ID.test(a.id) ? a.id : undefined;
     return { ...(id ? { id } : {}), name, kind: ['image', 'file', 'voice', 'video'].includes(a.kind) ? a.kind : 'file',
-      mime: ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'video/mp4'].includes(a.mime) ? a.mime : 'application/octet-stream',
+      mime: ALLOWED_ATTACHMENT_MIME.has(a.mime) ? a.mime : 'application/octet-stream',
       size: Number.isSafeInteger(a.size) && a.size >= 0 ? a.size : 0,
       ...((a.error || !id) ? { error: a.error ? String(a.error).slice(0, 300) : '附件下载失败或标识无效' } : {}) };
   });

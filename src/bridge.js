@@ -2,9 +2,13 @@ import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import QRCode from 'qrcode';
-import { trustedBase } from './weixin.js';
+import { trustedBase, isStaleContextError } from './weixin.js';
 import { downloadMedia, describeMedia, saveMedia } from './media.js';
 import { downloadNotice } from './downloads.js';
+import {
+  extractServerMessageId, extractQuoteMeta, resolvePartialQuote, joinQuote,
+  quoteAccountScope, normalizeServerId,
+} from './quote-index.js';
 
 function hasWechatMessageId(response) {
   if (!response || typeof response !== 'object') return false;
@@ -45,6 +49,24 @@ export class Bridge extends EventEmitter {
       else this.resume();
     }
   }
+  rememberToken(token) {
+    if (typeof token !== 'string' || !token.trim()) return;
+    const existing = this.store.get('old-tokens');
+    const next = (Array.isArray(existing) ? existing : []).filter(t => typeof t === 'string' && t.trim() && t !== token);
+    next.push(token);
+    this.store.set('old-tokens', next.slice(-10));
+  }
+  localTokens() {
+    const existing = this.store.get('old-tokens');
+    const list = (Array.isArray(existing) ? existing : []).filter(t => typeof t === 'string' && t.trim());
+    const current = this.store.get('account')?.token;
+    if (typeof current === 'string' && current.trim()) {
+      const filtered = list.filter(t => t !== current);
+      filtered.push(current);
+      return filtered.slice(-10);
+    }
+    return list.slice(-10);
+  }
   async login() {
     this.loginController?.abort();
     this.pollController?.abort();
@@ -53,7 +75,7 @@ export class Bridge extends EventEmitter {
     const { signal } = controller;
     this.update({ phase: 'loading', detail: '正在获取微信二维码…', qr: null });
     try {
-      const response = await this.api.qr(signal);
+      const response = await this.api.qr(signal, this.localTokens());
       if (!response.qrcode || !response.qrcode_img_content) throw new Error('微信未返回有效二维码，请重试');
       const qr = await QRCode.toDataURL(response.qrcode_img_content, { width: 280, margin: 2, errorCorrectionLevel: 'M' });
       signal.throwIfAborted();
@@ -96,7 +118,7 @@ export class Bridge extends EventEmitter {
           this.emit('paired');
           return;
         } else if (result.status === 'scaned_but_redirect') {
-          if (!result.redirect_host) throw new Error('微信未返回扫码节点地址，请重试');
+          if (!result.redirect_host || !/^[A-Za-z0-9.-]+$/.test(result.redirect_host)) throw new Error('微信未返回扫码节点地址，请重试');
           base = trustedBase(`https://${result.redirect_host}`);
           this.update({ phase: 'scanned', detail: '扫码成功，正在连接微信服务节点…' });
         }
@@ -105,9 +127,12 @@ export class Bridge extends EventEmitter {
           this.update({ phase: 'scanned', detail: '扫码成功，请在手机上确认' });
         } else if (result.status === 'confirmed') {
           if (!result.bot_token || !result.ilink_bot_id) throw new Error('登录响应缺少账号信息，请重新扫码');
+          const prev = this.store.get('account');
           const account = { id: result.ilink_bot_id, token: result.bot_token,
             userId: result.ilink_user_id, baseUrl: trustedBase(result.baseurl || base) };
           this.validateAccount(account);
+          if (prev?.token && prev.token !== account.token) this.rememberToken(prev.token);
+          if (prev && (prev.id !== account.id || prev.userId !== account.userId)) this.store.clearQuotes?.();
           this.store.set('account', account);
           this.update({ qr: null });
           this.resume();
@@ -146,8 +171,12 @@ export class Bridge extends EventEmitter {
     this.update({ phase: 'paused', detail: '接收已暂停', qr: null });
   }
   logout() {
+    const prev = this.store.get('account');
+    if (prev?.token) this.rememberToken(prev.token);
     this.pause();
     this.store.set('account', null);
+    this.store.clearQuotes?.();
+    if (prev && this.api.notifyStop) this.run(Promise.resolve().then(() => this.api.notifyStop(prev)).catch(() => {}));
     this.update({ phase: 'offline', detail: '已断开连接，可重新扫码', qr: null });
   }
   async send(text, requestId, expected = {}) {
@@ -215,26 +244,53 @@ export class Bridge extends EventEmitter {
     if (!reserved) return { id, status: 'blocked', budgetEpoch: this.store.replyBudget(account, this.replyLimit).epoch,
       error: '微信回复额度已用完，请在微信里再发一条消息后继续' };
     this.emit('change');
-    let status = 'sent', error = null, submitted = false;
+    let status = 'sent', error = null, submitted = false, savedAttachment = null;
     try {
       let item;
       if (bytes) {
-        const attachment = await saveMedia(bytes, description, this.dir);
-        this.store.setSendAttachments(id, [attachment]);
+        savedAttachment = await saveMedia(bytes, description, this.dir);
+        this.store.setSendAttachments(id, [savedAttachment]);
         this.emit('change');
-        item = await this.api.uploadMedia(account, bytes, attachment);
+        item = await this.api.uploadMedia(account, bytes, savedAttachment);
       }
       const current = this.store.get('account');
       if (current?.id !== account.id || current?.userId !== account.userId) throw new Error('微信绑定账号已变更，附件未发送');
       submitted = true;
-      const response = item
-        ? await this.api.sendItem(account, item, `clawbot-local-${requestId}`,
-          this.store.get(`context:${account.id}:${account.userId}`))
-        : await this.api.sendText(account, message.text, `clawbot-local-${requestId}`,
-          this.store.get(`context:${account.id}:${account.userId}`));
+      let contextToken = this.store.get(`context:${account.id}:${account.userId}`);
+      const sendOnce = ctx => item
+        ? this.api.sendItem(account, item, `clawbot-local-${requestId}`, ctx)
+        : this.api.sendText(account, message.text, `clawbot-local-${requestId}`, ctx);
+      let response;
+      try {
+        response = await sendOnce(contextToken);
+      } catch (cause) {
+        if (isStaleContextError(cause)) {
+          const currentAfter = this.store.get('account');
+          const latestContext = this.store.get(`context:${account.id}:${account.userId}`);
+          if (currentAfter?.id === account.id && currentAfter?.userId === account.userId &&
+              latestContext && latestContext !== contextToken) {
+            contextToken = latestContext;
+            response = await sendOnce(contextToken);
+          } else {
+            throw cause;
+          }
+        } else {
+          throw cause;
+        }
+      }
       if (isUnconfirmedWechatSend(response)) {
         status = 'unknown';
         error = '微信仅返回 ret=0 且未返回 message_id，消息可能被微信静默拦截，请在网页查看完整回复（切勿重复发送）';
+      } else {
+        const sentServerId = normalizeServerId(response?.message_id);
+        if (sentServerId && this.store.putQuote) {
+          const scope = quoteAccountScope(account);
+          const mediaSummary = savedAttachment
+            ? [{ kind: savedAttachment.kind, name: savedAttachment.name, size: savedAttachment.size }]
+            : [];
+          try { this.store.putQuote(scope, sentServerId, { text: message.text, media: mediaSummary }); }
+          catch { /* Quote cache must not affect delivery. */ }
+        }
       }
     } catch (cause) {
       if (!submitted && typeof cause.code !== 'number') {
@@ -243,8 +299,10 @@ export class Bridge extends EventEmitter {
         status = 'failed';
         error = `${cause.message}。请从微信向 ClawBot 再发一条消息后重试`;
         if (cause.code === -14) {
+          this.rememberToken(account.token);
           this.pollController?.abort();
           this.store.set('account', null);
+          this.store.clearQuotes?.();
           this.update({ phase: 'expired', detail: '微信登录已失效，请重新扫码', qr: null });
           error = '微信登录已失效，请重新扫码后发送';
         }
@@ -297,7 +355,12 @@ export class Bridge extends EventEmitter {
   async poll(account, controller) {
     const { signal } = controller;
     const cursorKey = `cursor:${account.id}`;
+    const scope = quoteAccountScope(account);
     let failures = 0;
+    if (this.api.notifyStart) {
+      await Promise.resolve().then(() => this.api.notifyStart(account, signal)).catch(() => {});
+      if (signal.aborted) return;
+    }
     while (!signal.aborted) {
       try {
         const result = await this.api.updates(account, this.store.get(cursorKey) || '', signal);
@@ -319,12 +382,36 @@ export class Bridge extends EventEmitter {
           const text = [], attachments = [], quotes = [];
           for (const item of msg.item_list || []) {
             if (item.type === 1 && typeof item.text_item?.text === 'string') text.push(item.text_item.text);
-            if (item.type === 3 && typeof item.voice_item?.text === 'string') text.push(item.voice_item.text);
-            if (item.ref_msg?.title) quotes.push(String(item.ref_msg.title));
-            if ([2, 3, 4, 5].includes(item.type)) attachments.push(await this.media(item, this.dir, signal));
+            if (item.type === 3 && typeof item.voice_item?.text === 'string' && item.voice_item.text.trim()) {
+              text.push(item.voice_item.text);
+            }
+            const qMeta = extractQuoteMeta(item);
+            if (qMeta) {
+              let restored = qMeta.quoteId && this.store.lookupQuote ? this.store.lookupQuote(scope, qMeta.quoteId) : '';
+              if (restored && qMeta.partial) {
+                const resolved = resolvePartialQuote(restored, qMeta.partial);
+                restored = resolved.ok ? resolved.text : '';
+              }
+              const combined = joinQuote(qMeta.inline, restored);
+              if (combined) quotes.push(combined);
+            }
+            if ([2, 4, 5].includes(item.type)) {
+              attachments.push(await this.media(item, this.dir, signal));
+            } else if (item.type === 3) {
+              const hasTranscript = typeof item.voice_item?.text === 'string' && item.voice_item.text.trim();
+              const hasMedia = Boolean(item.voice_item?.media?.encrypt_query_param || item.voice_item?.media?.full_url);
+              if (hasMedia || !hasTranscript) attachments.push(await this.media(item, this.dir, signal));
+            }
+          }
+          const joinedText = text.join('\n');
+          const serverId = extractServerMessageId(msg);
+          if (serverId && this.store.putQuote) {
+            const mediaSummary = attachments.map(a => ({ kind: a.kind, name: a.name, size: a.size }));
+            try { this.store.putQuote(scope, serverId, { text: joinedText, media: mediaSummary }); }
+            catch { /* Quote cache must not affect message ingestion. */ }
           }
           messages.push({ id, sender: msg.from_user_id, receivedAt: new Date().toISOString(),
-            text: text.join('\n'), quotes, attachments });
+            text: joinedText, quotes, attachments });
         }
         signal.throwIfAborted();
         const added = this.store.ingest(messages, cursorKey, result.get_updates_buf, contexts,
@@ -338,7 +425,9 @@ export class Bridge extends EventEmitter {
       } catch (error) {
         if (signal.aborted) return;
         if (error.code === -14) {
+          this.rememberToken(account.token);
           this.store.set('account', null);
+          this.store.clearQuotes?.();
           this.update({ phase: 'expired', detail: '微信登录已失效，请重新扫码', qr: null });
           return;
         }
@@ -352,8 +441,10 @@ export class Bridge extends EventEmitter {
     }
   }
   async close() {
+    const activeAccount = this.pollController && !this.pollController.signal.aborted ? this.store.get('account') : null;
     this.loginController?.abort();
     this.pollController?.abort();
+    if (activeAccount && this.api.notifyStop) this.run(Promise.resolve().then(() => this.api.notifyStop(activeAccount)).catch(() => {}));
     await Promise.allSettled([...this.jobs]);
   }
 }
