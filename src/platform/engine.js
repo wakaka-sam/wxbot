@@ -7,7 +7,7 @@ import { RUNTIME_LIMITS } from './runtime-limits.js';
 import { splitWechatText } from './wechat-split.js';
 import { parseCommand,submitCommand } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
-import {submitModelCommand,assistantModel,savedAssistantModel} from './models.js';
+import {submitModelCommand,assistantModel,savedAssistantModel,canAssistantSwitchModel} from './models.js';
 import {notificationPreferences,isQuiet,notificationKind,buildDigests,tickWindowReminders,windowReminderInvalid} from './notification-preferences.js';
 import {Organizer} from './organizer.js';
 import { Operations, latestActivityAt, isActiveUser } from './ops.js';
@@ -137,7 +137,7 @@ export class Engine extends EventEmitter {
     r.connectionStop=stopping.finally(()=>{r.connectionStop=null;if(!this.closed&&this.connected(id))this.wake(id);});
     return r.connectionStop;
   }
-  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0;return {...a,model:assistantModel(this.store,id,r),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
+  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0;return {...a,model:assistantModel(this.store,id,r),canSwitchModel:canAssistantSwitchModel(this.store,id),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
   list(userId){return this.store.assistants(userId).map(a=>{const s=this.snapshot(a.id);return {...s,connection:{...s.connection,qr:undefined}};});}
   adminUsers(){
     const assistants=new Map(this.store.assistants().map(a=>[a.user_id,a]));
@@ -346,9 +346,11 @@ export class Engine extends EventEmitter {
         }
         const a=this.store.assistant(id),targetHarness=r.harness.kind||a.harness,migrating=Boolean(r.harness.kind&&a.harness&&r.harness.kind!==a.harness);
         const migratedHistory=migrating?buildMigratedHistory(this.store.recent(id,40),new Set(selected.map(j=>j.message_id).filter(Boolean))):"";
+        const desiredModel=assistantModel(this.store,id,r);
+        if(desiredModel&&r.harness.model&&r.harness.model!==desiredModel)r.harness.setModel?.(desiredModel);
         await r.harness.prepare({threadId:migrating?null:a.thread_id,onThread:thread=>{
           if(migrating){
-            if(!savedAssistantModel(this.store,id,targetHarness)&&this.store.get(`assistant-model:${id}`)){
+            if(!savedAssistantModel(this.store,id,targetHarness,{enforceAccess:false})&&this.store.get(`assistant-model:${id}`)){
               this.store.delete(`assistant-model:${id}`);
               this.store.delete(`assistant-model-harness:${id}`);
             }

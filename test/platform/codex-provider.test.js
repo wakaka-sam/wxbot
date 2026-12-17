@@ -12,7 +12,7 @@ import {
 } from '../../src/platform/adapters/codex-policy.js';
 import { CodexClient, normalizeCodexUsage } from '../../src/codex-client.js';
 import { CodexHarness } from '../../src/platform/adapters/codex.js';
-import { savedAssistantModel, switchAssistantModel } from '../../src/platform/models.js';
+import { savedAssistantModel, switchAssistantModel, setUserModelSwitchAccess } from '../../src/platform/models.js';
 import { fixture, register, create, until } from './helpers.js';
 
 const SAMPLE_PROVIDER_TOML = `
@@ -238,6 +238,8 @@ test('CodexHarness 无 OAuth provider 跳过 auth.json、清理旧 auth、自动
 
     const alice = await register(f, 'alice');
     const id = await create(alice, '助手');
+    const aliceUserId = f.app.store.assistant(id).user_id;
+    setUserModelSwitchAccess(f.app.store, aliceUserId, true);
 
     // Simulate legacy agy assistant with saved gemini model
     f.app.store.setHarness(id, 'agy', 'old-agy-thread');

@@ -1,6 +1,6 @@
 import { randomUUID,createHash } from 'node:crypto';
 import { AppError } from './store.js';
-import { COMMANDS,COMMAND_ALIASES,parseCommand } from './command-catalog.js';
+import { COMMANDS,COMMAND_ALIASES,parseCommand,visibleCommands } from './command-catalog.js';
 import { RUNTIME_LIMITS } from './runtime-limits.js';
 import {searchMessages,messageContext} from './history-search.js';
 import {notificationPreferences,updateNotifications} from './notification-preferences.js';
@@ -8,7 +8,7 @@ import {TASK_TEMPLATES,templateDraft} from './task-templates.js';
 import {normalizeSchedule,nextSchedule} from './schedule-time.js';
 import {organizerCommand} from './organizer-commands.js';
 import {guideCommand} from './guide.js';
-import {assistantModel} from './models.js';
+import {assistantModel,canAssistantSwitchModel} from './models.js';
 import { MAX_MEDIA_SIZE } from '../media.js';
 export {parseCommand};
 const states={active:'启用',paused:'暂停',queued:'等待执行',completed:'结束',cancelled:'取消',pending:'排队',running:'执行中',done:'完成',failed:'失败',interrupted:'中断'};
@@ -16,10 +16,11 @@ const deliveryStates={pending:'待发送',sending:'发送中',sent:'微信已接
 const time=value=>value?new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'short',hour12:false}).format(new Date(value)):'无';
 const short=(text,max=80)=>{text=String(text).replace(/[\x00-\x1f\x7f]/g,' ');return text.length>max?text.slice(0,max)+'…':text;};
 const invalid=message=>{throw new AppError(400,message);};
-function help(name=''){
+function help(name='',{canSwitchModel=false}={}){
+ const available=visibleCommands({canSwitchModel});
  name=name.replace(/^\//,'').toLowerCase();name=COMMAND_ALIASES[name]||name;
- if(name){const c=COMMANDS.find(c=>c.name===name);if(!c)invalid('没有这个命令。发送 /help 查看全部命令。');return `${c.summary}\n用法：${c.usage}\n示例：${c.example}`+(name==='task'?'\nID 支持至少 8 位的唯一前缀，先用 /tasks 查询。run 会真实执行并发送结果，不改变原计划；cancel 取消整个规则，pause 暂停后可恢复。history 返回最近 3 次执行，带游标可翻页。':name==='stop'?'\n保留会话和文件；周期规则仍启用，暂停周期请用 /task ID pause。已经产生的外部操作不会撤销。':name==='remind'?'\n默认北京时间。m=分钟，h=小时，d=天。workdays 仅周一至周五，不判断法定节假日。正文原样发送，不调用模型。':name==='settings'?'\n参数只读，不能通过 /settings 修改；切换模型请用 /model 与 /modellist。':name==='model'?'\n支持输入模型 ID、显示名或 /modellist 中的编号；/model default 恢复默认模型。切换不打断当前回复，从下一轮对话生效并保留上下文。':name==='modellist'?'\n默认缓存 5 分钟；加 refresh（/modellist refresh）可立即重新拉取。':'');}
- return '快捷命令\n'+COMMANDS.map(c=>`/${c.name} — ${c.summary}`).join('\n')+'\n\n/help 命令名 查看示例；例如 /help remind。\n命令请单独发送，不携带附件。查询不会打断当前回复。\n如需把 / 开头的内容当普通聊天，使用双斜杠，例如 //status。';
+ if(name){const c=available.find(c=>c.name===name);if(!c)invalid('没有这个命令。发送 /help 查看全部命令。');return `${c.summary}\n用法：${c.usage}\n示例：${c.example}`+(name==='task'?'\nID 支持至少 8 位的唯一前缀，先用 /tasks 查询。run 会真实执行并发送结果，不改变原计划；cancel 取消整个规则，pause 暂停后可恢复。history 返回最近 3 次执行，带游标可翻页。':name==='stop'?'\n保留会话和文件；周期规则仍启用，暂停周期请用 /task ID pause。已经产生的外部操作不会撤销。':name==='remind'?'\n默认北京时间。m=分钟，h=小时，d=天。workdays 仅周一至周五，不判断法定节假日。正文原样发送，不调用模型。':name==='settings'?(canSwitchModel?'\n参数只读，不能通过 /settings 修改；切换模型请用 /model 与 /modellist。':'\n参数只读，不能通过 /settings 修改。'):name==='model'?'\n支持输入模型 ID、显示名或 /modellist 中的编号；/model default 恢复默认模型。切换不打断当前回复，从下一轮对话生效并保留上下文。':name==='modellist'?'\n默认缓存 5 分钟；加 refresh（/modellist refresh）可立即重新拉取。':'');}
+ return '快捷命令\n'+available.map(c=>`/${c.name} — ${c.summary}`).join('\n')+'\n\n/help 命令名 查看示例；例如 /help remind。\n命令请单独发送，不携带附件。查询不会打断当前回复。\n如需把 / 开头的内容当普通聊天，使用双斜杠，例如 //status。';
 }
 function resolveTask(engine,id,ref){
  if(!/^[a-f0-9-]{8,36}$/i.test(ref||''))invalid('任务 ID 无效；请先 /tasks，复制完整 ID 或至少 8 位唯一前缀。');
@@ -39,7 +40,8 @@ function perform(engine,id,command,requestId,now,source){
  const a=engine.store.assistant(id),runtime=engine.runtimes.get(id),connection=runtime?.channel.snapshot();
  if(name==='guide')return guideCommand(engine,id,args,source,requestId,now);
  if(['todo','save','collection'].includes(name))return organizerCommand(engine,id,command,requestId,now);
- if(name==='help')return {text:help(args)};
+ const canSwitch=canAssistantSwitchModel(engine.store,id);
+ if(name==='help')return {text:help(args,{canSwitchModel:canSwitch})};
  if(name==='search'){
   const m=args.match(/^(?:before:(\d+)\s+)?([\s\S]+)$/);if(!m)invalid('用法：/search 关键词');
   const h=searchMessages(engine.store,id,{q:m[2],before:m[1]?Number(m[1]):Number.MAX_SAFE_INTEGER,limit:5});
@@ -124,7 +126,7 @@ function perform(engine,id,command,requestId,now,source){
   engine.store.thread(id,null);
   return {text:`已开启新对话：后续消息将从全新上下文开始，历史记录与工作区记忆文件仍保留。${cancelled?`（已取消 ${cancelled} 条排队消息）`:''}`,stop:runtime?.active||null,afterCommit:()=>{void runtime?.harness?.close?.().catch(()=>{});}};
  }
- if(name==='settings')return {text:`当前参数（只读）\n模型：${assistantModel(engine.store,id,runtime)}（/modellist 查看列表，/model 切换）\n默认时区：Asia/Shanghai（北京时间）\n自动任务：最多 20 个未结束，间隔最短 1 分钟\n待办与收藏：各最多 1000 条，待办截止时间在未来一年内\n附件：每条最多 10 个，网页总量 ${MAX_MEDIA_SIZE/1024/1024} MB\n智能执行：单轮最多 ${RUNTIME_LIMITS.turnTimeout/60000} 分钟，无活动 ${RUNTIME_LIMITS.stallTimeout/60000} 分钟停止\n工具错误：连续 ${RUNTIME_LIMITS.maxToolFailures} 次失败或任务工具同错 ${RUNTIME_LIMITS.sameScheduleErrors} 次停止\n微信：每次新微信输入后最多 ${connection?.replyBudget?.limit||10} 条回复，网页输入不刷新额度\n轻量提醒到点不调用模型；/status 查看实时状态。`};
+ if(name==='settings')return {text:`当前参数（只读）\n模型：${assistantModel(engine.store,id,runtime)}${canSwitch?'（/modellist 查看列表，/model 切换）':''}\n默认时区：Asia/Shanghai（北京时间）\n自动任务：最多 20 个未结束，间隔最短 1 分钟\n待办与收藏：各最多 1000 条，待办截止时间在未来一年内\n附件：每条最多 10 个，网页总量 ${MAX_MEDIA_SIZE/1024/1024} MB\n智能执行：单轮最多 ${RUNTIME_LIMITS.turnTimeout/60000} 分钟，无活动 ${RUNTIME_LIMITS.stallTimeout/60000} 分钟停止\n工具错误：连续 ${RUNTIME_LIMITS.maxToolFailures} 次失败或任务工具同错 ${RUNTIME_LIMITS.sameScheduleErrors} 次停止\n微信：每次新微信输入后最多 ${connection?.replyBudget?.limit||10} 条回复，网页输入不刷新额度\n轻量提醒到点不调用模型；/status 查看实时状态。`};
  if(name==='status'){
   const counts=engine.store.db.prepare('SELECT state,COUNT(*) n FROM outbox WHERE assistant_id=? GROUP BY state').all(id),count=state=>counts.find(r=>r.state===state)?.n||0;
   const budget=connection?.replyBudget,active=runtime?.active;

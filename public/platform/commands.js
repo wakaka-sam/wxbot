@@ -1,6 +1,6 @@
 import {COMMANDS,parseCommand} from './command-catalog.js';
 export {parseCommand};
-export function createCommandMenu({input,menu,toggle,enabled,onChange}){
+export function createCommandMenu({input,menu,toggle,enabled,canUseCommand,onChange}){
  let selected=0,explicit=false,dismissed=false,lastQuery='',matches=[];
  function hide(){menu.hidden=true;input.setAttribute('aria-expanded','false');input.removeAttribute('aria-activedescendant');}
  function choose(command){input.value='/'+command.name+(['todo','save','collection','help','model','tasks','task','remind','search','message','notify','memory','template'].includes(command.name)?' ':'');explicit=false;dismissed=true;hide();input.focus();input.setSelectionRange(input.value.length,input.value.length);onChange();}
@@ -9,7 +9,7 @@ export function createCommandMenu({input,menu,toggle,enabled,onChange}){
   const query=input.value.trim(),isPrefix=/^\/[a-z?_-]*$/i.test(query);
   if((!isPrefix&&!explicit)||dismissed){hide();return;}
   if(query!==lastQuery){selected=0;lastQuery=query;}
-  matches=COMMANDS.filter(c=>explicit||c.name.startsWith(query.slice(1).toLowerCase()));
+  matches=COMMANDS.filter(c=>(!c.restricted||Boolean(canUseCommand?.(c)))&&(explicit||c.name.startsWith(query.slice(1).toLowerCase())));
   if(!matches.length){hide();return;}
   selected=Math.min(selected,matches.length-1);
   menu.replaceChildren(...matches.map((c,i)=>{

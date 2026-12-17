@@ -14,6 +14,59 @@ const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 const modelCache = new Map(); // kind -> { models, fetchedAt }
 const inFlight = new Map(); // kind -> Promise<Array<{id, name}>>
 
+function parseAllowlist(raw) {
+  const entries = new Set();
+  for (const part of String(raw || '').split(/[\n,]+/)) {
+    const item = part.trim();
+    if (item) entries.add(item.toLowerCase());
+  }
+  return entries;
+}
+
+export function canSwitchModel(store, user, { now = Date.now(), allowlist = process.env.PLATFORM_MODEL_SWITCH_USERS } = {}) {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  if (store?.get) {
+    const grant = store.get(`feature:model-switch:${user.id}`);
+    if (grant === true) return true;
+    if (grant && typeof grant === 'object' && grant.enabled === true) {
+      if (!grant.expiresAt) return true;
+      const exp = typeof grant.expiresAt === 'number' ? grant.expiresAt : Date.parse(grant.expiresAt);
+      if (Number.isFinite(exp) && exp > now) return true;
+    }
+  }
+  const allowed = parseAllowlist(allowlist);
+  if (!allowed.size) return false;
+  if (user.id && allowed.has(String(user.id).toLowerCase())) return true;
+  if (user.role !== 'guest' && user.username && allowed.has(String(user.username).toLowerCase())) return true;
+  return false;
+}
+
+export function canAssistantSwitchModel(store, assistantId, options = {}) {
+  if (!store || !assistantId) return false;
+  const assistant = store.assistant?.(assistantId);
+  if (!assistant) return false;
+  const user = store.user?.(assistant.user_id);
+  return canSwitchModel(store, user, options);
+}
+
+export function setUserModelSwitchAccess(store, userId, enabled, { expiresAt = null } = {}) {
+  if (!enabled) {
+    store.delete(`feature:model-switch:${userId}`);
+    return false;
+  }
+  if (expiresAt) {
+    const ts = typeof expiresAt === 'number' ? expiresAt : Date.parse(expiresAt);
+    if (!Number.isFinite(ts) || ts <= Date.now()) {
+      throw new AppError(400, '模型切换权限到期时间无效或已过期');
+    }
+    store.set(`feature:model-switch:${userId}`, { enabled: true, expiresAt: new Date(ts).toISOString() });
+    return true;
+  }
+  store.set(`feature:model-switch:${userId}`, true);
+  return true;
+}
+
 export function clearModelCache() {
   modelCache.clear();
   inFlight.clear();
@@ -30,7 +83,8 @@ export function defaultModel(kind) {
     : (process.env.PLATFORM_MODEL || 'gpt-6.1-sol');
 }
 
-export function savedAssistantModel(store, id, kind = null) {
+export function savedAssistantModel(store, id, kind = null, { enforceAccess = true } = {}) {
+  if (enforceAccess && !canAssistantSwitchModel(store, id)) return null;
   const value = store.get(`assistant-model:${id}`);
   if (typeof value !== 'string' || !value.trim()) return null;
   if (kind) {
@@ -42,7 +96,12 @@ export function savedAssistantModel(store, id, kind = null) {
 
 export function assistantModel(store, id, runtime) {
   const kind = harnessKindFor(runtime);
-  return savedAssistantModel(store, id, kind) || runtime?.harness?.model || defaultModel(kind);
+  const saved = savedAssistantModel(store, id, kind);
+  if (saved) return saved;
+  if (store?.get?.(`assistant-model:${id}`) && !canAssistantSwitchModel(store, id)) {
+    return defaultModel(kind);
+  }
+  return runtime?.harness?.model || defaultModel(kind);
 }
 
 export function normalizeModelList(items) {
@@ -285,6 +344,9 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
   return engine.lock(`model-command:${id}`, async () => {
     const store = engine.store;
     const sourceKey = `${source}:${key}`;
+    if (!canAssistantSwitchModel(store, id)) {
+      return submitCommand(engine, id, text, source, key, command, attachments);
+    }
     if (attachments.length || store.db.prepare('SELECT id FROM messages WHERE assistant_id=? AND source_key=?').get(id, sourceKey)) {
       return submitCommand(engine, id, text, source, key, command, attachments);
     }
@@ -342,6 +404,9 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
 }
 
 export async function switchAssistantModel(engine, id, query) {
+  if (!canAssistantSwitchModel(engine.store, id)) {
+    throw new AppError(403, '当前账号暂未开放模型切换权限', 'MODEL_SWITCH_FORBIDDEN');
+  }
   const runtime = engine.runtimes.get(id);
   const kind = harnessKindFor(runtime);
   const defModel = defaultModel(kind);

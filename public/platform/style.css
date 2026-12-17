@@ -120,6 +120,7 @@ dialog{width:min(440px,calc(100vw - 32px));max-height:90dvh;overflow:auto;border
 @media(max-width:800px){.guest-banner{padding:10px 14px;gap:8px 10px}.guest-banner-copy{flex:1 1 160px;gap:6px}.guest-banner-text{font-size:12px}.guest-banner-actions{margin-left:auto}}
 @media(max-width:360px){.guest-banner{padding:9px 12px}.guest-banner-actions{width:100%;justify-content:flex-end}}
 .chat-controls{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 28px;border-bottom:1px solid #efede7;background:#fcfcfa;flex-shrink:0}
+.chat-controls.no-model-picker{justify-content:flex-end}
 .model-picker{display:inline-flex;align-items:center;gap:8px;min-width:0;flex:1;margin:0;color:var(--muted);font-size:12px}
 .model-picker-label{white-space:nowrap;flex-shrink:0}
 #model-select{width:auto;max-width:260px;min-width:0;border:1px solid var(--line);border-radius:8px;background:#fff;padding:5px 10px;font-size:12px;color:#242724;min-height:32px;text-overflow:ellipsis}
