@@ -106,8 +106,15 @@ export class Engine extends EventEmitter {
           this.store.set(key,a.id);this.store.set(`assistant-binding:${a.id}`,{id:account.id,userId:account.userId});
         });
       }});
-      const savedModel=savedAssistantModel(this.store,a.id);
-      const r={channel,harness:this.harnessFactory({dir:join(dir,'harness'),userId:a.user_id,...(savedModel?{model:savedModel}:{})}),draining:null,delivering:null,active:null,command:Promise.resolve(),stateStamp:'',lastPhase:null,connectionStop:null};
+      const defaultKind=process.env.PLATFORM_HARNESS==='agy'?'agy':'codex';
+      const savedModel=savedAssistantModel(this.store,a.id,defaultKind);
+      const harness=this.harnessFactory({dir:join(dir,'harness'),userId:a.user_id,...(savedModel?{model:savedModel}:{})});
+      const resolvedKind=harness?.kind||defaultKind;
+      if(resolvedKind!==defaultKind){
+        const kindModel=savedAssistantModel(this.store,a.id,resolvedKind);
+        if(kindModel)harness?.setModel?.(kindModel);
+      }
+      const r={channel,harness,draining:null,delivering:null,active:null,command:Promise.resolve(),stateStamp:'',lastPhase:null,connectionStop:null};
       this.runtimes.set(a.id,r);
       channel.on('input',input=>{try{Promise.resolve(this.submit(a.id,input.text,'wechat',input.id,input.attachments)).catch(error=>this.publish(a.id,'error',{message:error.message}));}catch(error){this.publish(a.id,'error',{message:error.message});}});
       channel.on('state',state=>{
@@ -339,7 +346,17 @@ export class Engine extends EventEmitter {
         }
         const a=this.store.assistant(id),targetHarness=r.harness.kind||a.harness,migrating=Boolean(r.harness.kind&&a.harness&&r.harness.kind!==a.harness);
         const migratedHistory=migrating?buildMigratedHistory(this.store.recent(id,40),new Set(selected.map(j=>j.message_id).filter(Boolean))):"";
-        await r.harness.prepare({threadId:migrating?null:a.thread_id,onThread:thread=>migrating?this.store.setHarness(id,targetHarness,thread):this.store.thread(id,thread)});
+        await r.harness.prepare({threadId:migrating?null:a.thread_id,onThread:thread=>{
+          if(migrating){
+            if(!savedAssistantModel(this.store,id,targetHarness)&&this.store.get(`assistant-model:${id}`)){
+              this.store.delete(`assistant-model:${id}`);
+              this.store.delete(`assistant-model-harness:${id}`);
+            }
+            this.store.setHarness(id,targetHarness,thread);
+          }else{
+            this.store.thread(id,thread);
+          }
+        }});
         if(this.closed||!this.store.assistant(id)?.active||!this.connected(id))throw Object.assign(new Error('助手已停止'),{code:'interrupted'});
         const attachments=selected.flatMap(j=>this.store.message(j.message_id)?.attachments||[]);
         const prepared=await prepareAttachments(attachments,a=>this.readAttachment(id,a,r),{signal:run.inputAbort.signal,stage:(file,options)=>r.harness.stageAttachment(file,options)});

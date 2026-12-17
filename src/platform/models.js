@@ -1,9 +1,12 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { AppError } from './store.js';
 import { CodexClient } from '../codex-client.js';
+import { catalogConfig, loadCodexProviderConfig } from './adapters/codex-policy.js';
 import { submitCommand } from './commands.js';
 
 const exec = promisify(execFile);
@@ -27,13 +30,19 @@ export function defaultModel(kind) {
     : (process.env.PLATFORM_MODEL || 'gpt-6.1-sol');
 }
 
-export function savedAssistantModel(store, id) {
+export function savedAssistantModel(store, id, kind = null) {
   const value = store.get(`assistant-model:${id}`);
-  return typeof value === 'string' && value.trim() ? value.trim() : null;
+  if (typeof value !== 'string' || !value.trim()) return null;
+  if (kind) {
+    const savedKind = store.get(`assistant-model-harness:${id}`) || store.assistant?.(id)?.harness || null;
+    if (savedKind && savedKind !== kind) return null;
+  }
+  return value.trim();
 }
 
 export function assistantModel(store, id, runtime) {
-  return savedAssistantModel(store, id) || runtime?.harness?.model || defaultModel(harnessKindFor(runtime));
+  const kind = harnessKindFor(runtime);
+  return savedAssistantModel(store, id, kind) || runtime?.harness?.model || defaultModel(kind);
 }
 
 export function normalizeModelList(items) {
@@ -129,7 +138,22 @@ async function fetchCodexModels(runtime) {
   }
   const command = runtime?.harness?.command || process.env.PLATFORM_CODEX_BIN || '/usr/bin/codex';
   const authFile = runtime?.harness?.authFile || process.env.PLATFORM_CODEX_AUTH || '/root/.codex/auth.json';
-  const codexHome = existsSync(authFile) ? dirname(authFile) : '/root/.codex';
+  const providerConfigFile = runtime?.harness?.providerConfigFile || process.env.PLATFORM_CODEX_PROVIDER_CONFIG;
+  let codexHome = existsSync(authFile) ? dirname(authFile) : '/root/.codex';
+  let tempHome = null;
+  if (providerConfigFile) {
+    try {
+      const providerConfig = await loadCodexProviderConfig(providerConfigFile);
+      if (providerConfig) {
+        tempHome = await mkdtemp(join(tmpdir(), 'wxbot-codex-models-'));
+        await writeFile(join(tempHome, 'config.toml'), catalogConfig(defaultModel('codex'), providerConfig), { mode: 0o600 });
+        codexHome = tempHome;
+      }
+    } catch (error) {
+      if (tempHome) await rm(tempHome, { recursive: true, force: true }).catch(() => {});
+      throw new AppError(503, error.message || '暂时无法获取模型列表，请稍后重试。');
+    }
+  }
   const client = new CodexClient({
     command,
     requestTimeout: 15000,
@@ -146,6 +170,7 @@ async function fetchCodexModels(runtime) {
     throw new AppError(503, '暂时无法获取模型列表，请稍后重试。');
   } finally {
     await client.close().catch(() => {});
+    if (tempHome) await rm(tempHome, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -267,7 +292,7 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
     const kind = harnessKindFor(runtime);
     const def = defaultModel(kind);
     const current = assistantModel(store, id, runtime);
-    const isCustom = Boolean(savedAssistantModel(store, id));
+    const isCustom = Boolean(savedAssistantModel(store, id, kind));
     let outcome;
     try {
       if (command.name === 'modellist') {
@@ -292,7 +317,7 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
             text: alreadyDefault
               ? `当前已在使用默认模型：${def}。`
               : `已恢复默认模型：${def}。\n${runtime?.active ? '当前回复不受影响，新模型将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
-            mutate: () => store.delete(`assistant-model:${id}`),
+            mutate: () => { store.delete(`assistant-model:${id}`); store.delete(`assistant-model-harness:${id}`); },
             afterCommit: () => applyRuntimeModel(engine.runtimes.get(id), def),
           };
         } else {
@@ -303,7 +328,7 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
             text: alreadySame
               ? `当前已在使用模型：${formatModelLabel(chosen)}。`
               : `已切换模型为：${formatModelLabel(chosen)}。\n${runtime?.active ? '当前回复不受影响，新模型将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
-            mutate: () => store.set(`assistant-model:${id}`, chosen.id),
+            mutate: () => { store.set(`assistant-model:${id}`, chosen.id); store.set(`assistant-model-harness:${id}`, kind); },
             afterCommit: () => applyRuntimeModel(engine.runtimes.get(id), chosen.id),
           };
         }
@@ -323,7 +348,8 @@ export async function switchAssistantModel(engine, id, query) {
   const raw = String(query || '').trim();
   if (!raw) throw new AppError(400, '请选择要切换的模型');
   if (['default', 'reset', '默认'].includes(raw.toLowerCase())) {
-    engine.store.del(`assistant-model:${id}`);
+    engine.store.delete(`assistant-model:${id}`);
+    engine.store.delete(`assistant-model-harness:${id}`);
     runtime?.harness?.setModel?.(defModel);
     engine.store.audit(engine.store.assistant(id).user_id, 'model-switch', defModel);
     engine.publish(id, 'assistant', engine.snapshot(id));
@@ -332,6 +358,7 @@ export async function switchAssistantModel(engine, id, query) {
   const models = await listHarnessModels(engine, id);
   const chosen = resolveModelChoice(raw, models);
   engine.store.set(`assistant-model:${id}`, chosen.id);
+  engine.store.set(`assistant-model-harness:${id}`, kind);
   runtime?.harness?.setModel?.(chosen.id);
   engine.store.audit(engine.store.assistant(id).user_id, 'model-switch', chosen.id);
   engine.publish(id, 'assistant', engine.snapshot(id));

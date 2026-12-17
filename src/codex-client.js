@@ -2,6 +2,50 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
 
+export function normalizeCodexUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const n = v => Math.max(0, Math.round(Number(v) || 0));
+  const rawInput = n(raw.inputTokens ?? raw.input_tokens);
+  const cachedReadTokens = n(raw.cachedInputTokens ?? raw.cached_input_tokens ?? raw.cachedReadTokens ?? raw.cached_read_tokens);
+  const cachedWriteTokens = n(raw.cacheWriteInputTokens ?? raw.cache_write_input_tokens ?? raw.cachedWriteTokens ?? raw.cached_write_tokens);
+  const inputTokens = Math.max(0, rawInput - cachedReadTokens);
+  const outputTokens = n(raw.outputTokens ?? raw.output_tokens);
+  const thoughtTokens = n(raw.reasoningOutputTokens ?? raw.reasoning_output_tokens ?? raw.thoughtTokens ?? raw.thought_tokens);
+  const totalTokens = n(raw.totalTokens ?? raw.total_tokens)
+    || (inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens);
+  if (!totalTokens && !inputTokens && !outputTokens && !cachedReadTokens && !cachedWriteTokens && !thoughtTokens) return null;
+  return { inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens, thoughtTokens, totalTokens };
+}
+
+function addUsage(acc, delta) {
+  if (!delta) return acc;
+  if (!acc) return { ...delta };
+  return {
+    inputTokens: acc.inputTokens + delta.inputTokens,
+    outputTokens: acc.outputTokens + delta.outputTokens,
+    cachedReadTokens: acc.cachedReadTokens + delta.cachedReadTokens,
+    cachedWriteTokens: acc.cachedWriteTokens + delta.cachedWriteTokens,
+    thoughtTokens: acc.thoughtTokens + delta.thoughtTokens,
+    totalTokens: acc.totalTokens + delta.totalTokens,
+  };
+}
+
+function diffUsage(curr, prev) {
+  if (!curr) return null;
+  if (!prev) return { ...curr };
+  const sub = (a, b) => Math.max(0, a - b);
+  const delta = {
+    inputTokens: sub(curr.inputTokens, prev.inputTokens),
+    outputTokens: sub(curr.outputTokens, prev.outputTokens),
+    cachedReadTokens: sub(curr.cachedReadTokens, prev.cachedReadTokens),
+    cachedWriteTokens: sub(curr.cachedWriteTokens, prev.cachedWriteTokens),
+    thoughtTokens: sub(curr.thoughtTokens, prev.thoughtTokens),
+    totalTokens: sub(curr.totalTokens, prev.totalTokens),
+  };
+  if (!delta.totalTokens && !delta.inputTokens && !delta.outputTokens && !delta.cachedReadTokens && !delta.cachedWriteTokens && !delta.thoughtTokens) return null;
+  return delta;
+}
+
 // Codex CLI's stdio app-server protocol; no shell/TUI keystrokes are involved.
 export class CodexClient extends EventEmitter {
   constructor({ command = process.env.CLAWBOT_CODEX_BIN || 'codex', cwd, args = [], requestTimeout = 30000,
@@ -9,6 +53,7 @@ export class CodexClient extends EventEmitter {
     super();
     Object.assign(this, { requestTimeout, turnTimeout, stallTimeout, maxToolFailures });
     this.pending = new Map(); this.nextId = 1; this.active = null; this.dead = false;
+    this.threadUsageTotals = new Map();
     this.child = spawn(command, [...args, 'app-server', '--listen', 'stdio://'], {
       cwd, env: { ...env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     });
@@ -45,6 +90,21 @@ export class CodexClient extends EventEmitter {
       capabilities: { experimentalApi: false } });
     this.write({ method: 'initialized' });
   }
+  recordTokenUsage(threadId, tokenUsage) {
+    const active = this.active;
+    if (!active || !tokenUsage || typeof tokenUsage !== 'object') return;
+    const totalNorm = normalizeCodexUsage(tokenUsage.total);
+    const totalKey = totalNorm ? JSON.stringify(totalNorm) : null;
+    if (totalKey && totalKey === active.lastTotalKey) return;
+    const lastNorm = normalizeCodexUsage(tokenUsage.last);
+    const prevTotal = this.threadUsageTotals.get(threadId) || null;
+    const delta = lastNorm || (totalNorm ? diffUsage(totalNorm, prevTotal) : null);
+    if (totalNorm) {
+      this.threadUsageTotals.set(threadId, totalNorm);
+      active.lastTotalKey = totalKey;
+    }
+    if (delta) active.usage = addUsage(active.usage, delta);
+  }
   handle(message) {
     if (message.id != null && message.method) {
       const method = message.method;
@@ -71,6 +131,10 @@ export class CodexClient extends EventEmitter {
     const active = this.active, p = message.params || {};
     if (!active || p.threadId !== active.threadId || (active.turnId && p.turnId && active.turnId !== p.turnId)) return;
     active.lastActivity=Date.now();
+    if (message.method === 'thread/tokenUsage/updated') {
+      this.recordTokenUsage(p.threadId, p.tokenUsage);
+      return;
+    }
     if(message.method==='item/completed'&&['commandExecution','mcpToolCall','fileChange'].includes(p.item?.type)){
       const item=p.item,failed=item.status==='failed'||item.error||item.result?.isError||(typeof item.exitCode==='number'&&item.exitCode!==0);
       active.toolFailures=failed?active.toolFailures+1:0;
@@ -99,15 +163,15 @@ export class CodexClient extends EventEmitter {
       const items = [...active.items.values()];
       const finals = items.filter(i => i.phase === 'final_answer');
       const text = (finals.length ? finals.map(i => i.text).join('\n\n') : items.at(-1)?.text || '').trim();
-      if (p.turn?.status !== 'completed') active.reject(Object.assign(new Error(p.turn?.status === 'interrupted' ? 'Codex 本轮已停止' : p.turn?.error?.message || 'Codex 本轮执行失败'), { code: p.turn?.status }));
-      else active.resolve({ text, turnId: p.turn.id });
+      if (p.turn?.status !== 'completed') active.reject(Object.assign(new Error(p.turn?.status === 'interrupted' ? 'Codex 本轮已停止' : p.turn?.error?.message || 'Codex 本轮执行失败'), { code: p.turn?.status, usage: active.usage || undefined }));
+      else active.resolve({ text, turnId: p.turn.id, usage: active.usage || undefined });
     }
   }
   async run({ threadId, input, cwd, onProgress, onEvent, turnOptions = {} }) {
     if (this.active) throw new Error('当前 Codex 轮次尚未结束');
     let timer,watchdog;
     const done = new Promise((resolve, reject) => {
-      this.active = { threadId, items: new Map(), onProgress, onEvent, resolve, reject, lastActivity:Date.now(), toolFailures:0 };
+      this.active = { threadId, items: new Map(), onProgress, onEvent, resolve, reject, lastActivity:Date.now(), toolFailures:0, usage:null, lastTotalKey:null };
       timer = setTimeout(() => this.abortTurn(new Error('本轮达到执行时限，已停止；请检查执行结果后重试，避免重复操作')), this.turnTimeout);
       if(this.stallTimeout)watchdog=setInterval(()=>{if(this.active&&Date.now()-this.active.lastActivity>this.stallTimeout)this.abortTurn(new Error('执行器长时间没有响应，已停止本轮；请稍后重试'));},Math.min(1000,this.stallTimeout));
     });
@@ -121,14 +185,18 @@ export class CodexClient extends EventEmitter {
       return await done;
     } finally { clearTimeout(timer); clearInterval(watchdog); this.active = null; }
   }
-  abortTurn(error){const active=this.active;if(!active)return;void this.interrupt().catch(()=>{});active.reject(error);}
+  abortTurn(error){const active=this.active;if(!active)return;if(active.usage&&error&&typeof error==='object'&&!error.usage)error.usage=active.usage;void this.interrupt().catch(()=>{});active.reject(error);}
   async interrupt() {
     if (this.active?.turnId && !this.dead) await this.request('turn/interrupt', { threadId: this.active.threadId, turnId: this.active.turnId });
   }
   fail(error) {
     this.dead = true;
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(error); }
-    this.pending.clear(); this.active?.reject(error);
+    this.pending.clear();
+    if (this.active) {
+      if (this.active.usage && error && typeof error === 'object' && !error.usage) error.usage = this.active.usage;
+      this.active.reject(error);
+    }
   }
   async close() {
     if (this.active?.turnId && !this.dead) {
