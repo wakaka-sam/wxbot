@@ -8,7 +8,8 @@ import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 import { Engine } from './engine.js';
 import { createMailer } from './mailer.js';
 import { RUNTIME_LIMITS } from './runtime-limits.js';
-import { listHarnessModels, switchAssistantModel, assistantModel, defaultModel, harnessKindFor, canSwitchModel, setUserModelSwitchAccess } from './models.js';
+import { listHarnessModels, switchAssistantModel, assistantModel, defaultModel, harnessKindFor, canSwitchModel, setUserModelSwitchAccess, modelSwitchPolicy } from './models.js';
+import { modelPricing, summarizeAssistantCredits, SUGGESTED_PLANS } from './credits.js';
 import { buildAdminDashboard } from './dashboard.js';
 import { startMailNotifications, mailOwner } from './mail-notifications.js';
 import {searchMessages,messageContext} from './history-search.js';
@@ -278,12 +279,13 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     if(modelGrantMatch){
      if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
      const targetUser=store.user(modelGrantMatch[1]);if(!targetUser)throw new AppError(404,'用户不存在');
-     const enabled=Boolean(body.enabled);
+     const enabled=body.reset?null:Boolean(body.enabled);
      const expiresAt=body.expiresAt||null;
-     setUserModelSwitchAccess(store,targetUser.id,enabled,{expiresAt});
-     store.audit(user.id,'model-switch-access',`${targetUser.id}:${enabled?('on'+(expiresAt?`@${expiresAt}`:'')):'off'}`);
-     for(const a of store.assistants(targetUser.id)){const rt=engine.runtimes.get(a.id);if(!enabled&&rt?.harness)rt.harness.setModel?.(defaultModel(harnessKindFor(rt)));engine.publish(a.id,'assistant',engine.snapshot(a.id));}
-     return send(200,{ok:true,userId:targetUser.id,canSwitchModel:canSwitchModel(store,targetUser)});
+     setUserModelSwitchAccess(store,targetUser.id,enabled,{expiresAt,reset:Boolean(body.reset)});
+     store.audit(user.id,'model-switch-access',`${targetUser.id}:${body.reset?'reset':enabled?('on'+(expiresAt?`@${expiresAt}`:'')):'off'}`);
+     const allowedNow=canSwitchModel(store,targetUser);
+     for(const a of store.assistants(targetUser.id)){const rt=engine.runtimes.get(a.id);if(!allowedNow&&rt?.harness)rt.harness.setModel?.(defaultModel(harnessKindFor(rt)));engine.publish(a.id,'assistant',engine.snapshot(a.id));}
+     return send(200,{ok:true,userId:targetUser.id,canSwitchModel:allowedNow});
     }
     if(req.method!=='GET')throw new AppError(405,'管理员视图只读');
     if(path==='/api/admin/users')return send(200,{users:engine.adminUsers()});
@@ -374,12 +376,26 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
    }
    if(req.method==='GET'){
     if(action==='')return send(200,{assistant:engine.snapshot(id),readOnly});
+    if(action==='usage'){
+      const runtime=engine.runtimes.get(id);
+      const currentModel=assistantModel(store,id,runtime);
+      return send(200,{
+        currentModel,
+        currentPricing:modelPricing(currentModel),
+        usage:summarizeAssistantCredits(store.db,id),
+        plans:SUGGESTED_PLANS,
+      });
+    }
     if(action==='models'){
       if(readOnly)throw new AppError(403,'只读模式不能修改模型');
-      if(!canSwitchModel(store,user))throw new AppError(403,'当前账号暂未开放模型切换权限','MODEL_SWITCH_FORBIDDEN');
+      if(!canSwitchModel(store,user)){
+        const msg=modelSwitchPolicy()==='registered'&&user.role==='guest'?'游客账号暂不支持切换模型，请先绑定正式账号':'当前账号暂未开放模型切换权限';
+        throw new AppError(403,msg,'MODEL_SWITCH_FORBIDDEN');
+      }
       const runtime=engine.runtimes.get(id);
-      const models=await listHarnessModels(engine,id,{forceRefresh:url.searchParams.get('refresh')==='1'});
-      return send(200,{current:assistantModel(store,id,runtime),defaultModel:defaultModel(harnessKindFor(runtime)),models});
+      const current=assistantModel(store,id,runtime);
+      const models=(await listHarnessModels(engine,id,{forceRefresh:url.searchParams.get('refresh')==='1'})).map(m=>({...m,...modelPricing(m.id)}));
+      return send(200,{current,currentPricing:modelPricing(current),defaultModel:defaultModel(harnessKindFor(runtime)),models});
     }
     if(action.startsWith('attachments/')){
       const mediaId=action.slice('attachments/'.length);
@@ -412,7 +428,7 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
    if(action==='rename'){store.rename(id,user,body.name);return send(200,{assistant:engine.snapshot(id)});}
    if(action==='messages'){auth.rate(`message:${user.id}`,120,60000);return send(202,await engine.submit(id,body.text,'web',body.requestId,body.attachments));}
    if(action==='interrupt'){await engine.interrupt(id);return send(200,{assistant:engine.snapshot(id)});}
-   if(action==='model'){if(!canSwitchModel(store,user))throw new AppError(403,'当前账号暂未开放模型切换权限','MODEL_SWITCH_FORBIDDEN');auth.rate(`model:${user.id}`,30,60000);return send(200,await switchAssistantModel(engine,id,body.model));}
+   if(action==='model'){if(!canSwitchModel(store,user)){const msg=modelSwitchPolicy()==='registered'&&user.role==='guest'?'游客账号暂不支持切换模型，请先绑定正式账号':'当前账号暂未开放模型切换权限';throw new AppError(403,msg,'MODEL_SWITCH_FORBIDDEN');}auth.rate(`model:${user.id}`,30,60000);return send(200,await switchAssistantModel(engine,id,body.model));}
    if(action==='new-session'){auth.rate(`new-session:${user.id}`,30,60000);return send(200,await engine.resetSession(id));}
    if(action.startsWith('channel/'))return send(200,{assistant:await engine.channelCommand(id,action.slice(8),body)});
    throw new AppError(404,'接口不存在');

@@ -234,7 +234,7 @@ const canChat=()=>Boolean(selected?.active&&selected.connection?.phase==='connec
 function renderChat(){
  uploads.render();commandMenu.refresh();
  for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#todos-open','#collections-open','#guide-open'])$(s).hidden=!selected||readOnly||mode!=='workspace';
- renderAdminDetail();$('#files-open').hidden=!selected;const empty=!selected;$('#chat-empty').hidden=!empty;$('#chat-content').hidden=empty;
+ renderAdminDetail();renderUsageCard();$('#files-open').hidden=!selected;const empty=!selected;$('#chat-empty').hidden=!empty;$('#chat-content').hidden=empty;
  if(mode==='dashboard'){$('#chat-title').textContent='数据看板';$('#chat-subtitle').textContent='仅管理员可见 · 运营与运行监控';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;updateGuestBanner(null);return;}
  if(mode==='ops'){$('#chat-title').textContent='运营平台';$('#chat-subtitle').textContent='仅管理员可见 · 微信站内信发送与投递追踪';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;updateGuestBanner(null);return;}
  if(!user&&mode==='workspace'){
@@ -288,16 +288,73 @@ function renderModelControls(){
   return;
  }
  const cur=selected.model||'';
- const list=modelOptions.length?modelOptions:(cur?[{id:cur,name:cur}]:[]);
- const items=cur&&!list.some(m=>m.id===cur)?[{id:cur,name:cur},...list]:list;
- const fp=items.map(m=>`${m.id}:${m.name}`).join('|');
+ const curPricing=selected.modelPricing||null;
+ const list=modelOptions.length?modelOptions:(cur?[{id:cur,name:cur,rateLabel:curPricing?.rateLabel}]:[]);
+ const items=cur&&!list.some(m=>m.id===cur)?[{id:cur,name:cur,rateLabel:curPricing?.rateLabel},...list]:list;
+ const fp=items.map(m=>`${m.id}:${m.name}:${m.rateLabel||''}`).join('|');
  if(sel.dataset.fp!==fp){
   sel.dataset.fp=fp;
-  sel.replaceChildren(...items.map(m=>{const o=document.createElement('option');o.value=m.id;o.textContent=m.name&&m.name!==m.id?`${m.name} (${m.id})`:m.id;return o;}));
+  sel.replaceChildren(...items.map(m=>{const o=document.createElement('option');o.value=m.id;const base=m.name&&m.name!==m.id?`${m.name} (${m.id})`:m.id;o.textContent=m.rateLabel?`${base} · ${m.rateLabel}`:base;return o;}));
  }
  if(cur)sel.value=cur;
  sel.disabled=modelSwitching||!items.length;
 }
+function renderUsageCard(){
+ const card=$('#usage-card');
+ if(!card)return;
+ if(!selected||readOnly||mode!=='workspace'){card.hidden=true;return;}
+ const u=selected.usageSummary,p=selected.modelPricing;
+ card.hidden=false;
+ $('#usage-today').textContent=Number(u?.todayCredits||0).toLocaleString('zh-CN');
+ $('#usage-month').textContent=Number(u?.monthCredits||0).toLocaleString('zh-CN');
+ const rate=p?`${p.tierLabel} ${p.rateLabel}`:'1x';
+ $('#usage-rate').textContent=`当前模型 ${rate} · 点击查看明细`;
+}
+async function openUsageDialog(){
+ if(!selected)return;
+ setSidebar(false);
+ const dlg=$('#usage-dialog'),kpis=$('#usage-dialog-kpis'),modelsBox=$('#usage-dialog-models'),tiersBox=$('#usage-dialog-tiers'),modelLine=$('#usage-dialog-model'),note=$('#usage-dialog-note');
+ modelLine.textContent='正在读取点数明细…';
+ kpis.replaceChildren();modelsBox.replaceChildren();tiersBox.replaceChildren();note.textContent='';
+ if(!dlg.open)dlg.showModal();
+ try{
+  const data=await api(`/assistants/${selected.id}/usage`);
+  const u=data.usage,cp=data.currentPricing;
+  modelLine.textContent=`当前模型：${data.currentModel||'默认'}${cp?` [${cp.tierLabel}·${cp.rateLabel}]`:''} · 公测期仅统计展示，暂不扣费`;
+  const makeKpi=(label,val,sub)=>{const box=document.createElement('div');box.className='usage-kpi';const l=document.createElement('span');l.textContent=label;const s=document.createElement('strong');s.textContent=`${Number(val||0).toLocaleString('zh-CN')} 点`;const m=document.createElement('small');m.textContent=sub;box.append(l,s,m);return box;};
+  kpis.replaceChildren(
+   makeKpi('今日已用',u.today.credits,`${u.today.turns} 轮`),
+   makeKpi(`本月（${u.monthKey}）`,u.month.credits,`${u.month.turns} 轮`),
+   makeKpi('历史累计',u.total.credits,`${u.total.turns} 轮`)
+  );
+  if(!u.monthByModel?.length){
+   const empty=document.createElement('p');empty.className='muted';empty.textContent='本月还没有模型消耗记录。';modelsBox.replaceChildren(empty);
+  }else{
+   modelsBox.replaceChildren(...u.monthByModel.map(item=>{
+    const row=document.createElement('div');row.className='usage-model-row';
+    const left=document.createElement('div');
+    const title=document.createElement('strong');title.textContent=item.model;
+    const tag=document.createElement('span');tag.className='usage-rate-pill';tag.textContent=`${item.tierLabel}·${item.rateLabel}`;
+    left.append(title,tag);
+    const right=document.createElement('span');right.className='usage-model-val';right.textContent=`${Number(item.credits||0).toLocaleString('zh-CN')} 点 · ${item.turns} 轮`;
+    row.append(left,right);return row;
+   }));
+  }
+  tiersBox.replaceChildren(...(u.tiers||[]).map(t=>{
+   const row=document.createElement('div');row.className='usage-tier-row';
+   const head=document.createElement('div');
+   const name=document.createElement('strong');name.textContent=`${t.tierLabel}档`;
+   const pill=document.createElement('span');pill.className='usage-rate-pill';pill.textContent=t.rateLabel;
+   head.append(name,pill);
+   const ex=document.createElement('small');ex.className='muted';ex.textContent=t.examples;
+   row.append(head,ex);return row;
+  }));
+  note.textContent='计点规则：加权 Token = 未缓存输入×1 + 缓存读取×0.1 + 输出×5，每 10,000 加权 Token = 1 点 × 模型倍率（有消耗时单轮最低 1 点）。微信与网页发送 /usage 也可随时查询。';
+ }catch(error){
+  modelLine.textContent=error.message||'读取点数明细失败';
+ }
+}
+$('#usage-card').onclick=()=>{void openUsageDialog();};
 async function loadModels(id){
  if(!id||readOnly||mode!=='workspace'||!selected?.canSwitchModel||modelLoadedFor===id)return;
  modelLoadedFor=id;

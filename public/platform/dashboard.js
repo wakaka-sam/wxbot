@@ -215,6 +215,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
     tokUserCard.append(tokUserHead);
 
     const pickVal = row => tokenWindow === 'today' ? row.todayTokens : tokenWindow === '7d' ? row.last7dTokens : row.totalTokens;
+    const pickCredits = row => tokenWindow === 'today' ? (row.todayCredits ?? 0) : tokenWindow === '7d' ? (row.last7dCredits ?? 0) : (row.credits ?? 0);
     const pickTurns = row => tokenWindow === 'today' ? (row.todayTurns ?? row.turns) : tokenWindow === '7d' ? (row.last7dTurns ?? row.turns) : row.turns;
     const pickInput = row => tokenWindow === 'today' ? (row.todayInputTokens ?? row.inputTokens) : tokenWindow === '7d' ? (row.last7dInputTokens ?? row.inputTokens) : row.inputTokens;
     const pickCached = row => tokenWindow === 'today' ? (row.todayCachedReadTokens ?? row.cachedReadTokens) : tokenWindow === '7d' ? (row.last7dCachedReadTokens ?? row.cachedReadTokens) : row.cachedReadTokens;
@@ -251,7 +252,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
         const right = el('div', 'dash-user-stats');
         right.append(
           el('strong', '', fmtTokens(val)),
-          el('small', 'muted', `占比 ${sharePct}%`),
+          el('small', 'muted', `折算 ${Number(pickCredits(tu)).toLocaleString('zh-CN')} 点 · ${sharePct}%`),
           el('small', 'muted', tokenWindow === 'total' ? `今日 ${fmtTokens(tu.todayTokens)}` : `总 ${fmtTokens(tu.totalTokens)}`)
         );
         btn.append(left, right);
@@ -271,10 +272,10 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
 
     const tokStrip = el('div', 'dash-token-summary');
     for (const [k, v] of [
-      ['今日用量', fmtTokens(tok.today.totalTokens)],
-      ['近 7 日', fmtTokens(tok.last7d.totalTokens)],
-      ['近 30 日', fmtTokens(tok.last30d.totalTokens)],
-      ['思考 Token', fmtTokens(tok.total.thoughtTokens)],
+      ['今日用量', `${fmtTokens(tok.today.totalTokens)}（${Number(tok.today.credits || 0).toLocaleString('zh-CN')} 点）`],
+      ['近 7 日', `${fmtTokens(tok.last7d.totalTokens)}（${Number(tok.last7d.credits || 0).toLocaleString('zh-CN')} 点）`],
+      ['近 30 日', `${fmtTokens(tok.last30d.totalTokens)}（${Number(tok.last30d.credits || 0).toLocaleString('zh-CN')} 点）`],
+      ['累计折算', `${Number(tok.total.credits || 0).toLocaleString('zh-CN')} 点`],
     ]) {
       const box = el('div', 'dash-feature-item');
       box.append(el('span', 'dash-kv-k', k), el('strong', '', v));
@@ -291,8 +292,8 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
         const row = el('div', 'dash-model-row');
         const headRow = el('div', 'dash-meter-head');
         headRow.append(
-          el('strong', '', bm.model),
-          el('span', '', `${fmtTokens(bm.totalTokens)}（${sharePct}%）`)
+          el('strong', '', `${bm.model}${bm.rateLabel ? ` [${bm.tierLabel || '标准'}·${bm.rateLabel}]` : ''}`),
+          el('span', '', `${fmtTokens(bm.totalTokens)} · ${Number(bm.credits || 0).toLocaleString('zh-CN')} 点（${sharePct}%）`)
         );
         const subRow = el('small', 'muted', `${bm.turns} 轮 · 输入 ${fmtTokens(bm.inputTokens)} · 缓存 ${fmtTokens(bm.cachedReadTokens)} · 输出 ${fmtTokens(bm.outputTokens)}${bm.thoughtTokens ? ` · 思考 ${fmtTokens(bm.thoughtTokens)}` : ''}`);
         row.append(headRow, progressBar(sharePct, 'green'), subRow);

@@ -74,20 +74,18 @@ test('Feature 2: /new command, POST /new-session, and GET/POST model endpoints w
     const admin = f.client();
     await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' });
 
-    // Unprivileged user cannot access GET /models or POST /model
-    assert.equal((await alice.request(`/api/assistants/${aid}/models`)).status, 403);
-    assert.equal((await alice.request(`/api/assistants/${aid}/model`, { model: 'claude-opus-5-5-high' })).status, 403);
+    // Registered user can access GET /models and POST /model by default; guest cannot
+    const guest = f.client();
+    assert.equal((await guest.request('/api/guest', {})).status, 200);
+    const gid = (await guest.request('/api/assistants')).data.assistants[0].id;
+    assert.equal((await guest.request(`/api/assistants/${gid}/models`)).status, 403);
+    assert.equal((await guest.request(`/api/assistants/${gid}/model`, { model: 'claude-opus-5-5-high' })).status, 403);
 
-    // Grant alice model-switch access via admin endpoint
-    const aliceUserId = f.app.store.assistant(aid).user_id;
-    const grantRes = await admin.request(`/api/admin/users/${aliceUserId}/model-switch`, { enabled: true });
-    assert.equal(grantRes.status, 200);
-    assert.equal(grantRes.data.canSwitchModel, true);
-
-    // GET /models returns list and current model for authorized user
+    // GET /models returns list with pricing metadata for registered user
     const listRes = await alice.request(`/api/assistants/${aid}/models`);
     assert.equal(listRes.status, 200);
     assert.equal(listRes.data.models.length, 3);
+    assert.ok(listRes.data.models[0].rateLabel);
 
     // Admin readOnly cannot access GET /models or POST /model or POST /new-session
     assert.equal((await admin.request(`/api/assistants/${aid}/models`)).status, 403);

@@ -83,8 +83,8 @@ test('/modellist 与 /model 切换、跨重启持久化、用户隔离、不打�
     const listRes = await post(alice, aid, '/modellist');
     assert.equal(listRes.status, 202);
     assert.match(listRes.data.reply.text, /可选模型（共 5 个）/);
-    assert.match(listRes.data.reply.text, /1\. gemini-4-neon-high — Gemini 4 Neon \(High\) \[当前·默认\]/);
-    assert.match(listRes.data.reply.text, /3\. claude-opus-5-5-high — Claude Opus 5\.5 \(High\)/);
+    assert.match(listRes.data.reply.text, /1\. gemini-4-neon-high — Gemini 4 Neon \(High\) \[标准·1x\] \[当前·默认\]/);
+    assert.match(listRes.data.reply.text, /3\. claude-opus-5-5-high — Claude Opus 5\.5 \(High\) \[旗舰·2\.5x\]/);
 
     const aliasRes = await post(alice, aid, '/models refresh');
     assert.equal(aliasRes.status, 202);
@@ -132,7 +132,7 @@ test('/modellist 与 /model 切换、跨重启持久化、用户隔离、不打�
     await f.restart();
     attachList();
     assert.equal(f.app.engine.runtimes.get(aid).harness.model, 'claude-sonnet-5-5-high');
-    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /4\. claude-sonnet-5-5-high — Claude Sonnet 5\.5 \(High\) \[当前\]/);
+    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /4\. claude-sonnet-5-5-high — Claude Sonnet 5\.5 \(High\) \[标准·1x\] \[当前\]/);
 
     // Unknown model & invalid args return helpful error without changing model
     const badRes = await post(alice, aid, '/model does-not-exist');
@@ -278,10 +278,12 @@ rl.on("line", line => {
   }
 });
 
-test('/model 与 /modellist 默认仅对 admin 和特定授权用户可见可用，普通用户与游客完全隐藏', async () => {
+test('/model 与 /modellist 默认向正式注册用户开放、引导游客绑定，并支持 authorized 严格模式与单用户启停', async () => {
   clearModelCache();
+  const prevPolicy = process.env.PLATFORM_MODEL_SWITCH_POLICY;
   const prevAllow = process.env.PLATFORM_MODEL_SWITCH_USERS;
   const prevModel = process.env.PLATFORM_MODEL;
+  delete process.env.PLATFORM_MODEL_SWITCH_POLICY;
   delete process.env.PLATFORM_MODEL_SWITCH_USERS;
   process.env.PLATFORM_MODEL = 'gpt-6-luna';
   const f = await fixture();
@@ -294,13 +296,49 @@ test('/model 与 /modellist 默认仅对 admin 和特定授权用户可见可用
     const guest = f.client();
     assert.equal((await guest.request('/api/guest', {})).status, 200);
     const gid = (await guest.request('/api/assistants')).data.assistants[0].id;
+    const guestUid = f.app.store.assistant(gid).user_id;
 
     const admin = f.client();
     assert.equal((await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' })).status, 200);
     const adminAssistants = (await admin.request('/api/assistants')).data.assistants;
     const adminAid = adminAssistants[0].id;
 
-    // 1. Unprivileged user and guest: hidden in snapshot, /help, /settings, commands, and HTTP APIs
+    // 1. Default policy (registered): registered user & admin can switch models; guest gets bind nudge
+    assert.equal((await alice.request(`/api/assistants/${aid}`)).data.assistant.canSwitchModel, true);
+    assert.match((await post(alice, aid, '/help')).data.reply.text, /\/modellist/);
+    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /可选模型（共 5 个）/);
+    const aliceModelsApi = await alice.request(`/api/assistants/${aid}/models`);
+    assert.equal(aliceModelsApi.status, 200);
+    assert.equal(aliceModelsApi.data.models[2].rateLabel, '2.5x');
+    assert.match((await post(alice, aid, '/model claude-opus-5-5-high')).data.reply.text, /已切换模型为.*\[旗舰·2\.5x\]/);
+
+    // Guest under default policy: cannot switch via API, gets friendly bind prompt via slash commands
+    assert.equal((await guest.request(`/api/assistants/${gid}`)).data.assistant.canSwitchModel, false);
+    assert.equal((await guest.request(`/api/assistants/${gid}/models`)).status, 403);
+    assert.equal((await guest.request(`/api/assistants/${gid}/model`, { model: 'claude-opus-5-5-high' })).status, 403);
+    assert.match((await post(guest, gid, '/modellist')).data.reply.text, /绑定正式账号/);
+    assert.match((await post(guest, gid, '/model')).data.reply.text, /绑定正式账号/);
+
+    // Ordinary user cannot call admin grant endpoint
+    assert.equal((await alice.request(`/api/admin/users/${aliceUid}/model-switch`, { enabled: true })).status, 403);
+
+    // Admin can explicitly revoke a registered user even in registered mode, falling back to default model
+    const revokeInReg = await admin.request(`/api/admin/users/${aliceUid}/model-switch`, { enabled: false });
+    assert.equal(revokeInReg.status, 200);
+    assert.equal(revokeInReg.data.canSwitchModel, false);
+    const afterRevokeInReg = (await alice.request(`/api/assistants/${aid}`)).data.assistant;
+    assert.equal(afterRevokeInReg.canSwitchModel, false);
+    assert.equal(afterRevokeInReg.model, 'gpt-6-luna');
+    assert.equal((await alice.request(`/api/assistants/${aid}/models`)).status, 403);
+    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /未知命令/);
+
+    // Resetting override restores policy default for alice
+    const resetRes = await admin.request(`/api/admin/users/${aliceUid}/model-switch`, { reset: true });
+    assert.equal(resetRes.status, 200);
+    assert.equal(resetRes.data.canSwitchModel, true);
+
+    // 2. Strict policy (authorized): hidden for ordinary users & guests unless explicitly granted
+    process.env.PLATFORM_MODEL_SWITCH_POLICY = 'authorized';
     for (const [client, id] of [[alice, aid], [guest, gid]]) {
       const snap = (await client.request(`/api/assistants/${id}`)).data.assistant;
       assert.equal(snap.canSwitchModel, false);
@@ -328,10 +366,7 @@ test('/model 与 /modellist 默认仅对 admin 和特定授权用户可见可用
       assert.equal((await client.request(`/api/assistants/${id}/model`, { model: 'claude-opus-5-5-high' })).status, 403);
     }
 
-    // Ordinary user cannot call admin grant endpoint
-    assert.equal((await alice.request(`/api/admin/users/${aliceUid}/model-switch`, { enabled: true })).status, 403);
-
-    // 2. Admin can see and use /modellist, /model, /help, /settings, and HTTP APIs on own assistant
+    // Admin can still see and use /modellist, /model in authorized mode
     const adminSnap = (await admin.request(`/api/assistants/${adminAid}`)).data.assistant;
     assert.equal(adminSnap.canSwitchModel, true);
     assert.match((await post(admin, adminAid, '/help')).data.reply.text, /\/modellist/);
@@ -340,26 +375,21 @@ test('/model 与 /modellist 默认仅对 admin 和特定授权用户可见可用
     assert.match((await post(admin, adminAid, '/model claude-opus-5-5-high')).data.reply.text, /已切换模型为/);
     assert.equal((await admin.request(`/api/assistants/${adminAid}/models`)).status, 200);
 
-    // 3. Granting access to alice unlocks commands & APIs; revoking falls back to default model immediately
+    // Granting & revoking in authorized mode
     const grant = await admin.request(`/api/admin/users/${aliceUid}/model-switch`, { enabled: true });
     assert.equal(grant.status, 200);
     assert.equal(grant.data.canSwitchModel, true);
     assert.equal((await alice.request(`/api/assistants/${aid}`)).data.assistant.canSwitchModel, true);
-    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /可选模型（共 5 个）/);
-    assert.match((await post(alice, aid, '/model claude-opus-5-5-high')).data.reply.text, /已切换模型为/);
-    assert.equal((await alice.request(`/api/assistants/${aid}`)).data.assistant.model, 'claude-opus-5-5-high');
+    assert.match((await post(alice, aid, '/model claude-sonnet-5-5-high')).data.reply.text, /已切换模型为/);
 
-    // Revoking immediately hides controls and falls back to default model
     const revoke = await admin.request(`/api/admin/users/${aliceUid}/model-switch`, { enabled: false });
     assert.equal(revoke.status, 200);
     assert.equal(revoke.data.canSwitchModel, false);
     const afterRevoke = (await alice.request(`/api/assistants/${aid}`)).data.assistant;
     assert.equal(afterRevoke.canSwitchModel, false);
     assert.equal(afterRevoke.model, 'gpt-6-luna');
-    assert.equal((await alice.request(`/api/assistants/${aid}/models`)).status, 403);
-    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /未知命令/);
 
-    // 4. Time-limited grant expires automatically, and env allowlist grants specific usernames
+    // Time-limited grant expires automatically, and env allowlist grants specific usernames
     f.app.store.set(`feature:model-switch:${aliceUid}`, { enabled: true, expiresAt: new Date(Date.now() - 1000).toISOString() });
     assert.equal(canSwitchModel(f.app.store, f.app.store.user(aliceUid)), false);
     f.app.store.set(`feature:model-switch:${aliceUid}`, { enabled: true, expiresAt: new Date(Date.now() + 60000).toISOString() });
@@ -368,8 +398,14 @@ test('/model 与 /modellist 默认仅对 admin 和特定授权用户可见可用
 
     process.env.PLATFORM_MODEL_SWITCH_USERS = 'ALICE';
     assert.equal(canSwitchModel(f.app.store, f.app.store.user(aliceUid)), true);
-    assert.equal(canSwitchModel(f.app.store, f.app.store.user(f.app.store.assistant(gid).user_id)), false);
+    assert.equal(canSwitchModel(f.app.store, f.app.store.user(guestUid)), false);
+
+    // 3. Policy = all opens to guests too
+    process.env.PLATFORM_MODEL_SWITCH_POLICY = 'all';
+    assert.equal(canSwitchModel(f.app.store, f.app.store.user(guestUid)), true);
   } finally {
+    if (prevPolicy === undefined) delete process.env.PLATFORM_MODEL_SWITCH_POLICY;
+    else process.env.PLATFORM_MODEL_SWITCH_POLICY = prevPolicy;
     if (prevAllow === undefined) delete process.env.PLATFORM_MODEL_SWITCH_USERS;
     else process.env.PLATFORM_MODEL_SWITCH_USERS = prevAllow;
     if (prevModel === undefined) delete process.env.PLATFORM_MODEL;

@@ -1,6 +1,7 @@
 import os from 'node:os';
 import { readFileSync } from 'node:fs';
 import { assistantModel } from './models.js';
+import { modelPricing, summarizePlatformCredits } from './credits.js';
 import { RUNTIME_LIMITS } from './runtime-limits.js';
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -197,10 +198,11 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
       totalTokens: Number(r.totalTokens) || 0,
     };
   };
-  const tokensTotal = sumTokens();
-  const tokensToday = sumTokens(todayStart);
-  const tokens7d = sumTokens(day7Start);
-  const tokens30d = sumTokens(day30Start);
+  const creditStats = summarizePlatformCredits(db, { todayStart, day7Start, day30Start });
+  const tokensTotal = { ...sumTokens(), credits: creditStats.totalCredits };
+  const tokensToday = { ...sumTokens(todayStart), credits: creditStats.todayCredits };
+  const tokens7d = { ...sumTokens(day7Start), credits: creditStats.last7dCredits };
+  const tokens30d = { ...sumTokens(day30Start), credits: creditStats.last30dCredits };
   const cacheDenominator = tokensTotal.inputTokens + tokensTotal.cachedReadTokens;
   const cacheHitRate = cacheDenominator
     ? Math.round((tokensTotal.cachedReadTokens / cacheDenominator) * 1000) / 10
@@ -249,18 +251,29 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     FROM token_usage
     GROUP BY model
     ORDER BY totalTokens DESC, turns DESC
-  `).all(todayStart, day7Start).map(r => ({
-    model: r.model,
-    turns: Number(r.turns) || 0,
-    inputTokens: Number(r.inputTokens) || 0,
-    outputTokens: Number(r.outputTokens) || 0,
-    cachedReadTokens: Number(r.cachedReadTokens) || 0,
-    cachedWriteTokens: Number(r.cachedWriteTokens) || 0,
-    thoughtTokens: Number(r.thoughtTokens) || 0,
-    totalTokens: Number(r.totalTokens) || 0,
-    todayTokens: Number(r.todayTokens) || 0,
-    last7dTokens: Number(r.last7dTokens) || 0,
-  }));
+  `).all(todayStart, day7Start).map(r => {
+    const cm = creditStats.byModel.get(String(r.model || 'unknown')) || { totalCredits: 0, todayCredits: 0, last7dCredits: 0 };
+    const p = modelPricing(r.model);
+    return {
+      model: r.model,
+      tier: p.tier,
+      tierLabel: p.tierLabel,
+      multiplier: p.multiplier,
+      rateLabel: p.rateLabel,
+      turns: Number(r.turns) || 0,
+      inputTokens: Number(r.inputTokens) || 0,
+      outputTokens: Number(r.outputTokens) || 0,
+      cachedReadTokens: Number(r.cachedReadTokens) || 0,
+      cachedWriteTokens: Number(r.cachedWriteTokens) || 0,
+      thoughtTokens: Number(r.thoughtTokens) || 0,
+      totalTokens: Number(r.totalTokens) || 0,
+      todayTokens: Number(r.todayTokens) || 0,
+      last7dTokens: Number(r.last7dTokens) || 0,
+      credits: cm.totalCredits,
+      todayCredits: cm.todayCredits,
+      last7dCredits: cm.last7dCredits,
+    };
+  });
 
   // 5. Jobs & Outbox health
   const jobsByState = countMap(db.prepare('SELECT state k, COUNT(*) n FROM jobs GROUP BY state').all());
@@ -343,6 +356,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     .filter(u => tokenRowsByAssistant.has(u.assistantId))
     .map(u => {
       const tu = tokenRowsByAssistant.get(u.assistantId);
+      const cu = creditStats.byAssistant.get(u.assistantId) || { totalCredits: 0, todayCredits: 0, last7dCredits: 0 };
       return {
         id: u.id,
         username: u.username,
@@ -359,16 +373,19 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
         cachedWriteTokens: Number(tu.cachedWriteTokens) || 0,
         thoughtTokens: Number(tu.thoughtTokens) || 0,
         totalTokens: Number(tu.totalTokens) || 0,
+        credits: cu.totalCredits,
         todayTurns: Number(tu.todayTurns) || 0,
         todayInputTokens: Number(tu.todayInputTokens) || 0,
         todayOutputTokens: Number(tu.todayOutputTokens) || 0,
         todayCachedReadTokens: Number(tu.todayCachedReadTokens) || 0,
         todayTokens: Number(tu.todayTokens) || 0,
+        todayCredits: cu.todayCredits,
         last7dTurns: Number(tu.last7dTurns) || 0,
         last7dInputTokens: Number(tu.last7dInputTokens) || 0,
         last7dOutputTokens: Number(tu.last7dOutputTokens) || 0,
         last7dCachedReadTokens: Number(tu.last7dCachedReadTokens) || 0,
         last7dTokens: Number(tu.last7dTokens) || 0,
+        last7dCredits: cu.last7dCredits,
         lastUsageAt: tu.lastUsageAt || null,
       };
     })

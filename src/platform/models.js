@@ -8,6 +8,7 @@ import { AppError } from './store.js';
 import { CodexClient } from '../codex-client.js';
 import { catalogConfig, loadCodexProviderConfig } from './adapters/codex-policy.js';
 import { submitCommand } from './commands.js';
+import { modelPricing } from './credits.js';
 
 const exec = promisify(execFile);
 const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -23,11 +24,25 @@ function parseAllowlist(raw) {
   return entries;
 }
 
-export function canSwitchModel(store, user, { now = Date.now(), allowlist = process.env.PLATFORM_MODEL_SWITCH_USERS } = {}) {
+export function modelSwitchPolicy(raw = process.env.PLATFORM_MODEL_SWITCH_POLICY) {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'all') return 'all';
+  if (val === 'authorized' || val === 'allowlist' || val === 'admin') return 'authorized';
+  return 'registered';
+}
+
+export function canSwitchModel(store, user, {
+  now = Date.now(),
+  allowlist = process.env.PLATFORM_MODEL_SWITCH_USERS,
+  policy = process.env.PLATFORM_MODEL_SWITCH_POLICY,
+} = {}) {
   if (!user) return false;
   if (user.role === 'admin') return true;
+  const mode = modelSwitchPolicy(policy);
   if (store?.get) {
     const grant = store.get(`feature:model-switch:${user.id}`);
+    if (grant === false) return false;
+    if (grant && typeof grant === 'object' && grant.enabled === false) return false;
     if (grant === true) return true;
     if (grant && typeof grant === 'object' && grant.enabled === true) {
       if (!grant.expiresAt) return true;
@@ -35,6 +50,8 @@ export function canSwitchModel(store, user, { now = Date.now(), allowlist = proc
       if (Number.isFinite(exp) && exp > now) return true;
     }
   }
+  if (mode === 'all') return true;
+  if (mode === 'registered') return user.role !== 'guest';
   const allowed = parseAllowlist(allowlist);
   if (!allowed.size) return false;
   if (user.id && allowed.has(String(user.id).toLowerCase())) return true;
@@ -50,9 +67,20 @@ export function canAssistantSwitchModel(store, assistantId, options = {}) {
   return canSwitchModel(store, user, options);
 }
 
-export function setUserModelSwitchAccess(store, userId, enabled, { expiresAt = null } = {}) {
-  if (!enabled) {
+export function setUserModelSwitchAccess(store, userId, enabled, { expiresAt = null, reset = false, policy = process.env.PLATFORM_MODEL_SWITCH_POLICY } = {}) {
+  if (reset) {
     store.delete(`feature:model-switch:${userId}`);
+    return canSwitchModel(store, store.user?.(userId), { policy });
+  }
+  if (!enabled) {
+    const mode = modelSwitchPolicy(policy);
+    const target = store.user?.(userId);
+    const defaultAllowed = mode === 'all' || (mode === 'registered' && target && target.role !== 'guest');
+    if (defaultAllowed) {
+      store.set(`feature:model-switch:${userId}`, { enabled: false });
+    } else {
+      store.delete(`feature:model-switch:${userId}`);
+    }
     return false;
   }
   if (expiresAt) {
@@ -322,15 +350,18 @@ function formatModelLabel(model) {
 export function formatModelList(models, { current, defaultModelId }) {
   const currentLower = String(current || '').toLowerCase();
   const defaultLower = String(defaultModelId || '').toLowerCase();
+  const curPricing = modelPricing(current);
   const lines = models.map((m, i) => {
     const idLower = m.id.toLowerCase();
     const isCurrent = idLower === currentLower;
     const isDefault = idLower === defaultLower;
+    const pricing = modelPricing(m.id);
+    const rateTag = ` [${pricing.tierLabel}·${pricing.rateLabel}]`;
     const tag = isCurrent && isDefault ? ' [当前·默认]' : isCurrent ? ' [当前]' : isDefault ? ' [默认]' : '';
-    return `${i + 1}. ${formatModelLabel(m)}${tag}`;
+    return `${i + 1}. ${formatModelLabel(m)}${rateTag}${tag}`;
   });
-  const header = `可选模型（共 ${models.length} 个）\n当前模型：${current}${currentLower === defaultLower ? '（默认）' : `（自定义，默认：${defaultModelId}）`}`;
-  const footer = '切换：/model 模型ID 或 /model 编号（如 /model 1）；/model default 恢复默认。';
+  const header = `可选模型（共 ${models.length} 个）\n当前模型：${current} [${curPricing.tierLabel}·${curPricing.rateLabel}]${currentLower === defaultLower ? '（默认）' : `（自定义，默认：${defaultModelId}）`}`;
+  const footer = '切换：/model 模型ID 或 /model 编号（如 /model 1）；/model default 恢复默认。\n公测期按倍率统计点数暂不扣费，发送 /usage 查看个人用量与倍率说明。';
   return `${header}\n${lines.join('\n')}\n${footer}`;
 }
 
@@ -345,6 +376,15 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
     const store = engine.store;
     const sourceKey = `${source}:${key}`;
     if (!canAssistantSwitchModel(store, id)) {
+      const assistant = store.assistant?.(id);
+      const owner = assistant && store.user?.(assistant.user_id);
+      const grant = owner && store.get?.(`feature:model-switch:${owner.id}`);
+      const explicitlyDenied = grant === false || (grant && typeof grant === 'object' && grant.enabled === false);
+      if (modelSwitchPolicy() === 'registered' && owner?.role === 'guest' && !explicitlyDenied && !attachments.length) {
+        return submitCommand(engine, id, text, source, key, command, attachments, {
+          text: '游客账号暂不支持切换模型。\n发送 /account 获取专属绑定链接，或在网页端绑定正式账号后，即可免费使用 /modellist 和 /model 切换全部模型（保留原有对话、文件与微信连接）。',
+        });
+      }
       return submitCommand(engine, id, text, source, key, command, attachments);
     }
     if (attachments.length || store.db.prepare('SELECT id FROM messages WHERE assistant_id=? AND source_key=?').get(id, sourceKey)) {
@@ -370,26 +410,29 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
           const cached = modelCache.get(kind)?.models || [];
           const info = cached.find(m => m.id.toLowerCase() === current.toLowerCase());
           const label = info ? formatModelLabel(info) : current;
+          const pricing = modelPricing(current);
           outcome = {
-            text: `当前模型：${label}${isCustom ? `（自定义，默认：${def}）` : '（默认）'}\n用法：/model <模型ID或编号> 切换模型；/model default 恢复默认；/modellist 查看全部可选模型。`,
+            text: `当前模型：${label} [${pricing.tierLabel}·${pricing.rateLabel}]${isCustom ? `（自定义，默认：${def}）` : '（默认）'}\n用法：/model <模型ID或编号> 切换模型；/model default 恢复默认；/modellist 查看全部可选模型与倍率；/usage 查看点数用量。`,
           };
         } else if (/^(default|reset|默认)$/i.test(arg)) {
           const alreadyDefault = !isCustom && current.toLowerCase() === def.toLowerCase();
+          const defPricing = modelPricing(def);
           outcome = {
             text: alreadyDefault
-              ? `当前已在使用默认模型：${def}。`
-              : `已恢复默认模型：${def}。\n${runtime?.active ? '当前回复不受影响，新模型将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
+              ? `当前已在使用默认模型：${def} [${defPricing.tierLabel}·${defPricing.rateLabel}]。`
+              : `已恢复默认模型：${def} [${defPricing.tierLabel}·${defPricing.rateLabel}]。\n${runtime?.active ? '当前回复不受影响，新模型将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
             mutate: () => { store.delete(`assistant-model:${id}`); store.delete(`assistant-model-harness:${id}`); },
             afterCommit: () => applyRuntimeModel(engine.runtimes.get(id), def),
           };
         } else {
           const models = await listHarnessModels(engine, id);
           const chosen = resolveModelChoice(arg, models);
+          const chosenPricing = modelPricing(chosen.id);
           const alreadySame = current.toLowerCase() === chosen.id.toLowerCase() && isCustom;
           outcome = {
             text: alreadySame
-              ? `当前已在使用模型：${formatModelLabel(chosen)}。`
-              : `已切换模型为：${formatModelLabel(chosen)}。\n${runtime?.active ? '当前回复不受影响，新模型将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
+              ? `当前已在使用模型：${formatModelLabel(chosen)} [${chosenPricing.tierLabel}·${chosenPricing.rateLabel}]。`
+              : `已切换模型为：${formatModelLabel(chosen)} [${chosenPricing.tierLabel}·${chosenPricing.rateLabel}]。\n${runtime?.active ? '当前回复不受影响，新模型将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
             mutate: () => { store.set(`assistant-model:${id}`, chosen.id); store.set(`assistant-model-harness:${id}`, kind); },
             afterCommit: () => applyRuntimeModel(engine.runtimes.get(id), chosen.id),
           };
@@ -405,7 +448,12 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
 
 export async function switchAssistantModel(engine, id, query) {
   if (!canAssistantSwitchModel(engine.store, id)) {
-    throw new AppError(403, '当前账号暂未开放模型切换权限', 'MODEL_SWITCH_FORBIDDEN');
+    const assistant = engine.store.assistant?.(id);
+    const owner = assistant && engine.store.user?.(assistant.user_id);
+    const msg = modelSwitchPolicy() === 'registered' && owner?.role === 'guest'
+      ? '游客账号暂不支持切换模型，请先绑定正式账号'
+      : '当前账号暂未开放模型切换权限';
+    throw new AppError(403, msg, 'MODEL_SWITCH_FORBIDDEN');
   }
   const runtime = engine.runtimes.get(id);
   const kind = harnessKindFor(runtime);
@@ -418,7 +466,7 @@ export async function switchAssistantModel(engine, id, query) {
     runtime?.harness?.setModel?.(defModel);
     engine.store.audit(engine.store.assistant(id).user_id, 'model-switch', defModel);
     engine.publish(id, 'assistant', engine.snapshot(id));
-    return { model: defModel, isDefault: true, assistant: engine.snapshot(id) };
+    return { model: defModel, pricing: modelPricing(defModel), isDefault: true, assistant: engine.snapshot(id) };
   }
   const models = await listHarnessModels(engine, id);
   const chosen = resolveModelChoice(raw, models);
@@ -427,5 +475,5 @@ export async function switchAssistantModel(engine, id, query) {
   runtime?.harness?.setModel?.(chosen.id);
   engine.store.audit(engine.store.assistant(id).user_id, 'model-switch', chosen.id);
   engine.publish(id, 'assistant', engine.snapshot(id));
-  return { model: chosen.id, label: formatModelLabel(chosen), isDefault: chosen.id === defModel, assistant: engine.snapshot(id) };
+  return { model: chosen.id, label: formatModelLabel(chosen), pricing: modelPricing(chosen.id), isDefault: chosen.id === defModel, assistant: engine.snapshot(id) };
 }

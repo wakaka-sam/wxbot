@@ -343,3 +343,30 @@ dialog{width:min(440px,calc(100vw - 32px));max-height:90dvh;overflow:auto;border
 .wh-docs-body p{margin:0}
 .wh-docs-body ul{margin:0;padding-left:18px;display:grid;gap:4px}
 .wh-docs-body code{background:#eeede7;padding:1px 5px;border-radius:5px;font-size:11.5px}
+.usage-card{display:grid;gap:6px;width:calc(100% - 16px);margin:10px 8px 4px;padding:11px 12px;border:1px solid #dfe5db;border-radius:11px;background:#fff;text-align:left;transition:border-color .15s,background .15s}
+.usage-card:hover{border-color:#bfd6c6;background:#f7fbf8}
+.usage-card-top{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:600;color:#2c352d}
+.usage-badge{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:600;background:#e7f3eb;color:#176848;white-space:nowrap}
+.usage-card-metrics{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-size:12px;color:#5c635a}
+.usage-card-metrics strong{font-size:14px;font-weight:650;color:#1e2620}
+.usage-card small{font-size:11px;color:var(--muted);line-height:1.4}
+.usage-dialog{width:min(520px,calc(100vw - 24px))}
+.usage-dialog-heading{display:flex;align-items:center;gap:8px;min-width:0}
+.usage-dialog-heading h2{margin:0}
+.usage-kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:14px 0 18px}
+.usage-kpi{border:1px solid #e7e5dd;border-radius:10px;padding:10px 12px;background:#faf9f5;display:grid;gap:3px}
+.usage-kpi span{font-size:11.5px;color:var(--muted)}
+.usage-kpi strong{font-size:17px;font-weight:650;color:#1f2720}
+.usage-kpi small{font-size:11px;color:#6f736b}
+.usage-section{margin:14px 0}
+.usage-section h3{font-size:13.5px;font-weight:600;margin:0 0 8px;color:#2b312a}
+.usage-model-list,.usage-tier-list{display:grid;gap:7px}
+.usage-model-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid #eceae2;border-radius:9px;background:#fcfbf8;font-size:12.5px}
+.usage-model-row>div{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
+.usage-model-row strong{font-size:12.5px;color:#232823;word-break:break-all}
+.usage-model-val{font-size:12px;color:#35543a;font-weight:600;white-space:nowrap}
+.usage-rate-pill{display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;font-size:10.5px;font-weight:600;background:#eef3ec;color:#35543a;white-space:nowrap}
+.usage-tier-row{display:grid;gap:3px;padding:8px 10px;border:1px solid #eceae2;border-radius:9px;background:#faf9f5}
+.usage-tier-row>div{display:flex;align-items:center;gap:6px;font-size:12.5px;color:#262b26}
+.usage-formula-note{margin-top:10px;font-size:12px;line-height:1.6}
+@media(max-width:520px){.usage-kpis{grid-template-columns:1fr}}
