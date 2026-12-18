@@ -313,23 +313,22 @@ function renderUsageCard(){
 async function openUsageDialog(){
  if(!selected)return;
  setSidebar(false);
- const dlg=$('#usage-dialog'),kpis=$('#usage-dialog-kpis'),modelsBox=$('#usage-dialog-models'),tiersBox=$('#usage-dialog-tiers'),modelLine=$('#usage-dialog-model'),note=$('#usage-dialog-note');
+ const dlg=$('#usage-dialog'),kpis=$('#usage-dialog-kpis'),modelsBox=$('#usage-dialog-models'),modelLine=$('#usage-dialog-model'),note=$('#usage-dialog-note');
  modelLine.textContent='正在读取点数明细…';
- kpis.replaceChildren();modelsBox.replaceChildren();tiersBox.replaceChildren();note.textContent='';
+ kpis.replaceChildren();modelsBox.replaceChildren();note.textContent='';
  if(!dlg.open)dlg.showModal();
  try{
   const data=await api(`/assistants/${selected.id}/usage`);
   const u=data.usage,cp=data.currentPricing;
-  const scopeDesc=u.scope?.since?`仅统计 ${u.scope.since} 起 ${u.scope.harness||'codex'} 对话`:'公测期仅统计展示';
-  modelLine.textContent=`当前模型：${data.currentModel||'默认'}${cp?` [${cp.tierLabel}·${cp.rateLabel}${cp.priceLabel?` · ${cp.priceLabel}`:''}]`:''} · ${scopeDesc}（暂不扣费）`;
+  modelLine.textContent=`当前模型：${data.currentModel||'默认'}${cp?` [${cp.tierLabel}·${cp.rateLabel}${cp.priceLabel?` · ${cp.priceLabel}`:''}]`:''}`;
   const makeKpi=(label,val,sub)=>{const box=document.createElement('div');box.className='usage-kpi';const l=document.createElement('span');l.textContent=label;const s=document.createElement('strong');s.textContent=`${Number(val||0).toLocaleString('zh-CN')} 点`;const m=document.createElement('small');m.textContent=sub;box.append(l,s,m);return box;};
   kpis.replaceChildren(
    makeKpi('今日已用',u.today.credits,`${u.today.turns} 轮`),
    makeKpi(`本月（${u.monthKey}）`,u.month.credits,`${u.month.turns} 轮`),
-   makeKpi(u.scope?.since?`${u.scope.since.slice(5)} 起累计`:'计点累计',u.total.credits,`${u.total.turns} 轮`)
+   makeKpi('累计已用',u.total.credits,`${u.total.turns} 轮`)
   );
   if(!u.monthByModel?.length){
-   const empty=document.createElement('p');empty.className='muted';empty.textContent='统计范围内还没有 Codex 模型消耗记录。';modelsBox.replaceChildren(empty);
+   const empty=document.createElement('p');empty.className='muted';empty.textContent='本月还没有模型消耗记录。';modelsBox.replaceChildren(empty);
   }else{
    modelsBox.replaceChildren(...u.monthByModel.map(item=>{
     const row=document.createElement('div');row.className='usage-model-row';
@@ -341,16 +340,7 @@ async function openUsageDialog(){
     row.append(left,right);return row;
    }));
   }
-  tiersBox.replaceChildren(...(u.tiers||[]).map(t=>{
-   const row=document.createElement('div');row.className='usage-tier-row';
-   const head=document.createElement('div');
-   const name=document.createElement('strong');name.textContent=`${t.tierLabel}档`;
-   const pill=document.createElement('span');pill.className='usage-rate-pill';pill.textContent=t.priceLabel?`${t.rateLabel} · ${t.priceLabel}`:t.rateLabel;
-   head.append(name,pill);
-   const ex=document.createElement('small');ex.className='muted';ex.textContent=t.examples;
-   row.append(head,ex);return row;
-  }));
-  note.textContent='计点规则：参考 OpenRouter 各模型每百万 Token 美元单价（输入 / 缓存读 / 输出分别计价），按 $1 = 1,000 点折算（单轮有消耗最低 1 点），以 GPT-6 Luna 为 1x 基准。微信与网页发送 /usage 也可随时查询。';
+  note.textContent='发送 /modellist 查看全部模型倍率。';
  }catch(error){
   modelLine.textContent=error.message||'读取点数明细失败';
  }

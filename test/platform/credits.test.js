@@ -121,11 +121,13 @@ test('/usage、/status、GET /usage 与管理员看板仅统计 2026-12-17 起 C
     // /usage & aliases /credits, /quota
     const usageCmd = await post(alice, aid, '/usage');
     assert.equal(usageCmd.status, 202);
-    assert.match(usageCmd.data.reply.text, /2026-12-17 起 codex/);
+    assert.match(usageCmd.data.reply.text, /点数用量统计/);
     assert.match(usageCmd.data.reply.text, /今日已用：447 点（2 轮）/);
+    assert.match(usageCmd.data.reply.text, /累计已用：447 点（2 轮）/);
     assert.match(usageCmd.data.reply.text, /gpt-6\.3-astra \[旗舰·80x\]：440 点/);
     assert.match(usageCmd.data.reply.text, /gpt-6-luna \[经济·1x\]：7 点/);
-    assert.doesNotMatch(usageCmd.data.reply.text, /gemini-4-neon-high/);
+    assert.match(usageCmd.data.reply.text, /发送 \/modellist 查看全部模型倍率。$/);
+    assert.doesNotMatch(usageCmd.data.reply.text, /计点规则|公测期免费计点|档位参考|gemini-4-neon-high/);
 
     assert.match((await post(alice, aid, '/credits')).data.reply.text, /今日已用：447 点/);
     assert.match((await post(alice, aid, '/quota')).data.reply.text, /今日已用：447 点/);

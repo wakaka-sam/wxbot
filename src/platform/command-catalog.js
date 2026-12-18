@@ -6,7 +6,7 @@ export const COMMANDS=[
  {name:'collection',summary:'查询收藏、标签和稍后读',usage:'/collection [list|unread]；/collection show|read|unread|delete ID；/collection tags ID 标签1,标签2；/collection search 关键词；/collection tag 标签；/collection export',example:'/collection unread'},
  {name:'help',summary:'查看全部命令和用法',usage:'/help [命令名]',example:'/help task'},
  {name:'status',summary:'查看连接、执行、队列、点数和微信额度',usage:'/status',example:'/status'},
- {name:'usage',summary:'查看个人点数用量与模型倍率（公测免费）',usage:'/usage',example:'/usage'},
+ {name:'usage',summary:'查看个人点数用量',usage:'/usage',example:'/usage'},
  {name:'settings',summary:'查看模型、时区和功能限制',usage:'/settings',example:'/settings'},
  {name:'model',summary:'查看或切换当前对话模型',usage:'/model；/model <模型ID或编号>；/model default',example:'/model claude-opus-5-5-high',restricted:'model-switch'},
  {name:'modellist',summary:'查看可选模型列表',usage:'/modellist [refresh]',example:'/modellist',restricted:'model-switch'},

@@ -450,15 +450,12 @@ export function formatCredits(count) {
 
 export function formatUsageCommandText(summary, { currentModel, isGuest = false, guestTurns = null } = {}) {
   const curPricing = modelPricing(currentModel);
-  const scopeNote = summary.scope?.since
-    ? `${summary.scope.since} 起${summary.scope.harness && summary.scope.harness !== 'all' ? ` ${summary.scope.harness}` : ''} 对话`
-    : '全部记录';
   const lines = [
-    `点数用量统计（公测期免费计点，暂不扣费 · 仅统计 ${scopeNote}）`,
+    '点数用量统计',
     `当前模型：${currentModel || '默认'} [${curPricing.tierLabel}·${curPricing.rateLabel} · ${curPricing.priceLabel}]`,
     `今日已用：${formatCredits(summary.today.credits)}（${summary.today.turns} 轮）`,
     `本月已用（${summary.monthKey}）：${formatCredits(summary.month.credits)}（${summary.month.turns} 轮）`,
-    `计点累计：${formatCredits(summary.total.credits)}（${summary.total.turns} 轮）`,
+    `累计已用：${formatCredits(summary.total.credits)}（${summary.total.turns} 轮）`,
   ];
   if (isGuest && guestTurns) {
     lines.push(`游客体验额度：已用 ${guestTurns.used}/${guestTurns.limit} 轮（剩余 ${guestTurns.remaining} 轮），绑定正式账号后解锁全模型切换。`);
@@ -469,7 +466,6 @@ export function formatUsageCommandText(summary, { currentModel, isGuest = false,
       lines.push(`- ${item.model} [${item.tierLabel}·${item.rateLabel}]：${formatCredits(item.credits)}（${item.turns} 轮）`);
     }
   }
-  lines.push('计点规则：参考 OpenRouter 各模型美元单价（输入/缓存读/输出分别计价），按 $1 = 1,000 点折算（单轮有消耗时最低 1 点）。');
-  lines.push('档位参考：GPT-6 Luna 1x（$0.1/$0.5）｜Sol 20x（$2/$10）｜Astra 80x–100x（$8–$10/$40–$50）。发送 /modellist 查看全部模型倍率。');
+  lines.push('发送 /modellist 查看全部模型倍率。');
   return lines.join('\n');
 }
