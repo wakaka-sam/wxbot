@@ -7,7 +7,7 @@ import { RUNTIME_LIMITS } from './runtime-limits.js';
 import { splitWechatText } from './wechat-split.js';
 import { parseCommand,submitCommand } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
-import {submitModelCommand,assistantModel,savedAssistantModel,canAssistantSwitchModel} from './models.js';
+import {submitModelCommand,assistantModel,savedAssistantModel,assistantEffort,savedAssistantEffort,defaultReasoningEffort,canAssistantSwitchModel} from './models.js';
 import {assistantCreditPreview,modelPricing,shanghaiBoundaries,summarizePlatformCredits} from './credits.js';
 import {notificationPreferences,isQuiet,notificationKind,buildDigests,tickWindowReminders,windowReminderInvalid} from './notification-preferences.js';
 import {Organizer} from './organizer.js';
@@ -109,7 +109,8 @@ export class Engine extends EventEmitter {
       }});
       const defaultKind=process.env.PLATFORM_HARNESS==='agy'?'agy':'codex';
       const savedModel=savedAssistantModel(this.store,a.id,defaultKind);
-      const harness=this.harnessFactory({dir:join(dir,'harness'),userId:a.user_id,...(savedModel?{model:savedModel}:{})});
+      const savedEffort=savedAssistantEffort(this.store,a.id);
+      const harness=this.harnessFactory({dir:join(dir,'harness'),userId:a.user_id,...(savedModel?{model:savedModel}:{}),...(savedEffort?{reasoningEffort:savedEffort}:{})});
       const resolvedKind=harness?.kind||defaultKind;
       if(resolvedKind!==defaultKind){
         const kindModel=savedAssistantModel(this.store,a.id,resolvedKind);
@@ -138,7 +139,7 @@ export class Engine extends EventEmitter {
     r.connectionStop=stopping.finally(()=>{r.connectionStop=null;if(!this.closed&&this.connected(id))this.wake(id);});
     return r.connectionStop;
   }
-  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0,curModel=assistantModel(this.store,id,r);return {...a,model:curModel,modelPricing:modelPricing(curModel),usageSummary:assistantCreditPreview(this.store.db,id),canSwitchModel:canAssistantSwitchModel(this.store,id),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
+  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0,curModel=assistantModel(this.store,id,r);return {...a,model:curModel,effort:assistantEffort(this.store,id,r),defaultEffort:defaultReasoningEffort(),modelPricing:modelPricing(curModel),usageSummary:assistantCreditPreview(this.store.db,id),canSwitchModel:canAssistantSwitchModel(this.store,id),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
   list(userId){return this.store.assistants(userId).map(a=>{const s=this.snapshot(a.id);return {...s,connection:{...s.connection,qr:undefined}};});}
   adminUsers(){
     const assistants=new Map(this.store.assistants().map(a=>[a.user_id,a]));
@@ -189,7 +190,7 @@ export class Engine extends EventEmitter {
     if(typeof text!=='string'||(!text.trim()&&!attachments.length)||text.length>20000)throw new AppError(400,'消息须为 1–20000 个字符');
     if(typeof key!=='string'||key.length>500)throw new AppError(400,'请求标识无效');
     const command=parseCommand(text);if(command){
-      const handler=command.name==='memory'?submitMemoryCommand:['model','modellist'].includes(command.name)?submitModelCommand:submitCommand;
+      const handler=command.name==='memory'?submitMemoryCommand:['model','modellist','effort'].includes(command.name)?submitModelCommand:submitCommand;
       return handler(this,id,text.trim(),source,key,command,attachments);
     }
     if(source==='web')this.requireConnected(id);
@@ -233,6 +234,38 @@ export class Engine extends EventEmitter {
     const size=1200-Array.from(prefix).length;
     const chunks=splitWechatText(text,size,{preserveExact:Boolean(prefix)});
     return chunks.map((chunk,i)=>({id:uuidFor(`${key}:${i}`),payload:{text:prefix+chunk,binding:{accountId:binding.id,userId:binding.userId}}}));
+  }
+  notifyAdminsFeedback(feedback){
+    if(!feedback?.id)return;
+    const roleLabel=feedback.role==='admin'?'管理员':feedback.role==='guest'?'游客':'正式账号';
+    const sourceLabel=feedback.source==='wechat'?'微信':'网页';
+    const noticeText=[
+      `📩 收到用户反馈 [#${feedback.id.slice(0,8)}]`,
+      `用户：${feedback.username}（${roleLabel}）· 来源：${sourceLabel}`,
+      `模型：${feedback.model||'默认'} · 思考：${feedback.effort||defaultReasoningEffort()}`,
+      `内容：${feedback.content}`,
+    ].join('\n');
+    const wechatText=noticeText.replace(/\n+/g,'\n\n');
+    const admins=this.store.users().filter(u=>u.role==='admin');
+    let notified=false;
+    for(const admin of admins){
+      for(const a of this.store.assistants(admin.id)){
+        const sourceKey=`feedback-notice:${feedback.id}`;
+        const existing=this.store.db.prepare('SELECT id FROM messages WHERE assistant_id=? AND source_key=?').get(a.id,sourceKey);
+        if(existing){notified=true;continue;}
+        const msg=this.store.tx(()=>{
+          const m=this.store.addMessage(a.id,{role:'system',kind:'notice',text:wechatText,source:'feedback',sourceKey});
+          for(const d of this.textDeliveries(a.id,wechatText,`feedback:${feedback.id}:${a.id}`)){
+            this.store.queueDelivery(d.id,a.id,{...d.payload,notice:'admin'});
+          }
+          return m;
+        });
+        notified=true;
+        this.publish(a.id,'message',msg);
+        this.deliver(a.id);
+      }
+    }
+    if(notified)this.store.markFeedbackNotified(feedback.id);
   }
   enqueueText(id,text,key,jobId=null,notice=null){
     notice||=jobId&&this.store.db.prepare('SELECT kind FROM jobs WHERE id=?').get(jobId)?.kind==='schedule'?'task':'reply';
@@ -361,6 +394,8 @@ export class Engine extends EventEmitter {
         const migratedHistory=migrating?buildMigratedHistory(this.store.recent(id,40),new Set(selected.map(j=>j.message_id).filter(Boolean))):"";
         const desiredModel=assistantModel(this.store,id,r);
         if(desiredModel&&r.harness.model&&r.harness.model!==desiredModel)r.harness.setModel?.(desiredModel);
+        const desiredEffort=assistantEffort(this.store,id,r);
+        if(desiredEffort&&r.harness.reasoningEffort!==desiredEffort)r.harness.setReasoningEffort?.(desiredEffort);
         await r.harness.prepare({threadId:migrating?null:a.thread_id,onThread:thread=>{
           if(migrating){
             if(!savedAssistantModel(this.store,id,targetHarness,{enforceAccess:false})&&this.store.get(`assistant-model:${id}`)){

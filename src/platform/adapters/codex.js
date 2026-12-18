@@ -84,6 +84,10 @@ export class CodexHarness {
     if (model) this.model = model;
   }
 
+  setReasoningEffort(effort) {
+    if (effort) this.reasoningEffort = effort;
+  }
+
   clearIdleTimer() {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
@@ -311,11 +315,13 @@ export class CodexHarness {
         }
       }
       const activeModel = this.appliedModel || this.model;
+      const turnOptions = this.reasoningEffort ? { effort: this.reasoningEffort } : {};
       try {
         const result = await this.client.run({
           threadId: this.threadId,
           cwd: this.cwd,
           input,
+          turnOptions,
           onEvent: e => {
             if (e.type === 'started' && this.interrupted) void this.client.interrupt().catch(() => {});
             if (e.phase === 'analysis') return;

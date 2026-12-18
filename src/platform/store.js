@@ -30,7 +30,9 @@ export class PlatformStore {
       CREATE TABLE IF NOT EXISTS email_verifications(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),email TEXT NOT NULL,code_hash TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,expires_at INTEGER NOT NULL,used_at TEXT,created_at TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS email_verifications_user ON email_verifications(user_id,created_at);
       CREATE TABLE IF NOT EXISTS guest_bind_tokens(hash TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),assistant_id TEXT NOT NULL REFERENCES assistants(id),expires_at INTEGER NOT NULL,used_at TEXT,created_at TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS guest_bind_tokens_user ON guest_bind_tokens(user_id,created_at);`);
+      CREATE INDEX IF NOT EXISTS guest_bind_tokens_user ON guest_bind_tokens(user_id,created_at);
+      CREATE TABLE IF NOT EXISTS feedbacks(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),assistant_id TEXT NOT NULL REFERENCES assistants(id),username TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'user',source TEXT NOT NULL,content TEXT NOT NULL,model TEXT,effort TEXT,notified_admin INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS feedbacks_created ON feedbacks(created_at DESC);`);
     if(!this.db.prepare('PRAGMA table_info(messages)').all().some(c=>c.name==='attachments'))this.db.exec("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'");
     for(const [table,columns] of Object.entries({users:{email:'TEXT',email_verified_at:'TEXT'},jobs:{started_at:'TEXT',finished_at:'TEXT',error:'TEXT',execution_mode:"TEXT NOT NULL DEFAULT 'agent'",reminder_text:'TEXT',manual:"INTEGER NOT NULL DEFAULT 0",request_id:'TEXT'},outbox:{job_id:'TEXT',updated_at:'TEXT'}})){
       const existing=new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map(c=>c.name));
@@ -186,5 +188,12 @@ export class PlatformStore {
     this.db.prepare('INSERT INTO token_usage(assistant_id,job_id,harness,model,input_tokens,output_tokens,cached_read_tokens,cached_write_tokens,thought_tokens,total_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(assistantId,jobId,String(harness||'agy'),String(model||'unknown'),input,output,cachedRead,cachedWrite,thought,total,createdAt);
     return true;
   }
+  addFeedback({id=randomUUID(),userId,assistantId,username,role='user',source='web',content,model=null,effort=null,notifiedAdmin=0,createdAt=now()}){
+    this.db.prepare('INSERT OR IGNORE INTO feedbacks(id,user_id,assistant_id,username,role,source,content,model,effort,notified_admin,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,userId,assistantId,String(username||'unknown'),String(role||'user'),String(source||'web'),String(content||''),model,effort,notifiedAdmin?1:0,createdAt);
+    return this.db.prepare('SELECT * FROM feedbacks WHERE id=?').get(id);
+  }
+  markFeedbackNotified(id){this.db.prepare('UPDATE feedbacks SET notified_admin=1 WHERE id=?').run(id);}
+  listFeedbacks({limit=30}={}){return this.db.prepare('SELECT * FROM feedbacks ORDER BY created_at DESC LIMIT ?').all(Math.max(1,Math.min(200,Number(limit)||30)));}
+  feedbackCount(){return this.db.prepare('SELECT COUNT(*) n FROM feedbacks').get().n;}
   close(){this.db.close();}
 }

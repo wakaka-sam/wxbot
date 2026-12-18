@@ -8,7 +8,7 @@ import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 import { Engine } from './engine.js';
 import { createMailer } from './mailer.js';
 import { RUNTIME_LIMITS } from './runtime-limits.js';
-import { listHarnessModels, switchAssistantModel, assistantModel, defaultModel, harnessKindFor, canSwitchModel, setUserModelSwitchAccess, modelSwitchPolicy } from './models.js';
+import { listHarnessModels, switchAssistantModel, switchAssistantEffort, assistantModel, defaultModel, defaultReasoningEffort, harnessKindFor, canSwitchModel, setUserModelSwitchAccess, modelSwitchPolicy } from './models.js';
 import { modelPricing, summarizeAssistantCredits, SUGGESTED_PLANS } from './credits.js';
 import { buildAdminDashboard } from './dashboard.js';
 import { startMailNotifications, mailOwner } from './mail-notifications.js';
@@ -284,12 +284,13 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
      setUserModelSwitchAccess(store,targetUser.id,enabled,{expiresAt,reset:Boolean(body.reset)});
      store.audit(user.id,'model-switch-access',`${targetUser.id}:${body.reset?'reset':enabled?('on'+(expiresAt?`@${expiresAt}`:'')):'off'}`);
      const allowedNow=canSwitchModel(store,targetUser);
-     for(const a of store.assistants(targetUser.id)){const rt=engine.runtimes.get(a.id);if(!allowedNow&&rt?.harness)rt.harness.setModel?.(defaultModel(harnessKindFor(rt)));engine.publish(a.id,'assistant',engine.snapshot(a.id));}
+     for(const a of store.assistants(targetUser.id)){const rt=engine.runtimes.get(a.id);if(!allowedNow&&rt?.harness){rt.harness.setModel?.(defaultModel(harnessKindFor(rt)));rt.harness.setReasoningEffort?.(defaultReasoningEffort());}engine.publish(a.id,'assistant',engine.snapshot(a.id));}
      return send(200,{ok:true,userId:targetUser.id,canSwitchModel:allowedNow});
     }
     if(req.method!=='GET')throw new AppError(405,'管理员视图只读');
     if(path==='/api/admin/users')return send(200,{users:engine.adminUsers()});
     if(path==='/api/admin/dashboard')return send(200,buildAdminDashboard(engine));
+    if(path==='/api/admin/feedbacks')return send(200,{feedbacks:store.listFeedbacks({limit:Number(url.searchParams.get('limit'))||50}),total:store.feedbackCount()});
     const match=path.match(/^\/api\/admin\/users\/([a-f0-9-]+)\/assistants$/);
     if(match){store.audit(user.id,'view-user',match[1]);return send(200,{user:store.user(match[1]),assistants:engine.list(match[1])});}
     throw new AppError(404,'接口不存在');
@@ -429,6 +430,7 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
    if(action==='messages'){auth.rate(`message:${user.id}`,120,60000);return send(202,await engine.submit(id,body.text,'web',body.requestId,body.attachments));}
    if(action==='interrupt'){await engine.interrupt(id);return send(200,{assistant:engine.snapshot(id)});}
    if(action==='model'){if(!canSwitchModel(store,user)){const msg=modelSwitchPolicy()==='registered'&&user.role==='guest'?'游客账号暂不支持切换模型，请先绑定正式账号':'当前账号暂未开放模型切换权限';throw new AppError(403,msg,'MODEL_SWITCH_FORBIDDEN');}auth.rate(`model:${user.id}`,30,60000);return send(200,await switchAssistantModel(engine,id,body.model));}
+   if(action==='effort'){if(!canSwitchModel(store,user)){const msg=modelSwitchPolicy()==='registered'&&user.role==='guest'?'游客账号暂不支持切换思考强度，请先绑定正式账号':'当前账号暂未开放思考强度切换权限';throw new AppError(403,msg,'MODEL_SWITCH_FORBIDDEN');}auth.rate(`effort:${user.id}`,30,60000);return send(200,switchAssistantEffort(engine,id,body.effort));}
    if(action==='new-session'){auth.rate(`new-session:${user.id}`,30,60000);return send(200,await engine.resetSession(id));}
    if(action.startsWith('channel/'))return send(200,{assistant:await engine.channelCommand(id,action.slice(8),body)});
    throw new AppError(404,'接口不存在');

@@ -105,6 +105,77 @@ export function harnessKindFor(runtime) {
   return process.env.PLATFORM_HARNESS === 'agy' ? 'agy' : 'codex';
 }
 
+export const REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh']);
+export const EFFORT_LABELS = Object.freeze({
+  low: '低（快速省点）',
+  medium: '中（均衡）',
+  high: '高（深度思考）',
+  xhigh: '极高（极限推理）',
+});
+
+const EFFORT_ALIASES = Object.freeze({
+  low: 'low',
+  l: 'low',
+  低: 'low',
+  medium: 'medium',
+  med: 'medium',
+  m: 'medium',
+  中: 'medium',
+  high: 'high',
+  h: 'high',
+  高: 'high',
+  xhigh: 'xhigh',
+  xh: 'xhigh',
+  extra: 'xhigh',
+  max: 'xhigh',
+  极高: 'xhigh',
+  超高: 'xhigh',
+});
+
+export function defaultReasoningEffort() {
+  const raw = String(process.env.PLATFORM_CODEX_REASONING_EFFORT || 'high').trim().toLowerCase();
+  return REASONING_EFFORTS.includes(raw) ? raw : 'high';
+}
+
+export function formatEffortLabel(effort) {
+  const e = String(effort || '').toLowerCase();
+  return EFFORT_LABELS[e] ? `${e} · ${EFFORT_LABELS[e]}` : e || defaultReasoningEffort();
+}
+
+export function resolveEffortChoice(query) {
+  const raw = String(query || '').trim();
+  if (!raw) throw new AppError(400, '请选择思考强度：low（低）、medium（中）、high（高）、xhigh（极高）或 default（默认）');
+  const lower = raw.toLowerCase();
+  if (['default', 'reset', '默认'].includes(lower)) return { effort: defaultReasoningEffort(), isDefault: true };
+  const mapped = EFFORT_ALIASES[lower] || EFFORT_ALIASES[raw];
+  if (mapped) return { effort: mapped, isDefault: false };
+  throw new AppError(400, `无效的思考强度「${shortQuery(raw)}」。可选：low（低）、medium（中）、high（高）、xhigh（极高）或 default（恢复默认）。`);
+}
+
+export function savedAssistantEffort(store, id, { enforceAccess = true } = {}) {
+  if (enforceAccess && !canAssistantSwitchModel(store, id)) return null;
+  const value = store.get(`assistant-effort:${id}`);
+  if (typeof value !== 'string') return null;
+  const norm = value.trim().toLowerCase();
+  return REASONING_EFFORTS.includes(norm) ? norm : null;
+}
+
+export function assistantEffort(store, id, runtime) {
+  const saved = savedAssistantEffort(store, id);
+  if (saved) return saved;
+  if (store?.get?.(`assistant-effort:${id}`) && !canAssistantSwitchModel(store, id)) {
+    return defaultReasoningEffort();
+  }
+  const rtVal = String(runtime?.harness?.reasoningEffort || '').trim().toLowerCase();
+  return REASONING_EFFORTS.includes(rtVal) ? rtVal : defaultReasoningEffort();
+}
+
+function applyRuntimeEffort(runtime, effort) {
+  if (!runtime?.harness) return;
+  if (typeof runtime.harness.setReasoningEffort === 'function') runtime.harness.setReasoningEffort(effort);
+  else runtime.harness.reasoningEffort = effort;
+}
+
 export function defaultModel(kind) {
   return kind === 'agy'
     ? (process.env.PLATFORM_AGY_MODEL || 'gemini-4-neon-high')
@@ -381,8 +452,9 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
       const grant = owner && store.get?.(`feature:model-switch:${owner.id}`);
       const explicitlyDenied = grant === false || (grant && typeof grant === 'object' && grant.enabled === false);
       if (modelSwitchPolicy() === 'registered' && owner?.role === 'guest' && !explicitlyDenied && !attachments.length) {
+        const what = command.name === 'effort' ? '思考强度' : '模型';
         return submitCommand(engine, id, text, source, key, command, attachments, {
-          text: '游客账号暂不支持切换模型。\n发送 /account 获取专属绑定链接，或在网页端绑定正式账号后，即可免费使用 /modellist 和 /model 切换全部模型（保留原有对话、文件与微信连接）。',
+          text: `游客账号暂不支持切换${what}。\n发送 /account 获取专属绑定链接，或在网页端绑定正式账号后，即可免费使用 /modellist、/model 和 /effort 自由切换模型与思考强度（保留原有对话、文件与微信连接）。`,
         });
       }
       return submitCommand(engine, id, text, source, key, command, attachments);
@@ -397,7 +469,39 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
     const isCustom = Boolean(savedAssistantModel(store, id, kind));
     let outcome;
     try {
-      if (command.name === 'modellist') {
+      if (command.name === 'effort') {
+        const defEffort = defaultReasoningEffort();
+        const curEffort = assistantEffort(store, id, runtime);
+        const isCustomEffort = Boolean(savedAssistantEffort(store, id));
+        const arg = command.args.trim();
+        if (!arg) {
+          const opts = REASONING_EFFORTS.map(e => `${e}${e === curEffort ? ' [当前]' : ''}${e === defEffort ? ' [默认]' : ''} — ${EFFORT_LABELS[e]}`).join('\n');
+          outcome = {
+            text: `当前思考强度：${formatEffortLabel(curEffort)}${isCustomEffort ? `（自定义，默认：${defEffort}）` : '（默认）'}\n可选档位：\n${opts}\n切换：/effort low|medium|high|xhigh（支持中文 低/中/高/极高）；/effort default 恢复默认。`,
+          };
+        } else {
+          const choice = resolveEffortChoice(arg);
+          if (choice.isDefault) {
+            const alreadyDefault = !isCustomEffort && curEffort === defEffort;
+            outcome = {
+              text: alreadyDefault
+                ? `当前已在使用默认思考强度：${formatEffortLabel(defEffort)}。`
+                : `已恢复默认思考强度：${formatEffortLabel(defEffort)}。\n${runtime?.active ? '当前回复不受影响，新设置将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
+              mutate: () => { store.delete(`assistant-effort:${id}`); },
+              afterCommit: () => applyRuntimeEffort(engine.runtimes.get(id), defEffort),
+            };
+          } else {
+            const alreadySame = curEffort === choice.effort && isCustomEffort;
+            outcome = {
+              text: alreadySame
+                ? `当前已在使用思考强度：${formatEffortLabel(choice.effort)}。`
+                : `已切换思考强度为：${formatEffortLabel(choice.effort)}。\n${runtime?.active ? '当前回复不受影响，新设置将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
+              mutate: () => { store.set(`assistant-effort:${id}`, choice.effort); },
+              afterCommit: () => applyRuntimeEffort(engine.runtimes.get(id), choice.effort),
+            };
+          }
+        }
+      } else if (command.name === 'modellist') {
         const arg = command.args.trim().toLowerCase();
         if (arg && arg !== 'refresh' && arg !== '刷新') {
           throw new AppError(400, '用法：/modellist 或 /modellist refresh');
@@ -476,4 +580,30 @@ export async function switchAssistantModel(engine, id, query) {
   engine.store.audit(engine.store.assistant(id).user_id, 'model-switch', chosen.id);
   engine.publish(id, 'assistant', engine.snapshot(id));
   return { model: chosen.id, label: formatModelLabel(chosen), pricing: modelPricing(chosen.id), isDefault: chosen.id === defModel, assistant: engine.snapshot(id) };
+}
+
+export function switchAssistantEffort(engine, id, query) {
+  if (!canAssistantSwitchModel(engine.store, id)) {
+    const assistant = engine.store.assistant?.(id);
+    const owner = assistant && engine.store.user?.(assistant.user_id);
+    const msg = modelSwitchPolicy() === 'registered' && owner?.role === 'guest'
+      ? '游客账号暂不支持切换思考强度，请先绑定正式账号'
+      : '当前账号暂未开放思考强度切换权限';
+    throw new AppError(403, msg, 'MODEL_SWITCH_FORBIDDEN');
+  }
+  const runtime = engine.runtimes.get(id);
+  const defEffort = defaultReasoningEffort();
+  const choice = resolveEffortChoice(query);
+  if (choice.isDefault) {
+    engine.store.delete(`assistant-effort:${id}`);
+    applyRuntimeEffort(runtime, defEffort);
+    engine.store.audit(engine.store.assistant(id).user_id, 'effort-switch', defEffort);
+    engine.publish(id, 'assistant', engine.snapshot(id));
+    return { effort: defEffort, label: formatEffortLabel(defEffort), isDefault: true, assistant: engine.snapshot(id) };
+  }
+  engine.store.set(`assistant-effort:${id}`, choice.effort);
+  applyRuntimeEffort(runtime, choice.effort);
+  engine.store.audit(engine.store.assistant(id).user_id, 'effort-switch', choice.effort);
+  engine.publish(id, 'assistant', engine.snapshot(id));
+  return { effort: choice.effort, label: formatEffortLabel(choice.effort), isDefault: choice.effort === defEffort, assistant: engine.snapshot(id) };
 }

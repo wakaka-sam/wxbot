@@ -490,6 +490,9 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     reachedLimit: guestReachedLimit,
   };
 
+  const recentFeedbacks = engine.store.listFeedbacks({ limit: 20 });
+  const feedbacksTotal = engine.store.feedbackCount();
+
   // 10. System & Node process metrics
   const mem = readMemInfo();
   const procMem = process.memoryUsage();
@@ -591,5 +594,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     },
     topUsers,
     recentFailures,
+    feedbacksTotal,
+    recentFeedbacks,
   };
 }

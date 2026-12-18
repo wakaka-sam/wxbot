@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- 新增思考强度切换（默认 `high`）：支持 `/effort`（别名 `/think`、`/reasoning`）命令与网页端思考强度下拉框，提供 `low / medium / high / xhigh`（支持中文）及 `default` 恢复默认，按助手持久化并经 Codex `turn/start` 参数按轮生效、不中断当前回复。
+- 新增用户反馈命令 `/feedback`（别名 `/fb`）：支持所有用户提交建议或问题，落库并实时通过系统通知与微信推送至管理员助手，同时在管理员数据看板与 `GET /api/admin/feedbacks` 汇总展示。
 - 管理员面板全面展示每位用户的使用点数：「用户与会话」目录卡片与详情条新增用户累计/今日点数（含美元估值）及「按点数从高到低」排序，并支持点击「点数明细」直接查看该用户的按模型消耗；数据看板排行卡片改为点数优先展示，活跃用户排行同步展示用户累计点数。
 - 默认向所有正式注册用户开放 `/model`、`/modellist`（含 `/models`）与网页模型选择器，游客提示绑定正式账号解锁；保留 `PLATFORM_MODEL_SWITCH_POLICY`（`registered` / `all` / `authorized`）策略开关与管理员单用户授权/禁用接口，方便后续商业化分层。
 - 上线「点数（Credits）」计量与 OpenRouter 参考单价方案（公测期免费计点，暂不扣费，详见 `docs/credits-pricing.md`）：默认自 `2026-12-17`（北京时间）起仅统计 `codex` 执行器对话（历史 Gemini/`agy` 不计入，支持 `PLATFORM_CREDITS_SINCE` / `PLATFORM_CREDITS_HARNESS` 调整）；按各模型 OpenRouter 每百万 Token 美元单价（输入/缓存读/输出分别计价，`$1 = 1,000 点`）折算，以 `gpt-6-luna` 为 `1x` 基准（`$0.1/$0.5`）、`gpt-6.1/6.2-sol` 为 `20x`（`$2/$10`）、`gpt-6.2/6.3-astra` 为 `80x`（`$8/$40`）、`gpt-6-astra` 为 `100x`（`$10/$50`），支持 `PLATFORM_MODEL_CREDIT_RATES` 覆盖；新增 `/usage`（别名 `/credits`、`/quota`）、`/status` 点数摘要、`/modellist` 单价倍率标签、`GET /api/assistants/:id/usage`、网页侧栏用量卡片与明细弹窗，并在管理员看板补充折算点数与美元估值。

@@ -10,6 +10,8 @@ export const COMMANDS=[
  {name:'settings',summary:'查看模型、时区和功能限制',usage:'/settings',example:'/settings'},
  {name:'model',summary:'查看或切换当前对话模型',usage:'/model；/model <模型ID或编号>；/model default',example:'/model claude-opus-5-5-high',restricted:'model-switch'},
  {name:'modellist',summary:'查看可选模型列表',usage:'/modellist [refresh]',example:'/modellist',restricted:'model-switch'},
+ {name:'effort',summary:'查看或切换思考强度（低/中/高/极高）',usage:'/effort；/effort <low|medium|high|xhigh|default>',example:'/effort high',restricted:'model-switch'},
+ {name:'feedback',summary:'向管理员提交建议或问题反馈',usage:'/feedback <反馈内容>',example:'/feedback 希望支持导出聊天记录'},
  {name:'whoami',summary:'查看自己的账号与助手',usage:'/whoami',example:'/whoami'},
  {name:'tasks',summary:'分页查看自动任务和任务 ID',usage:'/tasks [页码]',example:'/tasks 1'},
  {name:'task',summary:'查看或管理一个任务',usage:'/task <ID> [show|history|pause|resume|cancel|run] [历史游标]',example:'/task 任务ID history'},
@@ -25,7 +27,7 @@ export const COMMANDS=[
  {name:'templates',summary:'查看可用任务模板',usage:'/templates',example:'/templates'},
  {name:'template',summary:'预览或创建模板任务',usage:'/template 模板ID preview|create HH:mm 主题',example:'/template morning preview 09:00 科技动态'},
 ];
-export const COMMAND_ALIASES={config:'settings',schedule:'tasks',models:'modellist',webhooks:'webhook',credits:'usage',quota:'usage','?':'help'};
+export const COMMAND_ALIASES={config:'settings',schedule:'tasks',models:'modellist',think:'effort',reasoning:'effort',fb:'feedback',webhooks:'webhook',credits:'usage',quota:'usage','?':'help'};
 export function parseCommand(text){
  if(typeof text!=='string')return null;
  const match=text.trim().match(/^\/([a-z][a-z0-9_-]*|\?)(?:\s+([\s\S]*))?$/i);

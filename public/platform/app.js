@@ -25,7 +25,7 @@ let user=null,authMode='login',assistants=[],selected=null,readOnly=false,mode='
 let messages=new Map(),hasMore=false,historyBusy=false,sending=false,pendingSend=null,pairId=null,pairMessageSeq=0,toastTimer,frame=null,busy=false;
 let adminUsers=[],adminShowList=true,adminLoading=false,adminFingerprint='';
 let routeVersion=0,pendingRoute=null;
-let modelOptions=[],modelLoadedFor=null,modelSwitching=false,resettingSession=false,emailConfigured=false,guestTurnLimit=30,emailCooldownTimer=null,emailCooldownUntil=0,creatingGuest=null,visitReported=false,activeBindToken=null,activeBindInfo=null;
+let modelOptions=[],modelLoadedFor=null,modelSwitching=false,effortSwitching=false,resettingSession=false,emailConfigured=false,guestTurnLimit=30,emailCooldownTimer=null,emailCooldownUntil=0,creatingGuest=null,visitReported=false,activeBindToken=null,activeBindInfo=null;
 const programmaticClose=new WeakSet(),autoCloseDialogs=new WeakSet();
 const fullDate=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 const drafts=new Map(),phaseNames={offline:'未连接微信',loading:'获取二维码',waiting:'等待扫码',scanned:'等待确认',verifying:'等待配对码',connecting:'连接中',connected:'微信已连接',reconnecting:'微信重连中',paused:'微信已暂停',expired:'微信登录失效',error:'连接异常'};
@@ -275,16 +275,18 @@ function renderChat(){
 function mergeMessages(rows){for(const m of rows)messages.set(m.id,m);scheduleMessages();}
 function scheduleMessages(){if(frame)return;frame=requestAnimationFrame(()=>{frame=null;renderMessages();});}
 function renderModelControls(){
- const sel=$('#model-select'),btn=$('#new-session'),picker=$('.model-picker'),controls=$('#chat-controls');
+ const sel=$('#model-select'),effSel=$('#effort-select'),btn=$('#new-session'),picker=$('.model-picker'),effPicker=$('.effort-picker'),controls=$('#chat-controls');
  if(!selected||readOnly||mode!=='workspace'){return;}
  const canSwitch=Boolean(selected.canSwitchModel);
  if(picker)picker.hidden=!canSwitch;
+ if(effPicker)effPicker.hidden=!canSwitch;
  if(controls)controls.classList.toggle('no-model-picker',!canSwitch);
  btn.disabled=resettingSession||sending;
  if(!canSwitch){
   modelOptions=[];
   if(modelLoadedFor===selected.id)modelLoadedFor=null;
   sel.disabled=true;
+  if(effSel)effSel.disabled=true;
   return;
  }
  const cur=selected.model||'';
@@ -298,6 +300,11 @@ function renderModelControls(){
  }
  if(cur)sel.value=cur;
  sel.disabled=modelSwitching||!items.length;
+ if(effSel){
+  const curEffort=selected.effort||selected.defaultEffort||'high';
+  effSel.value=curEffort;
+  effSel.disabled=effortSwitching;
+ }
 }
 function renderUsageCard(){
  const card=$('#usage-card');
@@ -369,6 +376,20 @@ $('#model-select').onchange=async()=>{
   toast(error.message);
   renderModelControls();
  }finally{modelSwitching=false;renderModelControls();}
+};
+$('#effort-select').onchange=async()=>{
+ if(!selected||!selected.canSwitchModel||readOnly||mode!=='workspace'||effortSwitching)return;
+ const id=selected.id,next=$('#effort-select').value;
+ if(!next||next===selected.effort)return;
+ effortSwitching=true;renderModelControls();
+ try{
+  const data=await api(`/assistants/${id}/effort`,{effort:next});
+  if(selected?.id===id){selected=data.assistant;renderChat();}
+  toast(`已切换思考强度：${data.label||data.effort}`);
+ }catch(error){
+  toast(error.message);
+  renderModelControls();
+ }finally{effortSwitching=false;renderModelControls();}
 };
 $('#new-session').onclick=async()=>{
  if(!selected||readOnly||mode!=='workspace'||resettingSession)return;

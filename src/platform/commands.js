@@ -8,7 +8,7 @@ import {TASK_TEMPLATES,templateDraft} from './task-templates.js';
 import {normalizeSchedule,nextSchedule} from './schedule-time.js';
 import {organizerCommand} from './organizer-commands.js';
 import {guideCommand} from './guide.js';
-import {assistantModel,canAssistantSwitchModel} from './models.js';
+import {assistantModel,assistantEffort,formatEffortLabel,canAssistantSwitchModel} from './models.js';
 import {assistantCreditPreview,formatCredits,formatUsageCommandText,modelPricing,summarizeAssistantCredits} from './credits.js';
 import { MAX_MEDIA_SIZE } from '../media.js';
 export {parseCommand};
@@ -20,7 +20,7 @@ const invalid=message=>{throw new AppError(400,message);};
 function help(name='',{canSwitchModel=false}={}){
  const available=visibleCommands({canSwitchModel});
  name=name.replace(/^\//,'').toLowerCase();name=COMMAND_ALIASES[name]||name;
- if(name){const c=available.find(c=>c.name===name);if(!c)invalid('没有这个命令。发送 /help 查看全部命令。');return `${c.summary}\n用法：${c.usage}\n示例：${c.example}`+(name==='task'?'\nID 支持至少 8 位的唯一前缀，先用 /tasks 查询。run 会真实执行并发送结果，不改变原计划；cancel 取消整个规则，pause 暂停后可恢复。history 返回最近 3 次执行，带游标可翻页。':name==='stop'?'\n保留会话和文件；周期规则仍启用，暂停周期请用 /task ID pause。已经产生的外部操作不会撤销。':name==='remind'?'\n默认北京时间。m=分钟，h=小时，d=天。workdays 仅周一至周五，不判断法定节假日。正文原样发送，不调用模型。':name==='settings'?(canSwitchModel?'\n参数只读，不能通过 /settings 修改；切换模型请用 /model 与 /modellist。':'\n参数只读，不能通过 /settings 修改。'):name==='model'?'\n支持输入模型 ID、显示名或 /modellist 中的编号；/model default 恢复默认模型。切换不打断当前回复，从下一轮对话生效并保留上下文。':name==='modellist'?'\n默认缓存 5 分钟；加 refresh（/modellist refresh）可立即重新拉取，并显示各模型点数倍率。':name==='usage'?'\n查看今日、本月及累计点数与模型消耗明细。别名：/credits、/quota。':'');}
+ if(name){const c=available.find(c=>c.name===name);if(!c)invalid('没有这个命令。发送 /help 查看全部命令。');return `${c.summary}\n用法：${c.usage}\n示例：${c.example}`+(name==='task'?'\nID 支持至少 8 位的唯一前缀，先用 /tasks 查询。run 会真实执行并发送结果，不改变原计划；cancel 取消整个规则，pause 暂停后可恢复。history 返回最近 3 次执行，带游标可翻页。':name==='stop'?'\n保留会话和文件；周期规则仍启用，暂停周期请用 /task ID pause。已经产生的外部操作不会撤销。':name==='remind'?'\n默认北京时间。m=分钟，h=小时，d=天。workdays 仅周一至周五，不判断法定节假日。正文原样发送，不调用模型。':name==='settings'?(canSwitchModel?'\n参数只读，不能通过 /settings 修改；切换模型请用 /model 与 /modellist。':'\n参数只读，不能通过 /settings 修改。'):name==='model'?'\n支持输入模型 ID、显示名或 /modellist 中的编号；/model default 恢复默认模型。切换不打断当前回复，从下一轮对话生效并保留上下文。':name==='modellist'?'\n默认缓存 5 分钟；加 refresh（/modellist refresh）可立即重新拉取，并显示各模型点数倍率。':name==='effort'?'\n可选 low（低）、medium（中）、high（高，默认）、xhigh（极高）或 default；别名 /think。切换不打断当前回复，从下一轮生效。':name==='feedback'?'\n直接将建议、Bug 或体验问题提交给管理员；别名 /fb。':name==='usage'?'\n查看今日、本月及累计点数与模型消耗明细。别名：/credits、/quota。':'');}
  return '快捷命令\n'+available.map(c=>`/${c.name} — ${c.summary}`).join('\n')+'\n\n/help 命令名 查看示例；例如 /help remind。\n命令请单独发送，不携带附件。查询不会打断当前回复。\n如需把 / 开头的内容当普通聊天，使用双斜杠，例如 //status。';
 }
 function resolveTask(engine,id,ref){
@@ -109,6 +109,32 @@ function perform(engine,id,command,requestId,now,source){
   return {text:`已创建：${task.name}\nID：${task.id}\n下次：${time(task.next_run_at)}（北京时间）\n/task ${task.id} 查看或管理。`};
  }
 
+ if(name==='feedback'){
+  const content=args.trim();
+  if(!content)invalid('用法：/feedback <你的建议或问题>\n例如：/feedback 希望支持导出聊天记录');
+  if(content.length>2000)invalid('反馈内容最多 2000 个字符，请精简后重试。');
+  const u=engine.store.user(a.user_id),curModel=assistantModel(engine.store,id,runtime),curEffort=assistantEffort(engine.store,id,runtime);
+  const feedbackId=requestId.slice(0,32);
+  let savedFeedback=null;
+  return {
+   text:`已收到你的反馈，已转达给管理员，感谢支持！\n反馈编号：${feedbackId.slice(0,8)}`,
+   mutate:()=>{
+    savedFeedback=engine.store.addFeedback({
+     id:feedbackId,
+     userId:u.id,
+     assistantId:id,
+     username:u.role==='guest'?'游客':u.username,
+     role:u.role,
+     source,
+     content,
+     model:curModel,
+     effort:curEffort,
+     createdAt:new Date(now).toISOString(),
+    });
+   },
+   afterCommit:()=>{if(savedFeedback)engine.notifyAdminsFeedback?.(savedFeedback);},
+  };
+ }
  if(['status','usage','settings','whoami','account','stop','new'].includes(name)&&args)invalid(help(name));
  if(name==='usage'){
   const u=engine.store.user(a.user_id),curModel=assistantModel(engine.store,id,runtime);
@@ -133,7 +159,7 @@ function perform(engine,id,command,requestId,now,source){
   engine.store.thread(id,null);
   return {text:`已开启新对话：后续消息将从全新上下文开始，历史记录与工作区记忆文件仍保留。${cancelled?`（已取消 ${cancelled} 条排队消息）`:''}`,stop:runtime?.active||null,afterCommit:()=>{void runtime?.harness?.close?.().catch(()=>{});}};
  }
- if(name==='settings'){const curModel=assistantModel(engine.store,id,runtime),pricing=modelPricing(curModel);return {text:`当前参数（只读）\n模型：${curModel} [${pricing.tierLabel}·${pricing.rateLabel}]${canSwitch?'（/modellist 查看列表，/model 切换）':''}\n默认时区：Asia/Shanghai（北京时间）\n自动任务：最多 20 个未结束，间隔最短 1 分钟\n待办与收藏：各最多 1000 条，待办截止时间在未来一年内\n附件：每条最多 10 个，网页总量 ${MAX_MEDIA_SIZE/1024/1024} MB\n智能执行：单轮最多 ${RUNTIME_LIMITS.turnTimeout/60000} 分钟，无活动 ${RUNTIME_LIMITS.stallTimeout/60000} 分钟停止\n工具错误：连续 ${RUNTIME_LIMITS.maxToolFailures} 次失败或任务工具同错 ${RUNTIME_LIMITS.sameScheduleErrors} 次停止\n微信：每次新微信输入后最多 ${connection?.replyBudget?.limit||10} 条回复，网页输入不刷新额度\n轻量提醒到点不调用模型；/status 查看实时状态，/usage 查看点数用量。`};}
+ if(name==='settings'){const curModel=assistantModel(engine.store,id,runtime),pricing=modelPricing(curModel),curEffort=assistantEffort(engine.store,id,runtime);return {text:`当前参数（只读）\n模型：${curModel} [${pricing.tierLabel}·${pricing.rateLabel}]${canSwitch?'（/modellist 查看列表，/model 切换）':''}\n思考强度：${formatEffortLabel(curEffort)}${canSwitch?'（/effort 切换）':''}\n默认时区：Asia/Shanghai（北京时间）\n自动任务：最多 20 个未结束，间隔最短 1 分钟\n待办与收藏：各最多 1000 条，待办截止时间在未来一年内\n附件：每条最多 10 个，网页总量 ${MAX_MEDIA_SIZE/1024/1024} MB\n智能执行：单轮最多 ${RUNTIME_LIMITS.turnTimeout/60000} 分钟，无活动 ${RUNTIME_LIMITS.stallTimeout/60000} 分钟停止\n工具错误：连续 ${RUNTIME_LIMITS.maxToolFailures} 次失败或任务工具同错 ${RUNTIME_LIMITS.sameScheduleErrors} 次停止\n微信：每次新微信输入后最多 ${connection?.replyBudget?.limit||10} 条回复，网页输入不刷新额度\n轻量提醒到点不调用模型；/status 查看实时状态，/usage 查看点数用量。`};}
  if(name==='status'){
   const counts=engine.store.db.prepare('SELECT state,COUNT(*) n FROM outbox WHERE assistant_id=? GROUP BY state').all(id),count=state=>counts.find(r=>r.state===state)?.n||0;
   const budget=connection?.replyBudget,active=runtime?.active,creditPreview=assistantCreditPreview(engine.store.db,id,{now});

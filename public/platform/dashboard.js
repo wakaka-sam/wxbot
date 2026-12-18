@@ -561,6 +561,40 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
     botGrid.append(topCard, failCard);
     wrap.append(botGrid);
 
+    // 7. User Feedbacks
+    const feedbacks = data.recentFeedbacks || [];
+    const fbCard = el('article', 'dash-card');
+    const fbHead = el('div', 'dash-card-head');
+    fbHead.append(
+      el('h3', '', '用户反馈（/feedback）'),
+      el('span', `dash-tag tone-${feedbacks.length ? 'green' : 'neutral'}`, `共 ${data.feedbacksTotal || feedbacks.length} 条`)
+    );
+    fbCard.append(fbHead);
+    if (!feedbacks.length) {
+      fbCard.append(el('p', 'muted', '暂无用户反馈记录，用户发送 /feedback 内容 后会实时推送至管理员微信并汇总在此。'));
+    } else {
+      const fbList = el('div', 'dash-list');
+      for (const fb of feedbacks) {
+        const row = el('button', 'dash-user-row dash-feedback-row');
+        row.type = 'button';
+        row.onclick = () => onOpenUser?.({ id: fb.user_id, username: fb.username });
+        const main = el('div', 'dash-user-main');
+        const head = el('div', 'dash-user-name-row');
+        head.append(
+          el('strong', '', fb.username),
+          el('span', 'dash-pill', fb.source === 'wechat' ? '微信' : '网页')
+        );
+        if (fb.model) head.append(el('span', 'dash-pill model', `${fb.model}${fb.effort ? ` · ${fb.effort}` : ''}`));
+        head.append(el('small', 'muted', fmtTime(fb.created_at)));
+        const body = el('p', 'dash-fail-msg', fb.content);
+        main.append(head, body);
+        row.append(main);
+        fbList.append(row);
+      }
+      fbCard.append(fbList);
+    }
+    wrap.append(fbCard);
+
     container.append(wrap);
   }
 
