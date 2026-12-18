@@ -83,8 +83,8 @@ test('/modellist 与 /model 切换、跨重启持久化、用户隔离、不打�
     const listRes = await post(alice, aid, '/modellist');
     assert.equal(listRes.status, 202);
     assert.match(listRes.data.reply.text, /可选模型（共 5 个）/);
-    assert.match(listRes.data.reply.text, /1\. gemini-4-neon-high — Gemini 4 Neon \(High\) \[标准·1x\] \[当前·默认\]/);
-    assert.match(listRes.data.reply.text, /3\. claude-opus-5-5-high — Claude Opus 5\.5 \(High\) \[旗舰·2\.5x\]/);
+    assert.match(listRes.data.reply.text, /1\. gemini-4-neon-high — Gemini 4 Neon \(High\) \[标准·20x · \$2\/\$10\] \[当前·默认\]/);
+    assert.match(listRes.data.reply.text, /3\. claude-opus-5-5-high — Claude Opus 5\.5 \(High\) \[旗舰·50x · \$5\/\$25\]/);
 
     const aliasRes = await post(alice, aid, '/models refresh');
     assert.equal(aliasRes.status, 202);
@@ -132,7 +132,7 @@ test('/modellist 与 /model 切换、跨重启持久化、用户隔离、不打�
     await f.restart();
     attachList();
     assert.equal(f.app.engine.runtimes.get(aid).harness.model, 'claude-sonnet-5-5-high');
-    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /4\. claude-sonnet-5-5-high — Claude Sonnet 5\.5 \(High\) \[标准·1x\] \[当前\]/);
+    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /4\. claude-sonnet-5-5-high — Claude Sonnet 5\.5 \(High\) \[标准·30x · \$3\/\$15\] \[当前\]/);
 
     // Unknown model & invalid args return helpful error without changing model
     const badRes = await post(alice, aid, '/model does-not-exist');
@@ -309,8 +309,8 @@ test('/model 与 /modellist 默认向正式注册用户开放、引导游客绑�
     assert.match((await post(alice, aid, '/modellist')).data.reply.text, /可选模型（共 5 个）/);
     const aliceModelsApi = await alice.request(`/api/assistants/${aid}/models`);
     assert.equal(aliceModelsApi.status, 200);
-    assert.equal(aliceModelsApi.data.models[2].rateLabel, '2.5x');
-    assert.match((await post(alice, aid, '/model claude-opus-5-5-high')).data.reply.text, /已切换模型为.*\[旗舰·2\.5x\]/);
+    assert.equal(aliceModelsApi.data.models[2].rateLabel, '50x');
+    assert.match((await post(alice, aid, '/model claude-opus-5-5-high')).data.reply.text, /已切换模型为.*\[旗舰·50x\]/);
 
     // Guest under default policy: cannot switch via API, gets friendly bind prompt via slash commands
     assert.equal((await guest.request(`/api/assistants/${gid}`)).data.assistant.canSwitchModel, false);

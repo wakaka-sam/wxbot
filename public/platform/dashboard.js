@@ -264,18 +264,22 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
     // Per-model Token Breakdown
     const tokModelCard = el('article', 'dash-card');
     const tokModelHead = el('div', 'dash-card-head');
+    const scopeTxt = tok.creditsScope?.since
+      ? `点数仅统计 ${tok.creditsScope.since} 起 ${tok.creditsScope.harness || 'codex'}`
+      : '点数统计';
     tokModelHead.append(
-      el('h3', '', '按模型 Token 分布'),
-      el('span', 'dash-tag tone-neutral', `今日 ${fmtTokens(tok.today.totalTokens)} · 7日 ${fmtTokens(tok.last7d.totalTokens)}`)
+      el('h3', '', '按模型 Token 与点数分布'),
+      el('span', 'dash-tag tone-neutral', scopeTxt)
     );
     tokModelCard.append(tokModelHead);
 
     const tokStrip = el('div', 'dash-token-summary');
+    const fmtUsd = v => (Number(v || 0) > 0 ? ` / ~$${Number(v).toFixed(2)}` : '');
     for (const [k, v] of [
-      ['今日用量', `${fmtTokens(tok.today.totalTokens)}（${Number(tok.today.credits || 0).toLocaleString('zh-CN')} 点）`],
-      ['近 7 日', `${fmtTokens(tok.last7d.totalTokens)}（${Number(tok.last7d.credits || 0).toLocaleString('zh-CN')} 点）`],
-      ['近 30 日', `${fmtTokens(tok.last30d.totalTokens)}（${Number(tok.last30d.credits || 0).toLocaleString('zh-CN')} 点）`],
-      ['累计折算', `${Number(tok.total.credits || 0).toLocaleString('zh-CN')} 点`],
+      ['今日点数', `${Number(tok.today.credits || 0).toLocaleString('zh-CN')} 点${fmtUsd(tok.today.costUsd)}`],
+      ['近 7 日点数', `${Number(tok.last7d.credits || 0).toLocaleString('zh-CN')} 点${fmtUsd(tok.last7d.costUsd)}`],
+      ['累计点数', `${Number(tok.total.credits || 0).toLocaleString('zh-CN')} 点${fmtUsd(tok.total.costUsd)}`],
+      ['今日 Token', fmtTokens(tok.today.totalTokens)],
     ]) {
       const box = el('div', 'dash-feature-item');
       box.append(el('span', 'dash-kv-k', k), el('strong', '', v));
@@ -291,9 +295,10 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
         const sharePct = tok.total.totalTokens ? Math.round((bm.totalTokens / tok.total.totalTokens) * 1000) / 10 : 0;
         const row = el('div', 'dash-model-row');
         const headRow = el('div', 'dash-meter-head');
+        const creditText = Number(bm.credits || 0) > 0 ? ` · ${Number(bm.credits).toLocaleString('zh-CN')} 点` : ' · 不计点';
         headRow.append(
           el('strong', '', `${bm.model}${bm.rateLabel ? ` [${bm.tierLabel || '标准'}·${bm.rateLabel}]` : ''}`),
-          el('span', '', `${fmtTokens(bm.totalTokens)} · ${Number(bm.credits || 0).toLocaleString('zh-CN')} 点（${sharePct}%）`)
+          el('span', '', `${fmtTokens(bm.totalTokens)}${creditText}（${sharePct}%）`)
         );
         const subRow = el('small', 'muted', `${bm.turns} 轮 · 输入 ${fmtTokens(bm.inputTokens)} · 缓存 ${fmtTokens(bm.cachedReadTokens)} · 输出 ${fmtTokens(bm.outputTokens)}${bm.thoughtTokens ? ` · 思考 ${fmtTokens(bm.thoughtTokens)}` : ''}`);
         row.append(headRow, progressBar(sharePct, 'green'), subRow);

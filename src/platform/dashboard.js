@@ -199,10 +199,10 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     };
   };
   const creditStats = summarizePlatformCredits(db, { todayStart, day7Start, day30Start });
-  const tokensTotal = { ...sumTokens(), credits: creditStats.totalCredits };
-  const tokensToday = { ...sumTokens(todayStart), credits: creditStats.todayCredits };
-  const tokens7d = { ...sumTokens(day7Start), credits: creditStats.last7dCredits };
-  const tokens30d = { ...sumTokens(day30Start), credits: creditStats.last30dCredits };
+  const tokensTotal = { ...sumTokens(), credits: creditStats.totalCredits, costUsd: creditStats.totalCostUsd };
+  const tokensToday = { ...sumTokens(todayStart), credits: creditStats.todayCredits, costUsd: creditStats.todayCostUsd };
+  const tokens7d = { ...sumTokens(day7Start), credits: creditStats.last7dCredits, costUsd: creditStats.last7dCostUsd };
+  const tokens30d = { ...sumTokens(day30Start), credits: creditStats.last30dCredits, costUsd: creditStats.last30dCostUsd };
   const cacheDenominator = tokensTotal.inputTokens + tokensTotal.cachedReadTokens;
   const cacheHitRate = cacheDenominator
     ? Math.round((tokensTotal.cachedReadTokens / cacheDenominator) * 1000) / 10
@@ -260,6 +260,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
       tierLabel: p.tierLabel,
       multiplier: p.multiplier,
       rateLabel: p.rateLabel,
+      priceLabel: p.priceLabel,
       turns: Number(r.turns) || 0,
       inputTokens: Number(r.inputTokens) || 0,
       outputTokens: Number(r.outputTokens) || 0,
@@ -576,6 +577,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
       today: tokensToday,
       last7d: tokens7d,
       last30d: tokens30d,
+      creditsScope: creditStats.scope,
       cacheHitRate,
       byUser: tokensByUser,
       byModel: tokensByModel,

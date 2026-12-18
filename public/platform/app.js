@@ -320,15 +320,16 @@ async function openUsageDialog(){
  try{
   const data=await api(`/assistants/${selected.id}/usage`);
   const u=data.usage,cp=data.currentPricing;
-  modelLine.textContent=`当前模型：${data.currentModel||'默认'}${cp?` [${cp.tierLabel}·${cp.rateLabel}]`:''} · 公测期仅统计展示，暂不扣费`;
+  const scopeDesc=u.scope?.since?`仅统计 ${u.scope.since} 起 ${u.scope.harness||'codex'} 对话`:'公测期仅统计展示';
+  modelLine.textContent=`当前模型：${data.currentModel||'默认'}${cp?` [${cp.tierLabel}·${cp.rateLabel}${cp.priceLabel?` · ${cp.priceLabel}`:''}]`:''} · ${scopeDesc}（暂不扣费）`;
   const makeKpi=(label,val,sub)=>{const box=document.createElement('div');box.className='usage-kpi';const l=document.createElement('span');l.textContent=label;const s=document.createElement('strong');s.textContent=`${Number(val||0).toLocaleString('zh-CN')} 点`;const m=document.createElement('small');m.textContent=sub;box.append(l,s,m);return box;};
   kpis.replaceChildren(
    makeKpi('今日已用',u.today.credits,`${u.today.turns} 轮`),
    makeKpi(`本月（${u.monthKey}）`,u.month.credits,`${u.month.turns} 轮`),
-   makeKpi('历史累计',u.total.credits,`${u.total.turns} 轮`)
+   makeKpi(u.scope?.since?`${u.scope.since.slice(5)} 起累计`:'计点累计',u.total.credits,`${u.total.turns} 轮`)
   );
   if(!u.monthByModel?.length){
-   const empty=document.createElement('p');empty.className='muted';empty.textContent='本月还没有模型消耗记录。';modelsBox.replaceChildren(empty);
+   const empty=document.createElement('p');empty.className='muted';empty.textContent='统计范围内还没有 Codex 模型消耗记录。';modelsBox.replaceChildren(empty);
   }else{
    modelsBox.replaceChildren(...u.monthByModel.map(item=>{
     const row=document.createElement('div');row.className='usage-model-row';
@@ -344,12 +345,12 @@ async function openUsageDialog(){
    const row=document.createElement('div');row.className='usage-tier-row';
    const head=document.createElement('div');
    const name=document.createElement('strong');name.textContent=`${t.tierLabel}档`;
-   const pill=document.createElement('span');pill.className='usage-rate-pill';pill.textContent=t.rateLabel;
+   const pill=document.createElement('span');pill.className='usage-rate-pill';pill.textContent=t.priceLabel?`${t.rateLabel} · ${t.priceLabel}`:t.rateLabel;
    head.append(name,pill);
    const ex=document.createElement('small');ex.className='muted';ex.textContent=t.examples;
    row.append(head,ex);return row;
   }));
-  note.textContent='计点规则：加权 Token = 未缓存输入×1 + 缓存读取×0.1 + 输出×5，每 10,000 加权 Token = 1 点 × 模型倍率（有消耗时单轮最低 1 点）。微信与网页发送 /usage 也可随时查询。';
+  note.textContent='计点规则：参考 OpenRouter 各模型每百万 Token 美元单价（输入 / 缓存读 / 输出分别计价），按 $1 = 1,000 点折算（单轮有消耗最低 1 点），以 GPT-6 Luna 为 1x 基准。微信与网页发送 /usage 也可随时查询。';
  }catch(error){
   modelLine.textContent=error.message||'读取点数明细失败';
  }

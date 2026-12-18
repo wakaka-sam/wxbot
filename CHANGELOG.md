@@ -3,7 +3,7 @@
 ## 未发布
 
 - 默认向所有正式注册用户开放 `/model`、`/modellist`（含 `/models`）与网页模型选择器，游客提示绑定正式账号解锁；保留 `PLATFORM_MODEL_SWITCH_POLICY`（`registered` / `all` / `authorized`）策略开关与管理员单用户授权/禁用接口，方便后续商业化分层。
-- 上线「点数（Credits）」计量与模型倍率方案（公测期免费计点，暂不扣费，详见 `docs/credits-pricing.md`）：按未缓存输入 `1x`、缓存读 `0.1x`、输出 `5x` 加权折算，分轻量 `0.5x` / 标准 `1x` / 进阶 `1.5x` / 旗舰 `2.5x` 四档（支持 `PLATFORM_MODEL_CREDIT_RATES` 覆盖）；新增 `/usage`（别名 `/credits`、`/quota`）、`/status` 点数摘要、`/modellist` 倍率标签、`GET /api/assistants/:id/usage`、网页侧栏用量卡片与明细弹窗，并在管理员看板补充折算点数。
+- 上线「点数（Credits）」计量与 OpenRouter 参考单价方案（公测期免费计点，暂不扣费，详见 `docs/credits-pricing.md`）：默认自 `2026-12-17`（北京时间）起仅统计 `codex` 执行器对话（历史 Gemini/`agy` 不计入，支持 `PLATFORM_CREDITS_SINCE` / `PLATFORM_CREDITS_HARNESS` 调整）；按各模型 OpenRouter 每百万 Token 美元单价（输入/缓存读/输出分别计价，`$1 = 1,000 点`）折算，以 `gpt-6-luna` 为 `1x` 基准（`$0.1/$0.5`）、`gpt-6.1/6.2-sol` 为 `20x`（`$2/$10`）、`gpt-6.2/6.3-astra` 为 `80x`（`$8/$40`）、`gpt-6-astra` 为 `100x`（`$10/$50`），支持 `PLATFORM_MODEL_CREDIT_RATES` 覆盖；新增 `/usage`（别名 `/credits`、`/quota`）、`/status` 点数摘要、`/modellist` 单价倍率标签、`GET /api/assistants/:id/usage`、网页侧栏用量卡片与明细弹窗，并在管理员看板补充折算点数与美元估值。
 - 隐藏 `/model`、`/modellist`（含 `/models`）命令与网页模型选择器：默认仅 `admin` 及受授权用户（通过 `PLATFORM_MODEL_SWITCH_USERS` 或数据库/管理员授权接口 `POST /api/admin/users/:id/model-switch` 开放，支持到期时间）可见可用；未授权用户在 `/help`、`/settings`、斜杠命令菜单、聊天命令与模型 API 中均不露出且禁止访问。
 - 支持通过 `PLATFORM_CODEX_PROVIDER_CONFIG` 注入自定义 Codex Provider 配置（兼容 `requires_openai_auth = false`、自定义 `base_url` / `model_catalog_url` 与 `PLATFORM_CODEX_REASONING_EFFORT`），跳过过期 OAuth `auth.json` 校验并适配冷启动 `/modellist`；补齐 Codex 每轮 Token 用量统计、30 分钟空闲自动回收、跨执行器自定义模型自动隔离/清理与旧线程恢复兜底。
 - 新增 `agy` 执行器每轮 Token 用量统计（记录输入、输出、缓存读取、思考与总 Token 及模型），并在管理员看板展示 Token 总览 KPI、近 14 天每日 Token 趋势、用户 Token 用量排行（累计/近 7 日/今日）与按模型 Token 分布。

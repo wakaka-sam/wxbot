@@ -356,12 +356,12 @@ export function formatModelList(models, { current, defaultModelId }) {
     const isCurrent = idLower === currentLower;
     const isDefault = idLower === defaultLower;
     const pricing = modelPricing(m.id);
-    const rateTag = ` [${pricing.tierLabel}·${pricing.rateLabel}]`;
+    const rateTag = ` [${pricing.tierLabel}·${pricing.rateLabel} · ${pricing.priceLabel}]`;
     const tag = isCurrent && isDefault ? ' [当前·默认]' : isCurrent ? ' [当前]' : isDefault ? ' [默认]' : '';
     return `${i + 1}. ${formatModelLabel(m)}${rateTag}${tag}`;
   });
-  const header = `可选模型（共 ${models.length} 个）\n当前模型：${current} [${curPricing.tierLabel}·${curPricing.rateLabel}]${currentLower === defaultLower ? '（默认）' : `（自定义，默认：${defaultModelId}）`}`;
-  const footer = '切换：/model 模型ID 或 /model 编号（如 /model 1）；/model default 恢复默认。\n公测期按倍率统计点数暂不扣费，发送 /usage 查看个人用量与倍率说明。';
+  const header = `可选模型（共 ${models.length} 个）\n当前模型：${current} [${curPricing.tierLabel}·${curPricing.rateLabel} · ${curPricing.priceLabel}]${currentLower === defaultLower ? '（默认）' : `（自定义，默认：${defaultModelId}）`}`;
+  const footer = '切换：/model 模型ID 或 /model 编号（如 /model 1）；/model default 恢复默认。\n倍率以 GPT-6 Luna 为 1x 基准（参考 OpenRouter 每 1M Token 美元单价，公测期暂不扣费），发送 /usage 查看点数用量。';
   return `${header}\n${lines.join('\n')}\n${footer}`;
 }
 

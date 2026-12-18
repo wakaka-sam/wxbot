@@ -1,65 +1,72 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, register, create } from './helpers.js';
-import { modelPricing, calculateCredits } from '../../src/platform/credits.js';
+import { modelPricing, calculateCredits, calculateCostUsd, resolveCreditsScope } from '../../src/platform/credits.js';
 
 const post = (client, id, text) => client.request(`/api/assistants/${id}/messages`, { text });
 
-test('模型档位倍率与加权点数计算（含缓存降权与环境变量覆盖）', () => {
-  assert.deepEqual(
-    { tier: modelPricing('gemini-4-hydrogen-xhigh').tier, mult: modelPricing('gemini-4-hydrogen-xhigh').multiplier },
-    { tier: 'light', mult: 0.5 }
-  );
-  assert.deepEqual(
-    { tier: modelPricing('gemini-4-neon-low').tier, mult: modelPricing('gemini-4-neon-low').multiplier },
-    { tier: 'light', mult: 0.5 }
-  );
-  assert.deepEqual(
-    { tier: modelPricing('gpt-6-luna').tier, mult: modelPricing('gpt-6-luna').multiplier },
-    { tier: 'standard', mult: 1 }
-  );
-  assert.deepEqual(
-    { tier: modelPricing('gemini-4-neon-high').tier, mult: modelPricing('gemini-4-neon-high').multiplier },
-    { tier: 'standard', mult: 1 }
-  );
-  assert.deepEqual(
-    { tier: modelPricing('gpt-6.3-astra').tier, mult: modelPricing('gpt-6.3-astra').multiplier },
-    { tier: 'pro', mult: 1.5 }
-  );
-  assert.deepEqual(
-    { tier: modelPricing('claude-opus-5-5-medium').tier, mult: modelPricing('claude-opus-5-5-medium').multiplier },
-    { tier: 'pro', mult: 1.5 }
-  );
-  assert.deepEqual(
-    { tier: modelPricing('claude-opus-5-5-high').tier, mult: modelPricing('claude-opus-5-5-high').multiplier },
-    { tier: 'flagship', mult: 2.5 }
-  );
-  // Unknown model falls back to standard 1x
-  assert.equal(modelPricing('some-future-model').multiplier, 1);
+test('OpenRouter 单价、相对 Luna 倍率与点数精确计算（含自定义覆盖）', () => {
+  const luna = modelPricing('gpt-6-luna');
+  assert.equal(luna.tier, 'light');
+  assert.equal(luna.multiplier, 1);
+  assert.equal(luna.inputUsdPerM, 0.10);
+  assert.equal(luna.cachedReadUsdPerM, 0.01);
+  assert.equal(luna.outputUsdPerM, 0.50);
+  assert.equal(luna.priceLabel, '$0.1/$0.5');
 
-  // Override via exact & prefix
-  const overrides = JSON.stringify({ 'gpt-6-luna': 0.8, 'custom-*': { multiplier: 3, tier: 'flagship', tierLabel: '至尊' } });
-  assert.equal(modelPricing('gpt-6-luna', { overrides }).multiplier, 0.8);
-  assert.equal(modelPricing('custom-ultra', { overrides }).tierLabel, '至尊');
-  assert.equal(modelPricing('custom-ultra', { overrides }).multiplier, 3);
+  const sol = modelPricing('gpt-6.1-sol');
+  assert.equal(sol.tier, 'standard');
+  assert.equal(sol.multiplier, 20);
+  assert.equal(sol.inputUsdPerM, 2.00);
+  assert.equal(sol.cachedReadUsdPerM, 0.10);
+  assert.equal(sol.outputUsdPerM, 10.00);
 
-  // Weighted credit math:
-  // input=30k (30k) + cached=300k*0.1 (30k) + output=2k*5 (10k) = 70k -> 7 credits at 1x
-  assert.equal(
-    calculateCredits({ model: 'gpt-6-luna', inputTokens: 30000, cachedReadTokens: 300000, outputTokens: 2000 }),
-    7
-  );
-  // Same tokens on claude-opus-5-5-high (2.5x) -> round(7 * 2.5) = 18
-  assert.equal(
-    calculateCredits({ model: 'claude-opus-5-5-high', inputTokens: 30000, cachedReadTokens: 300000, outputTokens: 2000 }),
-    18
-  );
-  // Tiny non-zero usage -> min 1 credit; zero usage -> 0
-  assert.equal(calculateCredits({ model: 'gemini-4-hydrogen-low', inputTokens: 50, outputTokens: 10 }), 1);
+  const astra63 = modelPricing('gpt-6.3-astra');
+  assert.equal(astra63.tier, 'flagship');
+  assert.equal(astra63.multiplier, 80);
+  assert.equal(astra63.inputUsdPerM, 8.00);
+  assert.equal(astra63.cachedReadUsdPerM, 0.40);
+  assert.equal(astra63.outputUsdPerM, 40.00);
+
+  const astra6 = modelPricing('gpt-6-astra');
+  assert.equal(astra6.multiplier, 100);
+  assert.equal(astra6.inputUsdPerM, 10.00);
+  assert.equal(astra6.outputUsdPerM, 50.00);
+
+  // Override supports both exact USD object and simple relative multiplier
+  const overrides = JSON.stringify({
+    'gpt-6-luna': 2,
+    'custom-*': { inputUsdPerM: 4, cachedReadUsdPerM: 0.2, outputUsdPerM: 20, tierLabel: '定制' },
+  });
+  assert.equal(modelPricing('gpt-6-luna', { overrides }).inputUsdPerM, 0.20);
+  assert.equal(modelPricing('gpt-6-luna', { overrides }).multiplier, 2);
+  assert.equal(modelPricing('custom-pro', { overrides }).inputUsdPerM, 4);
+  assert.equal(modelPricing('custom-pro', { overrides }).tierLabel, '定制');
+
+  // Luna: 30k*$0.10 + 300k*$0.01 + 2k*$0.50 = $0.003 + $0.003 + $0.001 = $0.007 -> 7 credits
+  const lunaCost = calculateCostUsd({ model: 'gpt-6-luna', inputTokens: 30000, cachedReadTokens: 300000, outputTokens: 2000 });
+  assert.ok(Math.abs(lunaCost - 0.007) < 1e-9);
+  assert.equal(calculateCredits({ model: 'gpt-6-luna', inputTokens: 30000, cachedReadTokens: 300000, outputTokens: 2000 }), 7);
+
+  // Astra 6.3 on same tokens: 30k*$8 + 300k*$0.40 + 2k*$40 = $0.24 + $0.12 + $0.08 = $0.44 -> 440 credits (~63x Luna!)
+  const astraCost = calculateCostUsd({ model: 'gpt-6.3-astra', inputTokens: 30000, cachedReadTokens: 300000, outputTokens: 2000 });
+  assert.ok(Math.abs(astraCost - 0.44) < 1e-9);
+  assert.equal(calculateCredits({ model: 'gpt-6.3-astra', inputTokens: 30000, cachedReadTokens: 300000, outputTokens: 2000 }), 440);
+
+  // Tiny non-zero usage -> min 1 credit; zero -> 0
+  assert.equal(calculateCredits({ model: 'gpt-6-luna', inputTokens: 50, outputTokens: 10 }), 1);
   assert.equal(calculateCredits({ model: 'gpt-6-luna', inputTokens: 0, outputTokens: 0, totalTokens: 0 }), 0);
+
+  // Default scope: 2026-12-17 Shanghai midnight + codex only
+  const scope = resolveCreditsScope({ since: undefined, harness: undefined });
+  assert.equal(scope.sinceLabel, '2026-12-17');
+  assert.equal(scope.sinceIso, '2026-12-16T16:00:00.000Z');
+  assert.equal(scope.harnessLabel, 'codex');
+  assert.equal(scope.harnesses.has('codex'), true);
+  assert.equal(scope.harnesses.has('agy'), false);
 });
 
-test('/usage（含 /credits、/quota）、/status、GET /usage 与管理员看板折算点数联动', async () => {
+test('/usage、/status、GET /usage 与管理员看板仅统计 2026-12-17 起 Codex 对话，排除历史 Gemini/agy', async () => {
   const f = await fixture();
   try {
     const alice = await register(f, 'alice');
@@ -68,69 +75,79 @@ test('/usage（含 /credits、/quota）、/status、GET /usage 与管理员看�
     await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' });
 
     const nowIso = new Date().toISOString();
-    const oldIso = '2025-01-15T06:00:00.000Z';
+    const beforeCutoffIso = '2026-12-16T15:59:59.000Z'; // Before 2026-12-17 00:00 CST
 
-    // Today: gpt-6-luna (7 credits) + claude-opus-5-5-high (18 credits) = 25 credits
+    // 1. Codex today: gpt-6-luna (7 credits) + gpt-6.3-astra (440 credits) = 447 credits
     f.app.store.recordTokenUsage(aid, {
       harness: 'codex', model: 'gpt-6-luna',
       inputTokens: 30000, cachedReadTokens: 300000, outputTokens: 2000, totalTokens: 332000, createdAt: nowIso,
     });
     f.app.store.recordTokenUsage(aid, {
-      harness: 'agy', model: 'claude-opus-5-5-high',
+      harness: 'codex', model: 'gpt-6.3-astra',
       inputTokens: 30000, cachedReadTokens: 300000, outputTokens: 2000, totalTokens: 332000, createdAt: nowIso,
     });
-    // Historical previous year: gemini-4-hydrogen-low -> 70k / 10k * 0.5 = 4 credits
+    // 2. Agy / Gemini today -> MUST BE EXCLUDED from credits
     f.app.store.recordTokenUsage(aid, {
-      harness: 'agy', model: 'gemini-4-hydrogen-low',
-      inputTokens: 30000, cachedReadTokens: 300000, outputTokens: 2000, totalTokens: 332000, createdAt: oldIso,
+      harness: 'agy', model: 'gemini-4-neon-high',
+      inputTokens: 500000, cachedReadTokens: 2000000, outputTokens: 20000, totalTokens: 2520000, createdAt: nowIso,
+    });
+    // 3. Codex before 2026-12-17 cutoff -> MUST BE EXCLUDED from credits
+    f.app.store.recordTokenUsage(aid, {
+      harness: 'codex', model: 'gpt-6.3-astra',
+      inputTokens: 500000, cachedReadTokens: 2000000, outputTokens: 20000, totalTokens: 2520000, createdAt: beforeCutoffIso,
     });
 
-    // Snapshot includes lightweight usageSummary & modelPricing
+    // Snapshot usageSummary counts ONLY the 2 codex turns since 2026-12-17
     const snap = (await alice.request(`/api/assistants/${aid}`)).data.assistant;
     assert.equal(snap.usageSummary.billingMode, 'beta_free');
-    assert.equal(snap.usageSummary.todayCredits, 25);
-    assert.equal(snap.usageSummary.monthCredits, 25);
+    assert.equal(snap.usageSummary.since, '2026-12-17');
+    assert.equal(snap.usageSummary.harness, 'codex');
+    assert.equal(snap.usageSummary.todayCredits, 447);
+    assert.equal(snap.usageSummary.monthCredits, 447);
     assert.equal(snap.usageSummary.todayTurns, 2);
-    assert.ok(snap.modelPricing.rateLabel);
 
     // GET /api/assistants/:id/usage
     const apiRes = await alice.request(`/api/assistants/${aid}/usage`);
     assert.equal(apiRes.status, 200);
-    assert.equal(apiRes.data.usage.today.credits, 25);
-    assert.equal(apiRes.data.usage.month.credits, 25);
-    assert.equal(apiRes.data.usage.total.credits, 29);
+    assert.equal(apiRes.data.usage.today.credits, 447);
+    assert.equal(apiRes.data.usage.total.credits, 447);
+    assert.equal(apiRes.data.usage.total.turns, 2);
     assert.equal(apiRes.data.usage.monthByModel.length, 2);
-    assert.equal(apiRes.data.usage.monthByModel[0].model, 'claude-opus-5-5-high');
-    assert.equal(apiRes.data.usage.monthByModel[0].credits, 18);
+    assert.equal(apiRes.data.usage.monthByModel[0].model, 'gpt-6.3-astra');
+    assert.equal(apiRes.data.usage.monthByModel[0].credits, 440);
+    assert.equal(apiRes.data.usage.monthByModel[1].model, 'gpt-6-luna');
+    assert.equal(apiRes.data.usage.monthByModel[1].credits, 7);
 
     // /usage & aliases /credits, /quota
     const usageCmd = await post(alice, aid, '/usage');
     assert.equal(usageCmd.status, 202);
-    assert.match(usageCmd.data.reply.text, /公测期免费计点/);
-    assert.match(usageCmd.data.reply.text, /今日已用：25 点（2 轮）/);
-    assert.match(usageCmd.data.reply.text, /历史累计：29 点（3 轮）/);
-    assert.match(usageCmd.data.reply.text, /claude-opus-5-5-high \[旗舰·2\.5x\]：18 点/);
+    assert.match(usageCmd.data.reply.text, /2026-12-17 起 codex/);
+    assert.match(usageCmd.data.reply.text, /今日已用：447 点（2 轮）/);
+    assert.match(usageCmd.data.reply.text, /gpt-6\.3-astra \[旗舰·80x\]：440 点/);
+    assert.match(usageCmd.data.reply.text, /gpt-6-luna \[经济·1x\]：7 点/);
+    assert.doesNotMatch(usageCmd.data.reply.text, /gemini-4-neon-high/);
 
-    const aliasCmd = await post(alice, aid, '/credits');
-    assert.match(aliasCmd.data.reply.text, /今日已用：25 点/);
-    const quotaCmd = await post(alice, aid, '/quota');
-    assert.match(quotaCmd.data.reply.text, /今日已用：25 点/);
+    assert.match((await post(alice, aid, '/credits')).data.reply.text, /今日已用：447 点/);
+    assert.match((await post(alice, aid, '/quota')).data.reply.text, /今日已用：447 点/);
 
-    // /status includes concise credit summary
-    const statusCmd = await post(alice, aid, '/status');
-    assert.match(statusCmd.data.reply.text, /点数用量：今日 25 点 · 本月 25 点/);
+    // /status summary
+    assert.match((await post(alice, aid, '/status')).data.reply.text, /点数用量：今日 447 点 · 本月 447 点/);
 
-    // Admin dashboard reports credits across totals, byUser, and byModel
+    // Admin dashboard credits exclude agy and pre-cutoff codex
     const dashRes = await admin.request('/api/admin/dashboard');
     assert.equal(dashRes.status, 200);
-    assert.equal(dashRes.data.tokens.today.credits, 25);
-    assert.equal(dashRes.data.tokens.total.credits, 29);
+    assert.equal(dashRes.data.tokens.creditsScope.since, '2026-12-17');
+    assert.equal(dashRes.data.tokens.creditsScope.harness, 'codex');
+    assert.equal(dashRes.data.tokens.today.credits, 447);
+    assert.equal(dashRes.data.tokens.total.credits, 447);
     const aliceDash = dashRes.data.tokens.byUser.find(u => u.username === 'alice');
-    assert.equal(aliceDash.todayCredits, 25);
-    assert.equal(aliceDash.credits, 29);
-    const opusDash = dashRes.data.tokens.byModel.find(m => m.model === 'claude-opus-5-5-high');
-    assert.equal(opusDash.credits, 18);
-    assert.equal(opusDash.rateLabel, '2.5x');
+    assert.equal(aliceDash.todayCredits, 447);
+    assert.equal(aliceDash.credits, 447);
+    const geminiDash = dashRes.data.tokens.byModel.find(m => m.model === 'gemini-4-neon-high');
+    assert.equal(geminiDash.credits, 0);
+    const astraDash = dashRes.data.tokens.byModel.find(m => m.model === 'gpt-6.3-astra');
+    assert.equal(astraDash.credits, 440);
+    assert.equal(astraDash.rateLabel, '80x');
   } finally {
     await f.close();
   }
