@@ -148,6 +148,18 @@ test('/usage、/status、GET /usage 与管理员看板仅统计 2026-12-17 起 C
     const astraDash = dashRes.data.tokens.byModel.find(m => m.model === 'gpt-6.3-astra');
     assert.equal(astraDash.credits, 440);
     assert.equal(astraDash.rateLabel, '80x');
+    const aliceTop = dashRes.data.topUsers.find(u => u.username === 'alice');
+    assert.equal(aliceTop.creditsTotal, 447);
+    assert.equal(aliceTop.creditsToday, 447);
+
+    // Admin user directory (/api/admin/users) reports per-user credits
+    const adminUsersRes = await admin.request('/api/admin/users');
+    assert.equal(adminUsersRes.status, 200);
+    const aliceDir = adminUsersRes.data.users.find(u => u.username === 'alice');
+    assert.equal(aliceDir.credits.today, 447);
+    assert.equal(aliceDir.credits.last7d, 447);
+    assert.equal(aliceDir.credits.total, 447);
+    assert.equal(aliceDir.credits.costUsd, 0.45);
   } finally {
     await f.close();
   }

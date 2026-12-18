@@ -8,7 +8,7 @@ import { splitWechatText } from './wechat-split.js';
 import { parseCommand,submitCommand } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
 import {submitModelCommand,assistantModel,savedAssistantModel,canAssistantSwitchModel} from './models.js';
-import {assistantCreditPreview,modelPricing} from './credits.js';
+import {assistantCreditPreview,modelPricing,shanghaiBoundaries,summarizePlatformCredits} from './credits.js';
 import {notificationPreferences,isQuiet,notificationKind,buildDigests,tickWindowReminders,windowReminderInvalid} from './notification-preferences.js';
 import {Organizer} from './organizer.js';
 import { Operations, latestActivityAt, isActiveUser } from './ops.js';
@@ -144,14 +144,26 @@ export class Engine extends EventEmitter {
     const assistants=new Map(this.store.assistants().map(a=>[a.user_id,a]));
     const stats=new Map(this.store.conversationStats().map(s=>[s.assistant_id,s]));
     const nowMs=Date.now();
+    const {todayStart}=shanghaiBoundaries(nowMs);
+    const day7Start=new Date(nowMs-6*86400000).toISOString();
+    const day30Start=new Date(nowMs-29*86400000).toISOString();
+    const creditStats=summarizePlatformCredits(this.store.db,{todayStart,day7Start,day30Start});
     return this.store.users().map(u=>{
       const a=assistants.get(u.id),runtime=a&&this.runtimes.get(a.id),connection=runtime?.channel.snapshot();
       const linked=Boolean(connection?.account?.userId),connected=Boolean(a?.active&&linked&&connection.phase==='connected');
       const phase=connection?.phase==='connected'&&!connected?'offline':connection?.phase||'offline';
       const lastUsedAt=stats.get(a?.id)?.lastUsedAt||null;
       const active24h=isActiveUser(latestActivityAt(lastUsedAt,connection?.replyBudget?.lastInboundAt),nowMs);
+      const cu=a?.id?creditStats.byAssistant.get(a.id):null;
+      const credits={
+        today:cu?.todayCredits||0,
+        last7d:cu?.last7dCredits||0,
+        total:cu?.totalCredits||0,
+        costUsd:cu?Math.round(cu.totalCostUsd*100)/100:0,
+        todayCostUsd:cu?Math.round(cu.todayCostUsd*100)/100:0,
+      };
       return {...u,assistantId:a?.id||null,assistantName:a?.name||null,
-        messageCount:stats.get(a?.id)?.messageCount||0,lastUsedAt,active24h,
+        messageCount:stats.get(a?.id)?.messageCount||0,lastUsedAt,active24h,credits,
         running:Boolean(runtime?.active),wechat:{phase,connected,linked}};
     });
   }

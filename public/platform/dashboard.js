@@ -201,7 +201,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
     const winTurns = tokenWindow === 'today' ? (tok.today.turns || 0) : tokenWindow === '7d' ? (tok.last7d.turns || 0) : (tok.total.turns || 0);
     const winLabel = tokenWindow === 'today' ? '今日' : tokenWindow === '7d' ? '近 7 日' : '累计';
     tokUserTitle.append(
-      el('h3', '', '用户 Token 用量排行'),
+      el('h3', '', '用户点数与 Token 排行'),
       el('p', 'dash-card-sub', `${winLabel} ${winTurns} 轮对话 · 缓存命中率 ${tok.cacheHitRate}% · 点击查会话`)
     );
     const winSwitch = el('div', 'dash-switch');
@@ -216,23 +216,29 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
 
     const pickVal = row => tokenWindow === 'today' ? row.todayTokens : tokenWindow === '7d' ? row.last7dTokens : row.totalTokens;
     const pickCredits = row => tokenWindow === 'today' ? (row.todayCredits ?? 0) : tokenWindow === '7d' ? (row.last7dCredits ?? 0) : (row.credits ?? 0);
+    const pickCostUsd = row => tokenWindow === 'today' ? (row.todayCostUsd ?? 0) : tokenWindow === '7d' ? (row.last7dCostUsd ?? 0) : (row.costUsd ?? 0);
     const pickTurns = row => tokenWindow === 'today' ? (row.todayTurns ?? row.turns) : tokenWindow === '7d' ? (row.last7dTurns ?? row.turns) : row.turns;
     const pickInput = row => tokenWindow === 'today' ? (row.todayInputTokens ?? row.inputTokens) : tokenWindow === '7d' ? (row.last7dInputTokens ?? row.inputTokens) : row.inputTokens;
     const pickCached = row => tokenWindow === 'today' ? (row.todayCachedReadTokens ?? row.cachedReadTokens) : tokenWindow === '7d' ? (row.last7dCachedReadTokens ?? row.cachedReadTokens) : row.cachedReadTokens;
     const pickOutput = row => tokenWindow === 'today' ? (row.todayOutputTokens ?? row.outputTokens) : tokenWindow === '7d' ? (row.last7dOutputTokens ?? row.outputTokens) : row.outputTokens;
     const rankedUsers = [...tok.byUser]
-      .filter(row => tokenWindow === 'total' || pickVal(row) > 0)
-      .sort((a, b) => pickVal(b) - pickVal(a) || b.totalTokens - a.totalTokens)
-      .slice(0, 12);
+      .filter(row => tokenWindow === 'total' || pickCredits(row) > 0 || pickVal(row) > 0)
+      .sort((a, b) => pickCredits(b) - pickCredits(a) || pickVal(b) - pickVal(a) || b.totalTokens - a.totalTokens)
+      .slice(0, 15);
+    const windowCreditsTotal = tokenWindow === 'today' ? (tok.today.credits || 0) : tokenWindow === '7d' ? (tok.last7d.credits || 0) : (tok.total.credits || 0);
     const windowTotal = tokenWindow === 'today' ? tok.today.totalTokens : tokenWindow === '7d' ? tok.last7d.totalTokens : tok.total.totalTokens;
 
     if (!rankedUsers.length) {
-      tokUserCard.append(el('p', 'muted', tok.byUser.length ? '所选时间范围内暂无 Token 消耗。' : '尚无 Token 统计记录（部署后的 agy 对话将自动累计）。'));
+      tokUserCard.append(el('p', 'muted', tok.byUser.length ? '所选时间范围内暂无用量消耗。' : '尚无用量统计记录。'));
     } else {
       const list = el('div', 'dash-list');
       rankedUsers.forEach((tu, idx) => {
         const val = pickVal(tu);
-        const sharePct = windowTotal ? Math.round((val / windowTotal) * 1000) / 10 : 0;
+        const cred = pickCredits(tu);
+        const usd = Number(pickCostUsd(tu) || 0);
+        const sharePct = windowCreditsTotal
+          ? Math.round((cred / windowCreditsTotal) * 1000) / 10
+          : (windowTotal ? Math.round((val / windowTotal) * 1000) / 10 : 0);
         const btn = el('button', 'dash-user-row dash-token-row');
         btn.type = 'button';
         btn.onclick = () => onOpenUser?.(tu);
@@ -246,14 +252,14 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
         if (tu.role !== 'user') {
           nameRow.append(el('span', 'dash-pill role', tu.role === 'admin' ? '管理员' : '游客'));
         }
-        const meta = el('small', 'muted', `${pickTurns(tu)} 轮 · 输入 ${fmtTokens(pickInput(tu))} / 缓存 ${fmtTokens(pickCached(tu))} / 输出 ${fmtTokens(pickOutput(tu))}`);
+        const meta = el('small', 'muted', `${pickTurns(tu)} 轮 · Token ${fmtTokens(val)}（输入 ${fmtTokens(pickInput(tu))} / 缓存 ${fmtTokens(pickCached(tu))} / 输出 ${fmtTokens(pickOutput(tu))}）`);
         left.append(nameRow, meta, progressBar(sharePct, 'green'));
 
         const right = el('div', 'dash-user-stats');
         right.append(
-          el('strong', '', fmtTokens(val)),
-          el('small', 'muted', `折算 ${Number(pickCredits(tu)).toLocaleString('zh-CN')} 点 · ${sharePct}%`),
-          el('small', 'muted', tokenWindow === 'total' ? `今日 ${fmtTokens(tu.todayTokens)}` : `总 ${fmtTokens(tu.totalTokens)}`)
+          el('strong', '', `${Number(cred).toLocaleString('zh-CN')} 点`),
+          el('small', 'muted', `${usd > 0 ? `~$${usd.toFixed(2)} · ` : ''}占比 ${sharePct}%`),
+          el('small', 'muted', tokenWindow === 'total' ? `今日 ${Number(tu.todayCredits || 0).toLocaleString('zh-CN')} 点` : `累计 ${Number(tu.credits || 0).toLocaleString('zh-CN')} 点`)
         );
         btn.append(left, right);
         list.append(btn);
@@ -518,7 +524,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
         right.append(
           el('span', `dash-dot ${tu.wechat.connected ? 'online' : 'offline'}`, tu.wechat.connected ? '在线' : '离线'),
           el('strong', '', `7日 ${tu.messages7d}`),
-          el('small', 'muted', `总 ${tu.messageCount}${tu.tokensTotal ? ` · ${fmtTokens(tu.tokensTotal)} tok` : ''}`)
+          el('small', 'muted', `总 ${tu.messageCount} · ${Number(tu.creditsTotal || 0).toLocaleString('zh-CN')} 点`)
         );
         btn.append(left, right);
         list.append(btn);

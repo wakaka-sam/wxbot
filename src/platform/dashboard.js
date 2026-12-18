@@ -335,6 +335,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     .slice(0, 10)
     .map(u => {
       const tu = tokenRowsByAssistant.get(u.assistantId);
+      const cu = creditStats.byAssistant.get(u.assistantId);
       return {
         id: u.id,
         username: u.username,
@@ -348,6 +349,9 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
         messages7d: msg7dByAssistant[u.assistantId] || 0,
         tokens7d: Number(tu?.last7dTokens) || 0,
         tokensTotal: Number(tu?.totalTokens) || 0,
+        creditsToday: cu?.todayCredits || 0,
+        credits7d: cu?.last7dCredits || 0,
+        creditsTotal: cu?.totalCredits || 0,
         lastUsedAt: u.lastUsedAt,
         active24h: Boolean(u.active24h),
       };
@@ -375,26 +379,29 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
         thoughtTokens: Number(tu.thoughtTokens) || 0,
         totalTokens: Number(tu.totalTokens) || 0,
         credits: cu.totalCredits,
+        costUsd: Math.round((cu.totalCostUsd || 0) * 100) / 100,
         todayTurns: Number(tu.todayTurns) || 0,
         todayInputTokens: Number(tu.todayInputTokens) || 0,
         todayOutputTokens: Number(tu.todayOutputTokens) || 0,
         todayCachedReadTokens: Number(tu.todayCachedReadTokens) || 0,
         todayTokens: Number(tu.todayTokens) || 0,
         todayCredits: cu.todayCredits,
+        todayCostUsd: Math.round((cu.todayCostUsd || 0) * 100) / 100,
         last7dTurns: Number(tu.last7dTurns) || 0,
         last7dInputTokens: Number(tu.last7dInputTokens) || 0,
         last7dOutputTokens: Number(tu.last7dOutputTokens) || 0,
         last7dCachedReadTokens: Number(tu.last7dCachedReadTokens) || 0,
         last7dTokens: Number(tu.last7dTokens) || 0,
         last7dCredits: cu.last7dCredits,
+        last7dCostUsd: Math.round((cu.last7dCostUsd || 0) * 100) / 100,
         lastUsageAt: tu.lastUsageAt || null,
       };
     })
-    .sort((a, b) => b.totalTokens - a.totalTokens || b.last7dTokens - a.last7dTokens);
+    .sort((a, b) => b.credits - a.credits || b.totalTokens - a.totalTokens || b.last7dTokens - a.last7dTokens);
   const topByTotal = allTokensByUser.slice(0, 20);
   const includedTokenIds = new Set(topByTotal.map(u => u.id));
-  const extraTodayUsers = allTokensByUser.filter(u => u.todayTokens > 0 && !includedTokenIds.has(u.id));
-  const tokensByUser = [...topByTotal, ...extraTodayUsers];
+  const extraActiveUsers = allTokensByUser.filter(u => (u.todayTokens > 0 || u.credits > 0) && !includedTokenIds.has(u.id));
+  const tokensByUser = [...topByTotal, ...extraActiveUsers];
 
   // 9. Recent failures (sanitized & privacy-safe)
   const failedJobs = db.prepare(

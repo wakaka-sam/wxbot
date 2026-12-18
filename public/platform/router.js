@@ -3,7 +3,7 @@ const WORKSPACE_DIALOGS = new Set(['schedules', 'todos', 'collections', 'files',
 const DASH_METRICS = new Set(['messages', 'dau', 'uv', 'tokens']);
 const DASH_WINDOWS = new Set(['total', '7d', 'today']);
 const ADMIN_FILTERS = new Set(['all', 'active', 'inactive', 'connected', 'disconnected', 'offline']);
-const ADMIN_SORTS = new Set(['recent', 'created', 'name']);
+const ADMIN_SORTS = new Set(['recent', 'created', 'name', 'credits']);
 
 const DIALOG_TITLES = {
   schedules: '自动任务',
