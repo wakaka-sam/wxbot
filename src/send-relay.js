@@ -6,8 +6,8 @@ import { UUID, sendHash, validateSend, RELAY_LIMIT } from './send-client.js';
 
 // One directory and callback per active turn. No caller-controlled recipient,
 // profile, URL or host file path crosses this boundary.
-export async function createSendRelay(root, onSend) {
-  const turn = randomUUID(), dir = join(root, turn);
+export async function createSendRelay(root, onSend, { turn: explicitTurn } = {}) {
+  const turn = explicitTurn && UUID.test(explicitTurn) ? explicitTurn : randomUUID(), dir = join(root, turn);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   let closed = false, running = null;
   const completed = new Map();

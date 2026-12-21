@@ -7,7 +7,7 @@ import { RUNTIME_LIMITS } from './runtime-limits.js';
 import { splitWechatText } from './wechat-split.js';
 import { parseCommand,submitCommand } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
-import {submitModelCommand,assistantModel,savedAssistantModel,assistantEffort,savedAssistantEffort,defaultReasoningEffort,canAssistantSwitchModel} from './models.js';
+import {submitModelCommand,assistantModel,savedAssistantModel,assistantEffort,savedAssistantEffort,defaultReasoningEffort,defaultScheduleEffort,defaultScheduleModel,canAssistantSwitchModel} from './models.js';
 import {assistantCreditPreview,modelPricing,shanghaiBoundaries,summarizePlatformCredits} from './credits.js';
 import {notificationPreferences,isQuiet,notificationKind,buildDigests,tickWindowReminders,windowReminderInvalid} from './notification-preferences.js';
 import {Organizer} from './organizer.js';
@@ -313,7 +313,9 @@ export class Engine extends EventEmitter {
     const receipt=this.store.delivery(deliveryId);
     if(receipt.state!=='failed'&&text.trim())run.explicitTexts.add(text.trim());
     const unresolved=['pending','sending'].includes(receipt.state);
-    return {id:deliveryId,status:unresolved?'unknown':receipt.state,error:receipt.error||(unresolved?
+    const budget=r.channel.snapshot().replyBudget;
+    const replyBudget=budget?{remaining:budget.remaining,limit:budget.limit}:undefined;
+    return {id:deliveryId,status:unresolved?'unknown':receipt.state,...(replyBudget?{replyBudget}:{}),error:receipt.error||(unresolved?
       (r.blockedQuotaEpoch!=null?'消息已入队等待微信回复额度；请让用户在微信发送消息后继续，不要换 request-id 重发':'消息已入队，尚未确认微信接收；请先核实，不要换 request-id 重发'):null)};
   }
   deliver(id,now=Date.now()){
@@ -392,10 +394,16 @@ export class Engine extends EventEmitter {
         }
         const a=this.store.assistant(id),targetHarness=r.harness.kind||a.harness,migrating=Boolean(r.harness.kind&&a.harness&&r.harness.kind!==a.harness);
         const migratedHistory=migrating?buildMigratedHistory(this.store.recent(id,40),new Set(selected.map(j=>j.message_id).filter(Boolean))):"";
-        const desiredModel=assistantModel(this.store,id,r);
+        const isScheduled=job.kind==='schedule';
+        const baseModel=assistantModel(this.store,id,r);
+        const scheduleModel=isScheduled?defaultScheduleModel(targetHarness):null;
+        const desiredModel=scheduleModel||baseModel;
         if(desiredModel&&r.harness.model&&r.harness.model!==desiredModel)r.harness.setModel?.(desiredModel);
-        const desiredEffort=assistantEffort(this.store,id,r);
-        if(desiredEffort&&r.harness.reasoningEffort!==desiredEffort)r.harness.setReasoningEffort?.(desiredEffort);
+        const baseEffort=assistantEffort(this.store,id,r);
+        const scheduleEffort=isScheduled?defaultScheduleEffort():null;
+        const desiredEffort=scheduleEffort||baseEffort;
+        if(desiredEffort&&r.harness.reasoningEffort!==desiredEffort){if(typeof r.harness.setReasoningEffort==='function')r.harness.setReasoningEffort(desiredEffort);else r.harness.reasoningEffort=desiredEffort;}
+        if(scheduleModel||scheduleEffort)run.restoreAfterSchedule={targetHarness,baseModel:scheduleModel?baseModel:null,baseEffort:scheduleEffort?baseEffort:null};
         await r.harness.prepare({threadId:migrating?null:a.thread_id,onThread:thread=>{
           if(migrating){
             if(!savedAssistantModel(this.store,id,targetHarness,{enforceAccess:false})&&this.store.get(`assistant-model:${id}`)){
@@ -417,7 +425,9 @@ export class Engine extends EventEmitter {
         }
         const prompt=[migratedHistory,selected.map(j=>j.prompt).join('\n\n[后续输入]\n'),prepared.text,prepared.notices.length?'附件预览说明（预览不等于完整内容，有原文件路径时可直接读取；不要编造未读取内容）：\n'+prepared.notices.join('\n'):''].filter(Boolean).join('\n\n');
         run.submitted=true;
-        const task=r.harness.run({text:prompt,images:prepared.images,onOrganize:request=>this.organizeFromTool(id,run,request),onSchedule:request=>this.scheduleFromTool(id,run,request),onSend:request=>this.sendFromTool(id,run,sendBinding,request),onEvent:event=>{
+        const channelSnap=r.channel.snapshot();
+        const runtimeSignals={scheduled:isScheduled,turnTimeoutMs:RUNTIME_LIMITS.turnTimeout,stallTimeoutMs:RUNTIME_LIMITS.stallTimeout,replyBudget:channelSnap?.replyBudget?{remaining:channelSnap.replyBudget.remaining,limit:channelSnap.replyBudget.limit}:null,effort:desiredEffort};
+        const task=r.harness.run({text:prompt,images:prepared.images,runtimeSignals,onOrganize:request=>this.organizeFromTool(id,run,request),onSchedule:request=>this.scheduleFromTool(id,run,request),onSend:request=>this.sendFromTool(id,run,sendBinding,request),onEvent:event=>{
           if(r.active!==run)return;
           if(event.type==='started'){if(run.interrupted||!this.connected(id))void r.harness.interrupt().catch(()=>{});return;}
           if(run.interrupted||!this.connected(id))return;
@@ -442,7 +452,14 @@ export class Engine extends EventEmitter {
         const requeue=run.superseded&&!run.submitted&&!this.closed&&this.store.assistant(id)?.active;
         for(const j of selected)this.store.jobState(j.id,requeue?'pending':interrupted?'interrupted':'failed',error.message);
         if(!interrupted){const m=this.store.addMessage(id,{role:'system',kind:'status',text:`执行失败：${error.message}`,state:'error',jobId:job.id});this.publish(id,'message',m);this.enqueueText(id,m.text,`error:${m.id}`,job.id);await r.harness.close();}
-      }finally{this.schedules.settle();r.active=null;this.publish(id,'assistant',this.snapshot(id));}
+      }finally{
+        if(run.restoreAfterSchedule){
+          const {targetHarness:th,baseModel:bm,baseEffort:be}=run.restoreAfterSchedule;
+          if(bm){const m=savedAssistantModel(this.store,id,th)||bm;r.harness.setModel?.(m);}
+          if(be){const e=savedAssistantEffort(this.store,id)||be;if(typeof r.harness.setReasoningEffort==='function')r.harness.setReasoningEffort(e);else r.harness.reasoningEffort=e;}
+        }
+        this.schedules.settle();r.active=null;this.publish(id,'assistant',this.snapshot(id));
+      }
     }
   }
   async readAttachment(id,attachment,r=this.runtimes.get(id)){if(this.uploads?.has(id,attachment.id))return this.uploads.read(id,attachment.id);if(this.ops?.hasImage(attachment.id))return this.ops.readImage(attachment.id);if(this.webhooks?.hasImage(attachment.id))return this.webhooks.readImage(attachment.id);return r.channel.readAttachment(attachment);}

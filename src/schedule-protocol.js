@@ -18,10 +18,8 @@ ${JSON.stringify(once)}
 ${SCHEDULE_INSTRUCTIONS}`;
 }
 export function scheduleTurnHint(turn,now=Date.now()){
- return `本轮自动任务命令：wxbot-schedule --turn ${turn}；请求用 stdin JSON。
-当前工具说明（适用于恢复的旧会话；不要依据历史示例猜测字段）：
-${scheduleHelp(now)}
-工具帮助也可直接运行 wxbot-schedule --help 查看，无需轮次标识。
-
+ const once={action:'add',requestId:'example-replace-with-uuid',name:'喝水提醒',prompt:'该喝水了。',mode:'reminder',spec:{type:'once',at:new Date(now+30*60000).toISOString()}};
+ return `本轮自动任务：wxbot-schedule --turn ${turn}（stdin JSON；查看 {"action":"list"}；完整协议见 wxbot-schedule --help 或 wxbot-schedule Skill）
+${JSON.stringify(once)}
 `;
 }

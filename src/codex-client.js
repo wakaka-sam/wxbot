@@ -46,12 +46,41 @@ function diffUsage(curr, prev) {
   return delta;
 }
 
+const BENIGN_EXIT1_PROBES = new Set(['grep', 'egrep', 'fgrep', 'rg', 'diff', 'cmp', 'test', '[', 'pgrep', 'pidof']);
+
+export function normalizeCommandKey(command) {
+  if (Array.isArray(command)) return command.map(String).join(' ').trim();
+  if (typeof command === 'string') return command.trim();
+  return '';
+}
+
+function unwrapShellCommand(raw) {
+  let cmd = raw.trim();
+  const shellMatch = cmd.match(/^(?:\/(?:usr\/)?bin\/)?(?:ba|z|da|a)?sh\s+(?:-[a-z]*c[a-z]*\s+)?(["'])([\s\S]+)\1$/);
+  if (shellMatch) cmd = shellMatch[2].trim();
+  // Inspect the final command in a pipeline / && / ; chain (which determines exit code)
+  const segments = cmd.split(/(?:\|\||&&|[|;])/);
+  const tail = (segments.at(-1) || '').trim();
+  // Strip leading env assignments like FOO=1 BAR=2
+  const cleaned = tail.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+/, '').trim();
+  const first = cleaned.split(/\s+/)[0] || '';
+  return first.replace(/^.*\//, '');
+}
+
+export function isBenignProbeFailure(item) {
+  if (!item || item.type !== 'commandExecution') return false;
+  if (item.error || item.exitCode !== 1) return false;
+  const cmd = normalizeCommandKey(item.command);
+  if (!cmd) return false;
+  return BENIGN_EXIT1_PROBES.has(unwrapShellCommand(cmd));
+}
+
 // Codex CLI's stdio app-server protocol; no shell/TUI keystrokes are involved.
 export class CodexClient extends EventEmitter {
   constructor({ command = process.env.CLAWBOT_CODEX_BIN || 'codex', cwd, args = [], requestTimeout = 30000,
-    turnTimeout = 15 * 60 * 1000, stallTimeout = 0, maxToolFailures = 0, env = process.env } = {}) {
+    turnTimeout = 15 * 60 * 1000, stallTimeout = 0, maxToolFailures = 0, maxRepeatedCommandFailures = 0, env = process.env } = {}) {
     super();
-    Object.assign(this, { requestTimeout, turnTimeout, stallTimeout, maxToolFailures });
+    Object.assign(this, { requestTimeout, turnTimeout, stallTimeout, maxToolFailures, maxRepeatedCommandFailures });
     this.pending = new Map(); this.nextId = 1; this.active = null; this.dead = false;
     this.threadUsageTotals = new Map();
     this.child = spawn(command, [...args, 'app-server', '--listen', 'stdio://'], {
@@ -136,9 +165,23 @@ export class CodexClient extends EventEmitter {
       return;
     }
     if(message.method==='item/completed'&&['commandExecution','mcpToolCall','fileChange'].includes(p.item?.type)){
-      const item=p.item,failed=item.status==='failed'||item.error||item.result?.isError||(typeof item.exitCode==='number'&&item.exitCode!==0);
-      active.toolFailures=failed?active.toolFailures+1:0;
-      if(this.maxToolFailures&&active.toolFailures>=this.maxToolFailures){this.abortTurn(new Error(`连续 ${this.maxToolFailures} 次工具执行失败，已停止反复尝试；请检查工具或调整请求后重试`));return;}
+      const item=p.item;
+      if(isBenignProbeFailure(item))return;
+      const failed=item.status==='failed'||item.error||item.result?.isError||(typeof item.exitCode==='number'&&item.exitCode!==0);
+      if(failed){
+        active.toolFailures+=1;
+        const cmdKey=item.type==='commandExecution'?normalizeCommandKey(item.command):'';
+        if(cmdKey&&cmdKey===active.lastFailedCommand)active.repeatedFailures=(active.repeatedFailures||0)+1;
+        else{active.lastFailedCommand=cmdKey||null;active.repeatedFailures=cmdKey?1:0;}
+        if(this.maxRepeatedCommandFailures&&active.repeatedFailures>=this.maxRepeatedCommandFailures){
+          this.abortTurn(new Error(`相同命令连续 ${this.maxRepeatedCommandFailures} 次执行失败，已停止反复尝试；请调整策略或检查错误后重试`));return;
+        }
+        if(this.maxToolFailures&&active.toolFailures>=this.maxToolFailures){
+          this.abortTurn(new Error(`连续 ${this.maxToolFailures} 次工具执行失败，已停止反复尝试；请检查工具或调整请求后重试`));return;
+        }
+      }else{
+        active.toolFailures=0;active.lastFailedCommand=null;active.repeatedFailures=0;
+      }
     }
     if (message.method === 'turn/started') { active.turnId = p.turn?.id || p.turnId; active.onEvent?.({ type: 'started', turnId: active.turnId }); }
     if (message.method === 'item/agentMessage/delta') {
@@ -171,7 +214,7 @@ export class CodexClient extends EventEmitter {
     if (this.active) throw new Error('当前 Codex 轮次尚未结束');
     let timer,watchdog;
     const done = new Promise((resolve, reject) => {
-      this.active = { threadId, items: new Map(), onProgress, onEvent, resolve, reject, lastActivity:Date.now(), toolFailures:0, usage:null, lastTotalKey:null };
+      this.active = { threadId, items: new Map(), onProgress, onEvent, resolve, reject, lastActivity:Date.now(), toolFailures:0, lastFailedCommand:null, repeatedFailures:0, usage:null, lastTotalKey:null };
       timer = setTimeout(() => this.abortTurn(new Error('本轮达到执行时限，已停止；请检查执行结果后重试，避免重复操作')), this.turnTimeout);
       if(this.stallTimeout)watchdog=setInterval(()=>{if(this.active&&Date.now()-this.active.lastActivity>this.stallTimeout)this.abortTurn(new Error('执行器长时间没有响应，已停止本轮；请稍后重试'));},Math.min(1000,this.stallTimeout));
     });

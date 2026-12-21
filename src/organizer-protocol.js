@@ -22,4 +22,4 @@ export function organizerHelp(){return `wxbot-organize --turn 本轮UUID < reque
 /guide 提供分步创建和提交预览；每一步回复 /guide 内容，不接管普通聊天。
 `;}
 export const ORGANIZER_INSTRUCTIONS='用户需要记录或管理待办、资料收藏时，使用 wxbot-organize 持久化工具；不能仅口头声称成功，也不能用工作区文件替代。';
-export const organizerTurnHint=turn=>`本轮待办/收藏工具已启用：wxbot-organize --turn ${turn}，请求JSON通过stdin；先运行 wxbot-organize --help 了解完整字段。${ORGANIZER_INSTRUCTIONS}\n\n`;
+export const organizerTurnHint=turn=>`本轮待办/收藏：wxbot-organize --turn ${turn}（stdin JSON，详情见 wxbot-organize --help 或 wxbot-organizer Skill）。\n`;

@@ -2,6 +2,7 @@ import { constants } from 'node:fs';
 import { readFile,open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { installFile } from './grok-video-tools.js';
+import { ORGANIZER_INSTRUCTIONS } from './organizer-protocol.js';
 export { ORGANIZER_INSTRUCTIONS, organizerTurnHint } from './organizer-protocol.js';
 async function verifyFile(home,parts,expected){
  const handles=[];
@@ -17,4 +18,5 @@ export async function installOrganizerTools(home,{node=process.execPath,visibleH
  await installFile(home,['.local','share','wxbot-tools','package.json'],'{"type":"module"}',0o600);
  const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
  await installFile(home,['.local','bin','wxbot-organize'],`#!/bin/sh\nexport WXBOT_ORGANIZER_RELAY=${quote(join(visibleHome,'.local/share/wxbot-organizer'))}\nexec ${quote(node)} ${quote(join(visibleHome,'.local/share/wxbot-tools/organizer-client.js'))} "$@"\n`,0o700);
+ await installFile(home,['.agents','skills','wxbot-organizer','SKILL.md'],`---\nname: wxbot-organizer\ndescription: 管理当前用户的待办事项（todo）和资料收藏（collection）。\n---\n\n${ORGANIZER_INSTRUCTIONS}\n\n使用 \`wxbot-organize --help\` 查看完整 JSON 请求字段与示例。\n`,0o600);
 }

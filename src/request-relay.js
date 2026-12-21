@@ -5,11 +5,11 @@ import { readRegular } from './grok-video-client.js';
 
 // Anchor every directory through an fd and reject symlinks. The assistant can
 // modify its home; no host-side request may follow its symlink out of that home.
-export async function createRequestRelay(home,onRequest,{namespace='wxbot-mail',label='邮件',maxBytes=16384}={}){
+export async function createRequestRelay(home,onRequest,{namespace='wxbot-mail',label='邮件',maxBytes=16384,turn:explicitTurn}={}){
  const handles=[];let turn,path,closed=false,running,closing;
  try{
   let d=await open(home,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);handles.push(d);
-  turn=randomUUID();
+  turn=explicitTurn&&/^[a-f0-9-]{36}$/i.test(explicitTurn)?explicitTurn:randomUUID();
   for(const part of ['.local','share',namespace,turn]){
    const next=`/proc/self/fd/${d.fd}/${part}`;await mkdir(next,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e;});
    d=await open(next,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);handles.push(d);

@@ -137,6 +137,18 @@ export function defaultReasoningEffort() {
   return REASONING_EFFORTS.includes(raw) ? raw : 'high';
 }
 
+export function defaultScheduleEffort(raw = process.env.PLATFORM_SCHEDULE_EFFORT) {
+  const val = String(raw ?? '').trim().toLowerCase();
+  if (!val) return 'medium';
+  if (['inherit', 'same', 'default', 'none'].includes(val)) return null;
+  return REASONING_EFFORTS.includes(val) ? val : 'medium';
+}
+
+export function defaultScheduleModel(kind, raw = kind === 'agy' ? process.env.PLATFORM_SCHEDULE_AGY_MODEL : process.env.PLATFORM_SCHEDULE_MODEL) {
+  const val = String(raw || '').trim();
+  return val || null;
+}
+
 export function formatEffortLabel(effort) {
   const e = String(effort || '').toLowerCase();
   return EFFORT_LABELS[e] ? `${e} · ${EFFORT_LABELS[e]}` : e || defaultReasoningEffort();

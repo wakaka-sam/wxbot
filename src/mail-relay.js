@@ -1,2 +1,2 @@
 import { createRequestRelay } from './request-relay.js';
-export const createMailRelay=(home,onRequest)=>createRequestRelay(home,onRequest);
+export const createMailRelay=(home,onRequest,options)=>createRequestRelay(home,onRequest,options);

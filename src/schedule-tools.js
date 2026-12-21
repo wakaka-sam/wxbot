@@ -2,6 +2,7 @@ import { constants } from 'node:fs';
 import { readFile,open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { installFile } from './grok-video-tools.js';
+import { SCHEDULE_INSTRUCTIONS } from './schedule-protocol.js';
 export { SCHEDULE_INSTRUCTIONS, scheduleTurnHint } from './schedule-protocol.js';
 async function verifyFile(home,parts,expected){
  const handles=[];
@@ -17,4 +18,5 @@ export async function installScheduleTools(home,{node=process.execPath,visibleHo
  await installFile(home,['.local','share','wxbot-tools','package.json'],'{"type":"module"}',0o600);
  const quote=s=>"'"+s.replaceAll("'","'\\''")+"'";
  await installFile(home,['.local','bin','wxbot-schedule'],`#!/bin/sh\nexport WXBOT_SCHEDULE_RELAY=${quote(join(visibleHome,'.local/share/wxbot-schedules'))}\nexec ${quote(node)} ${quote(join(visibleHome,'.local/share/wxbot-tools/schedule-client.js'))} "$@"\n`,0o700);
+ await installFile(home,['.agents','skills','wxbot-schedule','SKILL.md'],`---\nname: wxbot-schedule\ndescription: 创建、查询、修改、暂停或取消当前用户的微信定时提醒与自动任务。\n---\n\n${SCHEDULE_INSTRUCTIONS}\n`,0o600);
 }
