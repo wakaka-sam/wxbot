@@ -20,6 +20,22 @@ import { CodexHarness } from './adapters/codex.js';
 import { AgyHarness } from './adapters/agy.js';
 import { normalizeAttachments, prepareAttachments } from './attachments.js';
 import { validateSend, sendHash } from '../send-client.js';
+import { executeHistoryQuery } from './history-search.js';
+import {
+  scheduleIsolationEnabled,
+  shouldRolloverSession,
+  archiveSessionTopic,
+  getSessionTopics,
+  getSessionMeta,
+  setSessionMeta,
+  formatTopicIndex,
+  buildRolloverHandoff,
+  recordSessionActivity,
+  recordScheduleBridge,
+  getPendingScheduleBridge,
+  clearScheduleBridge,
+  formatScheduleBridge,
+} from './session-lifecycle.js';
 // Also discard tool-status notifications queued by older deployments.
 const TOOL_STATUS_TEXTS=new Set(['正在执行命令…','正在修改工作文件…','正在查询网页…','正在与子代理协作…','正在调用工具…']);
 const uuidFor=value=>{const h=createHash('sha256').update(value).digest('hex');return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20,32)}`;};
@@ -272,6 +288,12 @@ export class Engine extends EventEmitter {
     for(const delivery of this.textDeliveries(id,text,key))this.store.queueDelivery(delivery.id,id,{...delivery.payload,notice},jobId);
     this.deliver(id);
   }
+  async historyFromTool(id,run,request){
+    const r=this.runtimes.get(id);
+    if(this.closed||r?.active!==run||run.interrupted)throw new AppError(409,'历史检索轮次已结束');
+    this.requireActive(id);
+    return executeHistoryQuery(this.store,id,request);
+  }
   async sendFromTool(id,run,binding,request){
     return this.lock(`send:${id}`,()=>this.sendToolPayload(id,run,binding,request));
   }
@@ -388,13 +410,27 @@ export class Engine extends EventEmitter {
         }
       };
       try{
+        const scheduleName=job.schedule_id?(this.store.db.prepare('SELECT name FROM schedules WHERE id=?').get(job.schedule_id)?.name||'定时任务'):'定时任务';
         if(job.execution_mode==='reminder'){
           const message=this.store.tx(()=>{const m=this.store.addMessage(id,{role:'assistant',text:job.reminder_text,source:'reminder',jobId:job.id});for(const d of this.textDeliveries(id,m.text,`reminder:${job.id}`))this.store.queueDelivery(d.id,id,d.payload,job.id);this.store.jobState(job.id,'done');return m;});
+          recordScheduleBridge(this.store,id,{jobId:job.id,scheduleName,messageSeq:message.seq,text:job.reminder_text});
           this.publish(id,'message',message);this.deliver(id);continue;
         }
         const a=this.store.assistant(id),targetHarness=r.harness.kind||a.harness,migrating=Boolean(r.harness.kind&&a.harness&&r.harness.kind!==a.harness);
-        const migratedHistory=migrating?buildMigratedHistory(this.store.recent(id,40),new Set(selected.map(j=>j.message_id).filter(Boolean))):"";
+        const selectedMsgIds=new Set(selected.map(j=>j.message_id).filter(Boolean));
         const isScheduled=job.kind==='schedule';
+        const isolatedSchedule=isScheduled&&scheduleIsolationEnabled();
+        let rolloverHandoff=null;
+        let rolledOver=false;
+        if(!isScheduled&&!migrating&&a.thread_id){
+          const check=await shouldRolloverSession(this.store,a,{harnessDir:join(this.dir,'assistants',id,'harness'),excludeMessageIds:selectedMsgIds});
+          if(check.rollover){
+            rolledOver=true;
+            archiveSessionTopic(this.store,id,{fromSeq:check.startSeq,toSeq:check.lastPriorSeq});
+            rolloverHandoff=buildRolloverHandoff(this.store,id,selectedMsgIds,getSessionTopics(this.store,id));
+          }
+        }
+        const migratedHistory=migrating?buildMigratedHistory(this.store.recent(id,40),selectedMsgIds):"";
         const baseModel=assistantModel(this.store,id,r);
         const scheduleModel=isScheduled?defaultScheduleModel(targetHarness):null;
         const desiredModel=scheduleModel||baseModel;
@@ -404,17 +440,24 @@ export class Engine extends EventEmitter {
         const desiredEffort=scheduleEffort||baseEffort;
         if(desiredEffort&&r.harness.reasoningEffort!==desiredEffort){if(typeof r.harness.setReasoningEffort==='function')r.harness.setReasoningEffort(desiredEffort);else r.harness.reasoningEffort=desiredEffort;}
         if(scheduleModel||scheduleEffort)run.restoreAfterSchedule={targetHarness,baseModel:scheduleModel?baseModel:null,baseEffort:scheduleEffort?baseEffort:null};
-        await r.harness.prepare({threadId:migrating?null:a.thread_id,onThread:thread=>{
-          if(migrating){
-            if(!savedAssistantModel(this.store,id,targetHarness,{enforceAccess:false})&&this.store.get(`assistant-model:${id}`)){
-              this.store.delete(`assistant-model:${id}`);
-              this.store.delete(`assistant-model-harness:${id}`);
+        let activeMainThreadId=a.thread_id;
+        const preparedThread=await r.harness.prepare({
+          threadId:(migrating||rolledOver||isolatedSchedule)?null:a.thread_id,
+          ephemeral:isolatedSchedule,
+          onThread:isolatedSchedule?()=>{}:thread=>{
+            activeMainThreadId=thread;
+            if(migrating){
+              if(!savedAssistantModel(this.store,id,targetHarness,{enforceAccess:false})&&this.store.get(`assistant-model:${id}`)){
+                this.store.delete(`assistant-model:${id}`);
+                this.store.delete(`assistant-model-harness:${id}`);
+              }
+              this.store.setHarness(id,targetHarness,thread);
+            }else{
+              this.store.thread(id,thread);
             }
-            this.store.setHarness(id,targetHarness,thread);
-          }else{
-            this.store.thread(id,thread);
-          }
-        }});
+          },
+        });
+        if(!isolatedSchedule&&preparedThread?.threadId)activeMainThreadId=preparedThread.threadId;
         if(this.closed||!this.store.assistant(id)?.active||!this.connected(id))throw Object.assign(new Error('助手已停止'),{code:'interrupted'});
         const attachments=selected.flatMap(j=>this.store.message(j.message_id)?.attachments||[]);
         const prepared=await prepareAttachments(attachments,a=>this.readAttachment(id,a,r),{signal:run.inputAbort.signal,stage:(file,options)=>r.harness.stageAttachment(file,options)});
@@ -423,11 +466,23 @@ export class Engine extends EventEmitter {
           const m=this.store.addMessage(id,{role:'system',kind:'status',text:'附件处理提示：\n'+prepared.notices.join('\n'),jobId:job.id});
           this.publish(id,'message',m);this.enqueueText(id,m.text,`attachment-status:${job.id}`,job.id);
         }
-        const prompt=[migratedHistory,selected.map(j=>j.prompt).join('\n\n[后续输入]\n'),prepared.text,prepared.notices.length?'附件预览说明（预览不等于完整内容，有原文件路径时可直接读取；不要编造未读取内容）：\n'+prepared.notices.join('\n'):''].filter(Boolean).join('\n\n');
+        let scheduleBridgeText='',bridgedJobIds=[],topicIndexText='';
+        if(!isScheduled){
+          const pendingBridge=getPendingScheduleBridge(this.store,id);
+          if(pendingBridge.length){
+            const formatted=formatScheduleBridge(pendingBridge,{excludeMaxSeq:rolloverHandoff?.coveredMaxSeq||0});
+            scheduleBridgeText=formatted.text;
+            bridgedJobIds=formatted.bridgedJobIds;
+          }
+          if(!rolloverHandoff&&activeMainThreadId&&r.topicsShownThread!==activeMainThreadId){
+            topicIndexText=formatTopicIndex(getSessionTopics(this.store,id));
+          }
+        }
+        const prompt=[migratedHistory,rolloverHandoff?.text||'',topicIndexText,scheduleBridgeText,selected.map(j=>j.prompt).join('\n\n[后续输入]\n'),prepared.text,prepared.notices.length?'附件预览说明（预览不等于完整内容，有原文件路径时可直接读取；不要编造未读取内容）：\n'+prepared.notices.join('\n'):''].filter(Boolean).join('\n\n');
         run.submitted=true;
         const channelSnap=r.channel.snapshot();
         const runtimeSignals={scheduled:isScheduled,turnTimeoutMs:RUNTIME_LIMITS.turnTimeout,stallTimeoutMs:RUNTIME_LIMITS.stallTimeout,replyBudget:channelSnap?.replyBudget?{remaining:channelSnap.replyBudget.remaining,limit:channelSnap.replyBudget.limit}:null,effort:desiredEffort};
-        const task=r.harness.run({text:prompt,images:prepared.images,runtimeSignals,onOrganize:request=>this.organizeFromTool(id,run,request),onSchedule:request=>this.scheduleFromTool(id,run,request),onSend:request=>this.sendFromTool(id,run,sendBinding,request),onEvent:event=>{
+        const task=r.harness.run({text:prompt,images:prepared.images,runtimeSignals,threadId:isolatedSchedule?(preparedThread?.threadId||null):null,ephemeral:isolatedSchedule,onHistory:request=>this.historyFromTool(id,run,request),onOrganize:request=>this.organizeFromTool(id,run,request),onSchedule:request=>this.scheduleFromTool(id,run,request),onSend:request=>this.sendFromTool(id,run,sendBinding,request),onEvent:event=>{
           if(r.active!==run)return;
           if(event.type==='started'){if(run.interrupted||!this.connected(id))void r.harness.interrupt().catch(()=>{});return;}
           if(run.interrupted||!this.connected(id))return;
@@ -444,7 +499,18 @@ export class Engine extends EventEmitter {
         if(runResult?.usage){try{this.store.recordTokenUsage(id,{jobId:job.id,harness:runResult.harness||r.harness.kind||a.harness||'agy',model:runResult.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r),...runResult.usage});}catch{}}
         if(run.interrupted||!this.connected(id))throw Object.assign(new Error('微信连接已断开'),{code:'interrupted'});for(const item of run.items.values()){sendMessage(item,true);this.publish(id,'message',this.store.updateMessage(item.id,item.text,'complete'));}
         for(const j of selected)this.store.jobState(j.id,'done');
-        if(job.kind==='chat')this.maybeNudgeWechatGuest(id,a,selected);
+        if(isolatedSchedule){
+          const delivered=this.store.db.prepare("SELECT id FROM messages WHERE assistant_id=? AND job_id=? AND role='assistant' AND kind='chat' ORDER BY seq ASC").all(id,job.id).map(row=>this.store.message(row.id));
+          const summaryText=delivered.map(m=>m.text?.trim()).filter(Boolean).join('\n\n')||runResult?.text||'';
+          const attNames=delivered.flatMap(m=>(m.attachments||[]).map(att=>att.name).filter(Boolean));
+          recordScheduleBridge(this.store,id,{jobId:job.id,scheduleName,messageSeq:delivered.at(-1)?.seq||null,text:summaryText,attachments:attNames});
+        }else if(job.kind==='chat'){
+          const firstTurnSeq=selected.map(j=>this.store.message(j.message_id)?.seq).filter(Boolean).sort((x,y)=>x-y)[0];
+          recordSessionActivity(this.store,id,{threadId:activeMainThreadId||this.store.assistant(id)?.thread_id,usage:runResult?.usage,startSeq:firstTurnSeq?Math.max(0,firstTurnSeq-1):0});
+          if(activeMainThreadId)r.topicsShownThread=activeMainThreadId;
+          if(bridgedJobIds.length)clearScheduleBridge(this.store,id,bridgedJobIds);
+          this.maybeNudgeWechatGuest(id,a,selected);
+        }
       }catch(error){
         if(error?.usage){try{this.store.recordTokenUsage(id,{jobId:job.id,harness:error.harness||r.harness.kind||'agy',model:error.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r),...error.usage});}catch{}}
         const interrupted=run.interrupted||this.closed||error.code==='interrupted';
@@ -470,6 +536,12 @@ export class Engine extends EventEmitter {
     const cancelled=this.store.cancelPending(id);
     if(r?.active){r.active.interrupted=true;r.active.superseded=false;r.active.inputAbort.abort();await r.harness.interrupt().catch(()=>{});}
     if(r?.draining)await r.draining.catch(()=>{});
+    const prevMeta=getSessionMeta(this.store,id);
+    const maxSeq=this.store.db.prepare('SELECT coalesce(max(seq),0) AS s FROM messages WHERE assistant_id=?').get(id)?.s||0;
+    if(maxSeq>0)archiveSessionTopic(this.store,id,{fromSeq:prevMeta?.startSeq||0,toSeq:maxSeq});
+    setSessionMeta(this.store,id,null);
+    clearScheduleBridge(this.store,id);
+    if(r)r.topicsShownThread=null;
     this.store.thread(id,null);
     await r?.harness?.close?.().catch(()=>{});
     const text=`已开启新对话：后续消息将从全新上下文开始，历史记录与工作区记忆文件仍保留。${cancelled?`（已取消 ${cancelled} 条排队消息）`:''}`;
