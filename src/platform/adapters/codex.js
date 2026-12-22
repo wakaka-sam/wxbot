@@ -440,7 +440,7 @@ export class CodexHarness {
     this.clearIdleTimer();
     this.interrupted = true;
     const client = this.client, scope = this.scope;
-    this.client = null; this.scope = null; this.appliedModel = null; this.memoryState = null;
+    this.client = null; this.scope = null; this.threadId = null; this.appliedModel = null; this.memoryState = null;
     const closing = client?.close();
     if (scope) await exec('/usr/bin/systemctl', ['stop', scope], { timeout: 10000 }).catch(() => {});
     await closing;

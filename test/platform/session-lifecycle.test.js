@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { installHistoryTools } from '../../src/history-tools.js';
+import { CodexHarness } from '../../src/platform/adapters/codex.js';
 import { createRequestRelay } from '../../src/request-relay.js';
 import { executeHistoryQuery } from '../../src/platform/history-search.js';
 import {
@@ -221,5 +222,58 @@ test('dual-condition idle auto-rollover keeps light threads, rolls over stale he
     assert.doesNotMatch(seen[4].text, /历史话题目录/);
   } finally {
     await f.close();
+  }
+});
+
+test('regression: close() clears loaded threadId so a subsequent ephemeral schedule + chat still calls thread/resume', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wxbot-close-thread-'));
+  try {
+    const h = new CodexHarness({ dir, isolated: true, model: 'gpt-6.3-astra', providerConfigFile: null });
+    await mkdir(join(dir, 'home', '.codex'), { recursive: true });
+    await mkdir(join(dir, 'workspace'), { recursive: true });
+
+    // 1. Pretend main thread T1 was loaded, then idle timeout called close()
+    h.threadId = '01a28d89-3bca-7311-9880-4b82ee91d17d';
+    await h.close();
+    assert.equal(h.threadId, null);
+
+    // 2. Pretend an ephemeral scheduled job spawned a fresh client (never resumed T1)
+    const rpcCalls = [];
+    h.cwd = '/workspace';
+    h.authVersion = 'test-auth';
+    h.appliedModel = 'gpt-6.3-astra';
+    h.resolveAuthVersion = async () => 'test-auth';
+    h.prepareScheduleTools = async () => {};
+    h.client = {
+      dead: false,
+      async request(method, params) {
+        rpcCalls.push({ method, params });
+        if (method === 'thread/start' && params.ephemeral) return { thread: { id: 'eph-thread-1' } };
+        if (method === 'thread/resume') return { thread: { id: params.threadId } };
+        throw new Error('unexpected RPC: ' + method);
+      },
+      async close() {},
+    };
+
+    const eph = await h.prepare({ threadId: null, ephemeral: true, onThread: () => {} });
+    assert.equal(eph.threadId, 'eph-thread-1');
+    assert.equal(h.threadId, null);
+
+    // 3. User sends interactive chat within idle window -> MUST call thread/resume for T1!
+    let savedThread = null;
+    const resumed = await h.prepare({
+      threadId: '01a28d89-3bca-7311-9880-4b82ee91d17d',
+      ephemeral: false,
+      onThread: tid => { savedThread = tid; },
+    });
+    assert.equal(resumed.threadId, '01a28d89-3bca-7311-9880-4b82ee91d17d');
+    assert.equal(savedThread, '01a28d89-3bca-7311-9880-4b82ee91d17d');
+    assert.equal(rpcCalls.length, 2);
+    assert.equal(rpcCalls[0].method, 'thread/start');
+    assert.equal(rpcCalls[0].params.ephemeral, true);
+    assert.equal(rpcCalls[1].method, 'thread/resume');
+    assert.equal(rpcCalls[1].params.threadId, '01a28d89-3bca-7311-9880-4b82ee91d17d');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

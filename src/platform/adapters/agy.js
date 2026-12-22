@@ -464,6 +464,7 @@ export class AgyHarness {
     const client = this.client, scope = this.scope;
     this.client = null;
     this.scope = null;
+    this.threadId = null;
     this.appliedModel = null;
     this.modelsInfo = null;
     this.memoryState = null;
