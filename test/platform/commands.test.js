@@ -19,6 +19,7 @@ test('未绑定微信也可查帮助参数、账号和任务；无模型调用�
   const unknown=await post(c,id,'/unknown');assert.match(unknown.data.reply.text,/未知命令/);assert.equal(f.fake.runs.length,0);assert.equal(f.app.store.pending(id).length,0);assert.equal(f.app.store.deliveries(id).length,0);
   assert.equal((await post(c,id,'普通聊天')).status,409);assert.match((await post(c,id,'/settings set model')).data.reply.text,/只读/);
   assert.match((await post(c,id,'/whoami')).data.reply.text,/alice/);
+  assert.match((await post(c,id,'/status')).data.reply.text,/用户名：alice/);
  }finally{await f.close();}
 });
 
