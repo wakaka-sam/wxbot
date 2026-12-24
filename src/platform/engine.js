@@ -242,11 +242,11 @@ export class Engine extends EventEmitter {
     }
     const billingAccess=this.payments.checkAccess(owner);
     if(!billingAccess.allowed){
-      if(source==='web')throw new AppError(402,'当前可用点数已用完，请通过支付宝充值后继续使用。','INSUFFICIENT_CREDITS',{balance:billingAccess.balance,billingUrl:'/billing'});
-      const link=this.payments.billingUrl(id)||'网页端「点数与充值」入口';
+      if(source==='web')throw new AppError(402,'当前月卡未开通或已到期，请先开通或兑换月卡后继续使用。','MEMBERSHIP_REQUIRED',{planExpiresAt:billingAccess.planExpiresAt,billingUrl:'/billing'});
+      const link=this.payments.billingUrl(id)||'网页端「月卡与充值」入口';
       const notice=this.publicUrl
-        ?`当前可用点数已用完（余额 ${billingAccess.balance} 点），已暂停继续回复。\n请点开下方专属充值链接完成充值或输入兑换码（30 分钟内有效），到账后立即恢复对话：\n${link}\n如已拿到闲鱼兑换码，直接发送 /redeem 兑换码 即可秒到账；发送 /pay 查看全部充值方式。`
-        :`当前可用点数已用完（余额 ${billingAccess.balance} 点），已暂停继续回复。\n请在${link}完成充值，或直接发送 /redeem 兑换码 立即到账（发送 /pay 查看充值方式）。`;
+        ?`当前月卡未开通或已到期，已暂停继续回复。\n¥6 / 月，购买月卡兑换码后直接发送 /redeem 兑换码 即可秒续期 30 天，或点开下方链接充值兑换（30 分钟内有效）：\n${link}\n发送 /pay 查看全部开通方式。`
+        :`当前月卡未开通或已到期，已暂停继续回复。\n请在${link}开通月卡，或直接发送 /redeem 兑换码 立即续期 30 天（发送 /pay 查看开通方式）。`;
       const sk=`${source}:${key}`;
       const blocked=this.store.tx(()=>{
         const existing=this.store.db.prepare('SELECT * FROM messages WHERE assistant_id=? AND source_key=?').get(id,sk);
@@ -448,9 +448,9 @@ export class Engine extends EventEmitter {
         if(!billingAccess.allowed){
           const link=this.payments.billingUrl(id);
           const msgText=link
-            ?`当前可用点数已用完（余额 ${billingAccess.balance} 点），已暂停执行。请通过支付宝充值后继续：\n${link}`
-            :`当前可用点数已用完（余额 ${billingAccess.balance} 点），已暂停执行。请前往网页端「点数与充值」完成支付宝充值后继续。`;
-          for(const j of selected)this.store.jobState(j.id,'failed','可用点数不足，已暂停执行');
+            ?`当前月卡未开通或已到期，已暂停执行。购买月卡后发送 /redeem 兑换码，或点开链接续费：\n${link}`
+            :`当前月卡未开通或已到期，已暂停执行。请前往网页端「月卡与充值」续费或发送 /redeem 兑换码。`;
+          for(const j of selected)this.store.jobState(j.id,'failed','月卡未开通或已到期，已暂停执行');
           const m=this.store.addMessage(id,{role:'system',kind:'status',text:msgText,state:'error',jobId:job.id});
           this.publish(id,'message',m);this.enqueueText(id,m.text,`billing-blocked:${job.id}`,job.id);
           continue;
@@ -592,7 +592,9 @@ export class Engine extends EventEmitter {
   }
   notifyOrderCompleted(order,wallet){
     if(!order?.user_id)return;
-    const text=`✅ 支付宝充值已到账：${order.plan_name}（+${Number(order.credits||0).toLocaleString('zh-CN')} 点）\n当前可用余额：${Number(wallet?.balance??0).toLocaleString('zh-CN')} 点\n现在可以直接继续使用助手了。`;
+    const days=Number(order.duration_days)||Number(order.credits)||30;
+    const exp=wallet?.planExpiresLabel||'已生效';
+    const text=`✅ 月卡开通成功：${order.plan_name}（+${days} 天）\n当前到期时间：${exp}（剩余 ${wallet?.remainingDays??days} 天）\n现在可以直接继续使用助手了。`;
     for(const a of this.store.assistants(order.user_id)){
       const sourceKey=`payment-completed:${order.id}`;
       const existing=this.store.db.prepare('SELECT id FROM messages WHERE assistant_id=? AND source_key=?').get(a.id,sourceKey);
@@ -610,7 +612,9 @@ export class Engine extends EventEmitter {
   }
   notifyRedeemCompleted(record,userId,wallet,{source='web'}={}){
     if(!userId||!record?.id)return;
-    const text=`✅ 兑换码充值已到账：${record.planName}（+${Number(record.credits||0).toLocaleString('zh-CN')} 点）\n当前可用余额：${Number(wallet?.balance??0).toLocaleString('zh-CN')} 点\n现在可以直接继续使用助手了。`;
+    const days=Number(record.durationDays)||30;
+    const exp=wallet?.planExpiresLabel||record.planExpiresLabel||'已生效';
+    const text=`✅ 月卡兑换成功：${record.planName}（+${days} 天）\n当前到期时间：${exp}（剩余 ${wallet?.remainingDays??days} 天）\n现在可以直接继续使用助手了。`;
     for(const a of this.store.assistants(userId)){
       if(source!=='wechat-command'){
         const sourceKey=`redeem-completed:${record.id}`;

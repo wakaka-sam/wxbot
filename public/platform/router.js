@@ -13,7 +13,7 @@ const DIALOG_TITLES = {
   history: '搜索历史',
   notifications: '通知偏好',
   webhooks: '开放 Webhook',
-  billing: '点数与充值',
+  billing: '月卡与续费',
   pair: '连接微信',
   password: '账号设置',
   account: '账号设置',

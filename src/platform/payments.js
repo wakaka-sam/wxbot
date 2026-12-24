@@ -4,7 +4,60 @@ import QRCode from 'qrcode';
 import { AppError } from './store.js';
 import { AlipayClient, loadAlipayConfigFromEnv, formatFenToYuan } from './alipay.js';
 
+export const DEFAULT_FREE_TRIAL_DAYS = 0;
+export const DEFAULT_ORDER_TTL_MS = 30 * 60 * 1000;
+export const DEFAULT_MAX_PENDING_ORDERS = 3;
+export const DEFAULT_BILLING_TOKEN_TTL_MS = 30 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export const DEFAULT_RECHARGE_PLANS = Object.freeze([
+  {
+    id: 'month_1',
+    name: '月卡（30 天）',
+    priceFen: 600,
+    priceYuan: '6.00',
+    durationDays: 30,
+    credits: 30,
+    badge: '推荐',
+    note: '¥6 / 月，开通或续费 30 天使用时长，多张卡密自动顺延叠加',
+  },
+  {
+    id: 'month_3',
+    name: '季卡（90 天）',
+    priceFen: 1600,
+    priceYuan: '16.00',
+    durationDays: 90,
+    credits: 90,
+    badge: '约 8.9 折',
+    note: '连续 90 天使用时长，省心免频繁续费',
+  },
+  {
+    id: 'year_1',
+    name: '年卡（365 天）',
+    priceFen: 5800,
+    priceYuan: '58.00',
+    durationDays: 365,
+    credits: 365,
+    badge: '约 8 折',
+    note: '全年 365 天不间断使用，性价比最高',
+  },
+]);
+
 const REDEEM_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+const nowIso = () => new Date().toISOString();
+
+export function formatShanghaiExpiry(ms) {
+  if (!ms || !Number.isFinite(Number(ms))) return '未开通';
+  return new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date(Number(ms)));
+}
 
 export function generateRedeemCode() {
   const bytes = randomBytes(12);
@@ -30,8 +83,8 @@ export function previewRedeemCode(code) {
   return `${code.slice(0, 7)}…${code.slice(-4)}`;
 }
 
-export function formatXianyuDeliveryLine(code, { planName, credits }) {
-  return `您的点数兑换码：${code}（${planName} · ${Number(credits || 0).toLocaleString('zh-CN')} 点），请回到助手发送 /redeem ${code}，或在充值页粘贴兑换。`;
+export function formatXianyuDeliveryLine(code, { planName, durationDays }) {
+  return `您的月卡兑换码：${code}（${planName} · ${Number(durationDays || 30)} 天），请回到助手发送 /redeem ${code}，或在充值页粘贴兑换即可续期。`;
 }
 
 function readTokenInput(inlineValue, filePath) {
@@ -58,43 +111,6 @@ function safeUrl(raw) {
   }
 }
 
-export const DEFAULT_FREE_GRANT_CREDITS = 300;
-export const DEFAULT_ORDER_TTL_MS = 30 * 60 * 1000;
-export const DEFAULT_MAX_PENDING_ORDERS = 3;
-export const DEFAULT_BILLING_TOKEN_TTL_MS = 30 * 60 * 1000;
-
-export const DEFAULT_RECHARGE_PLANS = Object.freeze([
-  {
-    id: 'pack_lite',
-    name: '体验加油包',
-    priceFen: 990,
-    priceYuan: '9.90',
-    credits: 1000,
-    badge: '轻量体验',
-    note: '约 100–140 轮经济模型，或按需调用标准 / 旗舰模型',
-  },
-  {
-    id: 'pack_pro',
-    name: '标准包 Pro',
-    priceFen: 2900,
-    priceYuan: '29.00',
-    credits: 3000,
-    badge: '推荐',
-    note: '日常高频对话与自动任务，性价比首选',
-  },
-  {
-    id: 'pack_max',
-    name: '进阶包 Max',
-    priceFen: 9900,
-    priceYuan: '99.00',
-    credits: 12000,
-    badge: '约 8.2 折',
-    note: '适合重度 Agent 与旗舰模型用户，多送 20% 点数',
-  },
-]);
-
-const nowIso = () => new Date().toISOString();
-
 function generateOrderId(now = Date.now()) {
   const d = new Date(now + 8 * 3600 * 1000);
   const pad = n => String(n).padStart(2, '0');
@@ -113,14 +129,15 @@ export function loadRechargePlans(raw = process.env.PLATFORM_PAYMENT_PLANS) {
       const id = String(item?.id || '').trim();
       const name = String(item?.name || '').trim();
       const priceFen = Number(item?.priceFen);
-      const credits = Number(item?.credits);
-      if (!id || !name || !Number.isInteger(priceFen) || priceFen <= 0 || !Number.isInteger(credits) || credits <= 0) continue;
+      const durationDays = Number(item?.durationDays ?? item?.days ?? item?.credits);
+      if (!id || !name || !Number.isInteger(priceFen) || priceFen <= 0 || !Number.isInteger(durationDays) || durationDays <= 0) continue;
       plans.push({
         id,
         name,
         priceFen,
         priceYuan: formatFenToYuan(priceFen),
-        credits,
+        durationDays,
+        credits: durationDays,
         badge: item.badge ? String(item.badge).trim() : '',
         note: item.note ? String(item.note).trim() : '',
       });
@@ -153,6 +170,8 @@ export class Payments {
         total_recharged INTEGER NOT NULL DEFAULT 0,
         total_spent INTEGER NOT NULL DEFAULT 0,
         grant_received INTEGER NOT NULL DEFAULT 0,
+        plan_expires_at INTEGER,
+        total_days_added INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS credit_ledger(
@@ -178,6 +197,7 @@ export class Payments {
         plan_name TEXT NOT NULL,
         amount_fen INTEGER NOT NULL,
         credits INTEGER NOT NULL,
+        duration_days INTEGER NOT NULL DEFAULT 30,
         status TEXT NOT NULL,
         pay_mode TEXT,
         qr_code TEXT,
@@ -209,6 +229,7 @@ export class Payments {
         plan_id TEXT,
         plan_name TEXT NOT NULL,
         credits INTEGER NOT NULL,
+        duration_days INTEGER NOT NULL DEFAULT 30,
         batch_id TEXT NOT NULL,
         channel TEXT NOT NULL DEFAULT 'xianyu',
         external_order_id TEXT,
@@ -225,6 +246,18 @@ export class Payments {
       CREATE INDEX IF NOT EXISTS redeem_codes_status ON redeem_codes(status, created_at DESC);
       CREATE UNIQUE INDEX IF NOT EXISTS redeem_codes_external_order ON redeem_codes(channel, external_order_id) WHERE external_order_id IS NOT NULL AND external_order_id != '';
     `);
+
+    // Backwards-compatible migrations for existing databases created before monthly pass mode.
+    for (const [table, cols] of Object.entries({
+      wallets: { plan_expires_at: 'INTEGER', total_days_added: 'INTEGER NOT NULL DEFAULT 0' },
+      payment_orders: { duration_days: 'INTEGER NOT NULL DEFAULT 30' },
+      redeem_codes: { duration_days: 'INTEGER NOT NULL DEFAULT 30' },
+    })) {
+      const existing = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name));
+      for (const [col, def] of Object.entries(cols)) {
+        if (!existing.has(col)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+      }
+    }
   }
 
   billingMode() {
@@ -238,15 +271,15 @@ export class Payments {
     return this.billingMode() === 'enforced';
   }
 
-  freeGrantCredits() {
-    const stored = this.store.get('billing:free-grant');
+  freeTrialDays() {
+    const stored = this.store.get('billing:free-trial-days');
     if (Number.isInteger(stored) && stored >= 0) return stored;
-    const raw = this.env.PLATFORM_FREE_GRANT_CREDITS;
+    const raw = this.env.PLATFORM_FREE_TRIAL_DAYS;
     if (raw !== undefined && String(raw).trim() !== '') {
       const n = Number(raw);
       if (Number.isInteger(n) && n >= 0) return n;
     }
-    return DEFAULT_FREE_GRANT_CREDITS;
+    return DEFAULT_FREE_TRIAL_DAYS;
   }
 
   isExempt(user) {
@@ -259,90 +292,102 @@ export class Payments {
     return this.store.tx(() => {
       const existing = this.db.prepare('SELECT * FROM wallets WHERE user_id=?').get(userId);
       if (existing) return existing;
-      const grant = this.freeGrantCredits();
+      const trialDays = this.freeTrialDays();
       const ts = nowIso();
+      const expiresAt = trialDays > 0 ? Date.now() + trialDays * DAY_MS : null;
       this.db.prepare(
-        'INSERT INTO wallets(user_id,balance,total_recharged,total_spent,grant_received,updated_at) VALUES(?,?,0,0,?,?)'
-      ).run(userId, grant, grant, ts);
-      if (grant > 0) {
+        'INSERT INTO wallets(user_id,balance,total_recharged,total_spent,grant_received,plan_expires_at,total_days_added,updated_at) VALUES(?,0,0,0,0,?,?,?)'
+      ).run(userId, expiresAt, trialDays, ts);
+      if (trialDays > 0) {
         this.db.prepare(
           'INSERT OR IGNORE INTO credit_ledger(id,user_id,delta,balance_after,kind,ref_id,note,meta,created_at) VALUES(?,?,?,?,?,?,?,?,?)'
-        ).run(randomUUID(), userId, grant, grant, 'grant', `initial:${userId}`, '初始赠送体验点数', '{}', ts);
+        ).run(randomUUID(), userId, trialDays, trialDays, 'grant', `trial:${userId}`, `新用户赠送 ${trialDays} 天体验月卡`, JSON.stringify({ expiresAt }), ts);
       }
       return this.db.prepare('SELECT * FROM wallets WHERE user_id=?').get(userId);
     });
   }
 
-  getWallet(userId) {
-    return this.ensureWallet(userId);
+  extendMembershipInTx(userId, days, { kind, refId, note, meta = {}, now = Date.now() }) {
+    const wallet = this.ensureWallet(userId);
+    const currentExp = Number(wallet.plan_expires_at) || 0;
+    const base = days >= 0 ? Math.max(now, currentExp) : Math.max(now, currentExp);
+    let nextExp = base + days * DAY_MS;
+    if (days < 0 && nextExp <= now) nextExp = null;
+    const nextTotalDays = Math.max(0, (Number(wallet.total_days_added) || 0) + (days > 0 ? days : 0));
+    const remainingDays = nextExp && nextExp > now ? Math.ceil((nextExp - now) / DAY_MS) : 0;
+    const ts = nowIso();
+    this.db.prepare(
+      'UPDATE wallets SET plan_expires_at=?,total_days_added=?,updated_at=? WHERE user_id=?'
+    ).run(nextExp, nextTotalDays, ts, userId);
+    this.db.prepare(
+      'INSERT OR IGNORE INTO credit_ledger(id,user_id,delta,balance_after,kind,ref_id,note,meta,created_at) VALUES(?,?,?,?,?,?,?,?,?)'
+    ).run(
+      randomUUID(),
+      userId,
+      days,
+      remainingDays,
+      kind,
+      refId,
+      note,
+      JSON.stringify({ ...meta, expiresAt: nextExp, days }),
+      ts
+    );
+    return {
+      planExpiresAt: nextExp,
+      remainingDays,
+      totalDaysAdded: nextTotalDays,
+    };
   }
 
-  checkAccess(user) {
+  checkAccess(user, now = Date.now()) {
     const billingMode = this.billingMode();
     const enforced = billingMode === 'enforced';
-    if (!user) return { allowed: true, billingMode, enforced, exempt: false, balance: 0 };
+    if (!user) return { allowed: true, billingMode, enforced, exempt: false, active: true, remainingDays: 0, planExpiresAt: null };
     const exempt = this.isExempt(user);
     const wallet = this.ensureWallet(user.id);
-    const allowed = !enforced || exempt || wallet.balance > 0;
-    return { allowed, billingMode, enforced, exempt, balance: wallet.balance };
+    const expiresAt = Number(wallet.plan_expires_at) || null;
+    const active = Boolean(expiresAt && expiresAt > now);
+    const remainingDays = active ? Math.ceil((expiresAt - now) / DAY_MS) : 0;
+    const allowed = !enforced || exempt || active;
+    return { allowed, billingMode, enforced, exempt, active, remainingDays, planExpiresAt: expiresAt };
   }
 
-  walletSummary(userId) {
+  walletSummary(userId, now = Date.now()) {
     const user = this.store.user(userId);
     const wallet = this.ensureWallet(userId);
     const billingMode = this.billingMode();
     const enforced = billingMode === 'enforced';
     const exempt = this.isExempt(user);
-    const blocked = Boolean(enforced && !exempt && wallet.balance <= 0);
-    const lowBalance = Boolean(enforced && !exempt && wallet.balance > 0 && wallet.balance <= 100);
+    const planExpiresAt = Number(wallet.plan_expires_at) || null;
+    const active = Boolean(planExpiresAt && planExpiresAt > now);
+    const expired = Boolean(planExpiresAt && planExpiresAt <= now);
+    const remainingDays = active ? Math.ceil((planExpiresAt - now) / DAY_MS) : 0;
+    const blocked = Boolean(enforced && !exempt && !active);
+    const expiringSoon = Boolean(active && remainingDays <= 3);
     return {
+      planType: 'monthly_pass',
       billingMode,
       enforced,
       exempt,
+      active,
+      expired,
       blocked,
-      lowBalance,
-      balance: wallet.balance,
-      totalRecharged: wallet.total_recharged,
-      totalSpent: wallet.total_spent,
-      grantReceived: wallet.grant_received,
+      expiringSoon,
+      planExpiresAt,
+      planExpiresLabel: planExpiresAt ? formatShanghaiExpiry(planExpiresAt) : null,
+      remainingDays,
+      totalDaysAdded: Number(wallet.total_days_added) || 0,
+      // Kept for backwards compatibility with older UI fields
+      balance: remainingDays,
+      totalRecharged: Number(wallet.total_days_added) || 0,
       alipayConfigured: this.alipay.configured,
       alipaySandbox: this.alipay.publicConfig().sandbox,
     };
   }
 
-  deductUsage(assistantId, { usageSeq, credits, model = '', harness = '', jobId = null }) {
-    const amount = Math.max(0, Math.round(Number(credits) || 0));
-    if (!amount || !usageSeq) return { deducted: false, amount: 0 };
-    if (!this.isEnforced()) return { deducted: false, amount: 0, reason: 'beta_free' };
-    const assistant = this.store.assistant(assistantId);
-    if (!assistant) return { deducted: false, amount: 0 };
-    const user = this.store.user(assistant.user_id);
-    if (!user || this.isExempt(user)) return { deducted: false, amount: 0, reason: 'exempt' };
-
-    return this.store.tx(() => {
-      const wallet = this.ensureWallet(user.id);
-      const refId = `usage:${usageSeq}`;
-      const existing = this.db.prepare('SELECT id FROM credit_ledger WHERE kind=? AND ref_id=?').get('usage', refId);
-      if (existing) return { deducted: false, duplicate: true, balance: wallet.balance };
-      const nextBalance = wallet.balance - amount;
-      const ts = nowIso();
-      this.db.prepare('UPDATE wallets SET balance=?,total_spent=total_spent+?,updated_at=? WHERE user_id=?')
-        .run(nextBalance, amount, ts, user.id);
-      this.db.prepare(
-        'INSERT INTO credit_ledger(id,user_id,delta,balance_after,kind,ref_id,note,meta,created_at) VALUES(?,?,?,?,?,?,?,?,?)'
-      ).run(
-        randomUUID(),
-        user.id,
-        -amount,
-        nextBalance,
-        'usage',
-        refId,
-        `${model || '模型'} 消耗`,
-        JSON.stringify({ assistantId, jobId, harness, model, usageSeq }),
-        ts
-      );
-      return { deducted: true, amount, balance: nextBalance };
-    });
+  // Monthly pass mode does not block/deduct per token; token_usage stays metered in credits.js for admin observability.
+  deductUsage() {
+    return { deducted: false, amount: 0, reason: 'monthly_pass' };
   }
 
   issueBillingToken(userId, assistantId, ttlMs = DEFAULT_BILLING_TOKEN_TTL_MS) {
@@ -396,6 +441,7 @@ export class Payments {
         qrDataUrl = null;
       }
     }
+    const durationDays = Number(row.duration_days) || Number(row.credits) || 30;
     return {
       id: row.id,
       userId: row.user_id,
@@ -405,7 +451,8 @@ export class Payments {
       planName: row.plan_name,
       amountFen: row.amount_fen,
       amountYuan: formatFenToYuan(row.amount_fen),
-      credits: row.credits,
+      durationDays,
+      credits: durationDays,
       status: row.status,
       payMode: row.pay_mode,
       qrCode: row.status === 'PENDING' ? row.qr_code : null,
@@ -479,7 +526,7 @@ export class Payments {
       enabled: merged.enabled || hasAnyGuide,
       storeUrl: merged.storeUrl,
       copyText: merged.copyText.slice(0, 400),
-      hint: merged.hint.slice(0, 500) || '在闲鱼拍下对应点数套餐，自动发货收到兑换码后，粘贴到上方兑换或在微信发送 /redeem 兑换码即可秒到账。',
+      hint: merged.hint.slice(0, 500) || '在闲鱼拍下 ¥6 月卡（或季卡/年卡），自动发货收到兑换码后，粘贴到上方兑换或在微信发送 /redeem 兑换码即可立即续期。',
       planLinks: cleanPlanLinks,
     };
   }
@@ -527,36 +574,36 @@ export class Payments {
     return a.length === b.length && timingSafeEqual(a, b);
   }
 
-  resolveRedeemTarget({ planId, credits, planName } = {}) {
+  resolveRedeemTarget({ planId, durationDays, days, credits, planName } = {}) {
     if (planId) {
       const plan = this.plans.find(p => p.id === String(planId).trim());
       if (!plan) throw new AppError(400, `未找到套餐 ${planId}`, 'INVALID_PLAN');
-      return { planId: plan.id, planName: plan.name, credits: plan.credits };
+      return { planId: plan.id, planName: plan.name, durationDays: plan.durationDays };
     }
-    const n = Number(credits);
-    if (!Number.isInteger(n) || n < 1 || n > 10_000_000) {
-      throw new AppError(400, '请指定有效的 planId 或点数（1–10,000,000 整数）');
+    const n = Number(durationDays ?? days ?? credits);
+    if (!Number.isInteger(n) || n < 1 || n > 3650) {
+      throw new AppError(400, '请指定有效的 planId 或天数（1–3650 整数）');
     }
     return {
       planId: null,
-      planName: String(planName || '').trim().slice(0, 60) || `自定义 ${n} 点卡密`,
-      credits: n,
+      planName: String(planName || '').trim().slice(0, 60) || `自定义 ${n} 天卡密`,
+      durationDays: n,
     };
   }
 
-  adminGenerateRedeemBatch(adminUser, { planId, credits, planName, count = 10, channel = 'xianyu', note = '', expiresInDays = null } = {}) {
+  adminGenerateRedeemBatch(adminUser, { planId, durationDays, days, credits, planName, count = 20, channel = 'xianyu', note = '', expiresInDays = null } = {}) {
     const qty = Number(count);
     if (!Number.isInteger(qty) || qty < 1 || qty > 500) {
       throw new AppError(400, '单次生成数量须为 1–500 的整数');
     }
-    const target = this.resolveRedeemTarget({ planId, credits, planName });
+    const target = this.resolveRedeemTarget({ planId, durationDays, days, credits, planName });
     const cleanChannel = String(channel || 'xianyu').trim().toLowerCase().slice(0, 32) || 'xianyu';
     const cleanNote = String(note || '').trim().slice(0, 200);
     let expiresAt = null;
     if (expiresInDays !== null && expiresInDays !== undefined && String(expiresInDays).trim() !== '') {
-      const days = Number(expiresInDays);
-      if (!Number.isFinite(days) || days < 1 || days > 3650) throw new AppError(400, '有效天数须为 1–3650');
-      expiresAt = Date.now() + Math.round(days * 86400 * 1000);
+      const d = Number(expiresInDays);
+      if (!Number.isFinite(d) || d < 1 || d > 3650) throw new AppError(400, '卡密有效期须为 1–3650 天');
+      expiresAt = Date.now() + Math.round(d * DAY_MS);
     }
     const batchId = `B${new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14)}${randomBytes(2).toString('hex').toUpperCase()}`;
     const ts = nowIso();
@@ -564,8 +611,8 @@ export class Payments {
 
     this.store.tx(() => {
       const stmt = this.db.prepare(`
-        INSERT INTO redeem_codes(id,hash,code_preview,plan_id,plan_name,credits,batch_id,channel,external_order_id,note,status,created_by,expires_at,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,NULL,?,'ACTIVE',?,?,?,?)
+        INSERT INTO redeem_codes(id,hash,code_preview,plan_id,plan_name,credits,duration_days,batch_id,channel,external_order_id,note,status,created_by,expires_at,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,NULL,?,'ACTIVE',?,?,?,?)
       `);
       for (let i = 0; i < qty; i += 1) {
         const code = generateRedeemCode();
@@ -575,7 +622,8 @@ export class Payments {
           previewRedeemCode(code),
           target.planId,
           target.planName,
-          target.credits,
+          target.durationDays,
+          target.durationDays,
           batchId,
           cleanChannel,
           cleanNote,
@@ -586,7 +634,7 @@ export class Payments {
         );
         codes.push(code);
       }
-      this.store.audit(adminUser.id, 'redeem-batch-created', `${batchId}:${qty}x${target.credits}:${cleanChannel}`);
+      this.store.audit(adminUser.id, 'redeem-batch-created', `${batchId}:${qty}x${target.durationDays}d:${cleanChannel}`);
     });
 
     return {
@@ -594,7 +642,8 @@ export class Payments {
       channel: cleanChannel,
       planId: target.planId,
       planName: target.planName,
-      credits: target.credits,
+      durationDays: target.durationDays,
+      credits: target.durationDays,
       count: codes.length,
       expiresAt,
       codes,
@@ -603,22 +652,23 @@ export class Payments {
     };
   }
 
-  issueFulfillRedeemCode({ externalOrderId, planId, credits, planName, channel = 'xianyu', note = '', expiresInDays = null } = {}) {
+  issueFulfillRedeemCode({ externalOrderId, planId, durationDays, days, credits, planName, channel = 'xianyu', note = '', expiresInDays = null } = {}) {
     const extId = String(externalOrderId || '').trim().slice(0, 128);
     if (!extId) throw new AppError(400, '缺少 externalOrderId（闲鱼/外部订单号，用于防重出码）');
     const cleanChannel = String(channel || 'xianyu').trim().toLowerCase().slice(0, 32) || 'xianyu';
-    const target = this.resolveRedeemTarget({ planId, credits, planName });
+    const target = this.resolveRedeemTarget({ planId, durationDays, days, credits, planName });
     const cleanNote = String(note || '').trim().slice(0, 200);
     let expiresAt = null;
     if (expiresInDays !== null && expiresInDays !== undefined && String(expiresInDays).trim() !== '') {
-      const days = Number(expiresInDays);
-      if (!Number.isFinite(days) || days < 1 || days > 3650) throw new AppError(400, '有效天数须为 1–3650');
-      expiresAt = Date.now() + Math.round(days * 86400 * 1000);
+      const d = Number(expiresInDays);
+      if (!Number.isFinite(d) || d < 1 || d > 3650) throw new AppError(400, '卡密有效期须为 1–3650 天');
+      expiresAt = Date.now() + Math.round(d * DAY_MS);
     }
 
     return this.store.tx(() => {
       const existing = this.db.prepare('SELECT * FROM redeem_codes WHERE channel=? AND external_order_id=?').get(cleanChannel, extId);
       if (existing) {
+        const d = Number(existing.duration_days) || Number(existing.credits) || 30;
         return {
           duplicate: true,
           alreadyIssued: true,
@@ -626,7 +676,8 @@ export class Payments {
           codePreview: existing.code_preview,
           planId: existing.plan_id,
           planName: existing.plan_name,
-          credits: existing.credits,
+          durationDays: d,
+          credits: d,
           status: existing.status,
           externalOrderId: existing.external_order_id,
           message: '该外部订单已出过兑换码（为保障安全数据库不存明文）；如需补发请先在后台吊销原码或更换订单号。',
@@ -637,15 +688,16 @@ export class Payments {
       const ts = nowIso();
       const batchId = `API_${cleanChannel.toUpperCase()}`;
       this.db.prepare(`
-        INSERT INTO redeem_codes(id,hash,code_preview,plan_id,plan_name,credits,batch_id,channel,external_order_id,note,status,created_by,expires_at,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,'ACTIVE','fulfill-api',?,?,?)
+        INSERT INTO redeem_codes(id,hash,code_preview,plan_id,plan_name,credits,duration_days,batch_id,channel,external_order_id,note,status,created_by,expires_at,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,'ACTIVE','fulfill-api',?,?,?)
       `).run(
         id,
         hashRedeemCode(code),
         previewRedeemCode(code),
         target.planId,
         target.planName,
-        target.credits,
+        target.durationDays,
+        target.durationDays,
         batchId,
         cleanChannel,
         extId,
@@ -654,7 +706,7 @@ export class Payments {
         ts,
         ts
       );
-      this.store.audit('fulfill-api', 'redeem-code-issued', `${cleanChannel}:${extId}:${target.credits}`);
+      this.store.audit('fulfill-api', 'redeem-code-issued', `${cleanChannel}:${extId}:${target.durationDays}d`);
       return {
         duplicate: false,
         id,
@@ -662,7 +714,8 @@ export class Payments {
         codePreview: previewRedeemCode(code),
         planId: target.planId,
         planName: target.planName,
-        credits: target.credits,
+        durationDays: target.durationDays,
+        credits: target.durationDays,
         channel: cleanChannel,
         externalOrderId: extId,
         deliveryText: formatXianyuDeliveryLine(code, target),
@@ -690,31 +743,35 @@ export class Payments {
       ORDER BY r.created_at DESC
       LIMIT ?
     `;
-    const rows = this.db.prepare(sql).all(...params, n).map(r => ({
-      id: r.id,
-      codePreview: r.code_preview,
-      planId: r.plan_id,
-      planName: r.plan_name,
-      credits: r.credits,
-      batchId: r.batch_id,
-      channel: r.channel,
-      externalOrderId: r.external_order_id || null,
-      note: r.note || '',
-      status: r.status,
-      usedBy: r.used_by || null,
-      usedByUsername: r.used_by_username || null,
-      usedAt: r.used_at || null,
-      expiresAt: r.expires_at || null,
-      createdAt: r.created_at,
-    }));
+    const rows = this.db.prepare(sql).all(...params, n).map(r => {
+      const durationDays = Number(r.duration_days) || Number(r.credits) || 30;
+      return {
+        id: r.id,
+        codePreview: r.code_preview,
+        planId: r.plan_id,
+        planName: r.plan_name,
+        durationDays,
+        credits: durationDays,
+        batchId: r.batch_id,
+        channel: r.channel,
+        externalOrderId: r.external_order_id || null,
+        note: r.note || '',
+        status: r.status,
+        usedBy: r.used_by || null,
+        usedByUsername: r.used_by_username || null,
+        usedAt: r.used_at || null,
+        expiresAt: r.expires_at || null,
+        createdAt: r.created_at,
+      };
+    });
     const summary = this.db.prepare(`
       SELECT
         COUNT(*) AS total,
         SUM(CASE WHEN status='ACTIVE' THEN 1 ELSE 0 END) AS active,
         SUM(CASE WHEN status='USED' THEN 1 ELSE 0 END) AS used,
         SUM(CASE WHEN status='REVOKED' THEN 1 ELSE 0 END) AS revoked,
-        COALESCE(SUM(CASE WHEN status='ACTIVE' THEN credits ELSE 0 END), 0) AS activeCredits,
-        COALESCE(SUM(CASE WHEN status='USED' THEN credits ELSE 0 END), 0) AS redeemedCredits
+        COALESCE(SUM(CASE WHEN status='ACTIVE' THEN duration_days ELSE 0 END), 0) AS activeDays,
+        COALESCE(SUM(CASE WHEN status='USED' THEN duration_days ELSE 0 END), 0) AS redeemedDays
       FROM redeem_codes
     `).get();
     return {
@@ -723,8 +780,8 @@ export class Payments {
         active: Number(summary.active) || 0,
         used: Number(summary.used) || 0,
         revoked: Number(summary.revoked) || 0,
-        activeCredits: Number(summary.activeCredits) || 0,
-        redeemedCredits: Number(summary.redeemedCredits) || 0,
+        activeDays: Number(summary.activeDays) || 0,
+        redeemedDays: Number(summary.redeemedDays) || 0,
       },
       codes: rows,
     };
@@ -744,7 +801,7 @@ export class Payments {
   redeemCode(user, rawInput, { source = 'web' } = {}) {
     if (!user) throw new AppError(401, '请先登录');
     if (user.role === 'guest') {
-      throw new AppError(403, '游客账号请先绑定正式账号后再兑换点数，以免点数丢失', 'GUEST_BIND_REQUIRED');
+      throw new AppError(403, '游客账号请先绑定正式账号后再兑换月卡，以免权益丢失', 'GUEST_BIND_REQUIRED');
     }
     const code = extractRedeemCode(rawInput);
     if (!code) {
@@ -773,33 +830,26 @@ export class Payments {
         throw new AppError(409, '该兑换码已被使用', 'REDEEM_CODE_USED');
       }
 
-      const wallet = this.ensureWallet(user.id);
-      const nextBalance = wallet.balance + row.credits;
-      this.db.prepare('UPDATE wallets SET balance=?,total_recharged=total_recharged+?,updated_at=? WHERE user_id=?')
-        .run(nextBalance, row.credits, ts, user.id);
-      const refId = `redeem:${row.id}`;
-      this.db.prepare(
-        'INSERT INTO credit_ledger(id,user_id,delta,balance_after,kind,ref_id,note,meta,created_at) VALUES(?,?,?,?,?,?,?,?,?)'
-      ).run(
-        randomUUID(),
-        user.id,
-        row.credits,
-        nextBalance,
-        'redeem',
-        refId,
-        `兑换码充值：${row.plan_name}（${row.code_preview}）`,
-        JSON.stringify({ codeId: row.id, channel: row.channel, externalOrderId: row.external_order_id, source }),
-        ts
-      );
-      this.store.audit(user.id, 'redeem-code-used', `${row.id}:+${row.credits}:${source}`);
+      const durationDays = Number(row.duration_days) || Number(row.credits) || 30;
+      const ext = this.extendMembershipInTx(user.id, durationDays, {
+        kind: 'redeem',
+        refId: `redeem:${row.id}`,
+        note: `月卡兑换：${row.plan_name}（+${durationDays} 天 · ${row.code_preview}）`,
+        meta: { codeId: row.id, channel: row.channel, externalOrderId: row.external_order_id, source },
+      });
+      this.store.audit(user.id, 'redeem-code-used', `${row.id}:+${durationDays}d:${source}`);
       return {
         record: {
           id: row.id,
           codePreview: row.code_preview,
           planId: row.plan_id,
           planName: row.plan_name,
-          credits: row.credits,
+          durationDays,
+          credits: durationDays,
           channel: row.channel,
+          planExpiresAt: ext.planExpiresAt,
+          planExpiresLabel: formatShanghaiExpiry(ext.planExpiresAt),
+          remainingDays: ext.remainingDays,
           usedAt: ts,
         },
         userId: user.id,
@@ -839,13 +889,13 @@ export class Payments {
   async createOrder(user, { planId, isMobile = false, assistantId = null } = {}) {
     if (!user) throw new AppError(401, '请先登录');
     if (user.role === 'guest') {
-      throw new AppError(403, '游客账号请先绑定正式账号后再充值，以免点数丢失', 'GUEST_BIND_REQUIRED');
+      throw new AppError(403, '游客账号请先绑定正式账号后再开通月卡，以免权益丢失', 'GUEST_BIND_REQUIRED');
     }
     if (!this.alipay.configured) {
-      throw new AppError(503, '支付宝支付通道尚未配置，请联系管理员完成商户配置', 'ALIPAY_NOT_CONFIGURED');
+      throw new AppError(503, '支付宝直连通道尚未配置，请使用闲鱼月卡兑换码', 'ALIPAY_NOT_CONFIGURED');
     }
     const plan = this.plans.find(p => p.id === String(planId || '').trim());
-    if (!plan) throw new AppError(400, '请选择有效的充值套餐', 'INVALID_PLAN');
+    if (!plan) throw new AppError(400, '请选择有效的月卡套餐', 'INVALID_PLAN');
 
     const resolvedAssistantId = assistantId || this.store.assistants(user.id)[0]?.id || null;
     const now = Date.now();
@@ -862,9 +912,9 @@ export class Payments {
         throw new AppError(429, `您已有 ${pendingCount} 笔未支付订单，请先完成支付或取消旧订单后再创建`, 'TOO_MANY_PENDING_ORDERS');
       }
       this.db.prepare(`
-        INSERT INTO payment_orders(id,user_id,assistant_id,provider,plan_id,plan_name,amount_fen,credits,status,expires_at,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,'PENDING',?,?,?)
-      `).run(orderId, user.id, resolvedAssistantId, 'alipay', plan.id, plan.name, plan.priceFen, plan.credits, expiresAt, ts, ts);
+        INSERT INTO payment_orders(id,user_id,assistant_id,provider,plan_id,plan_name,amount_fen,credits,duration_days,status,expires_at,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,'PENDING',?,?,?)
+      `).run(orderId, user.id, resolvedAssistantId, 'alipay', plan.id, plan.name, plan.priceFen, plan.durationDays, plan.durationDays, expiresAt, ts, ts);
       this.store.audit(user.id, 'payment-order-created', `${orderId}:${plan.id}:${plan.priceFen}`);
     });
 
@@ -872,7 +922,7 @@ export class Payments {
       const paymentResult = await this.alipay.createPayment({
         orderId,
         amountFen: plan.priceFen,
-        subject: `ClawBot ${plan.name}（${plan.credits} 点）`,
+        subject: `ClawBot ${plan.name}`,
         isMobile: Boolean(isMobile),
       });
       this.db.prepare(
@@ -906,7 +956,6 @@ export class Payments {
         return { order, wallet: this.ensureWallet(order.user_id), ignored: true };
       }
 
-      const wallet = this.ensureWallet(order.user_id);
       const ts = nowIso();
       const verifiedFlag = source === 'notify' ? 1 : order.notify_verified;
       const updated = this.db.prepare(`
@@ -927,27 +976,17 @@ export class Payments {
 
       const refId = `order:${order.id}`;
       const existingLedger = this.db.prepare('SELECT id FROM credit_ledger WHERE kind=? AND ref_id=?').get('topup', refId);
-      let nextBalance = wallet.balance;
+      const durationDays = Number(order.duration_days) || Number(order.credits) || 30;
       if (!existingLedger) {
-        nextBalance = wallet.balance + order.credits;
-        this.db.prepare('UPDATE wallets SET balance=?,total_recharged=total_recharged+?,updated_at=? WHERE user_id=?')
-          .run(nextBalance, order.credits, ts, order.user_id);
-        this.db.prepare(
-          'INSERT INTO credit_ledger(id,user_id,delta,balance_after,kind,ref_id,note,meta,created_at) VALUES(?,?,?,?,?,?,?,?,?)'
-        ).run(
-          randomUUID(),
-          order.user_id,
-          order.credits,
-          nextBalance,
-          'topup',
+        this.extendMembershipInTx(order.user_id, durationDays, {
+          kind: 'topup',
           refId,
-          `支付宝充值：${order.plan_name}（¥${formatFenToYuan(order.amount_fen)}）`,
-          JSON.stringify({ orderId: order.id, tradeNo, source, amountFen: order.amount_fen }),
-          ts
-        );
+          note: `支付宝开通：${order.plan_name}（¥${formatFenToYuan(order.amount_fen)} · +${durationDays} 天）`,
+          meta: { orderId: order.id, tradeNo, source, amountFen: order.amount_fen },
+        });
       }
 
-      this.store.audit(order.user_id, 'payment-completed', `${order.id}:+${order.credits}:${source}`);
+      this.store.audit(order.user_id, 'payment-completed', `${order.id}:+${durationDays}d:${source}`);
       return {
         order: this.db.prepare('SELECT * FROM payment_orders WHERE id=?').get(orderId),
         wallet: this.db.prepare('SELECT * FROM wallets WHERE user_id=?').get(order.user_id),
@@ -967,7 +1006,6 @@ export class Payments {
     const notification = this.alipay.verifyNotification(rawBody);
     const existing = this.db.prepare('SELECT * FROM payment_orders WHERE id=?').get(notification.orderId);
     if (!existing) {
-      // Unknown order: ack success so Alipay does not retry for 24h.
       return { ack: 'success', ignored: true, reason: 'order_not_found', orderId: notification.orderId };
     }
     if (notification.status === 'PAID') {
@@ -1010,9 +1048,7 @@ export class Payments {
           this.db.prepare("UPDATE payment_orders SET status='EXPIRED',updated_at=? WHERE id=? AND status='PENDING'")
             .run(nowIso(), row.id);
         }
-      } catch {
-        // Keep current local state if upstream query transiently fails.
-      }
+      } catch {}
       row = this.db.prepare('SELECT * FROM payment_orders WHERE id=?').get(orderId);
     }
     return {
@@ -1031,7 +1067,6 @@ export class Payments {
       };
     }
 
-    // Check upstream first so we never cancel an order that the user just paid!
     if (this.alipay.configured) {
       try {
         const queried = await this.alipay.queryOrder(row.id);
@@ -1108,7 +1143,7 @@ export class Payments {
     return processed;
   }
 
-  adminUpdateConfig(adminUser, { billingMode, freeGrantCredits } = {}) {
+  adminUpdateConfig(adminUser, { billingMode, freeTrialDays } = {}) {
     if (billingMode !== undefined) {
       if (!['beta_free', 'enforced'].includes(billingMode)) {
         throw new AppError(400, 'billingMode 仅支持 beta_free 或 enforced');
@@ -1116,18 +1151,18 @@ export class Payments {
       this.store.set('billing:mode', billingMode);
       this.store.audit(adminUser.id, 'billing-mode', billingMode);
     }
-    if (freeGrantCredits !== undefined) {
-      const n = Number(freeGrantCredits);
-      if (!Number.isInteger(n) || n < 0 || n > 1_000_000) {
-        throw new AppError(400, '初始体验点数须为 0–1000000 的整数');
+    if (freeTrialDays !== undefined) {
+      const n = Number(freeTrialDays);
+      if (!Number.isInteger(n) || n < 0 || n > 3650) {
+        throw new AppError(400, '新用户体验天数须为 0–3650 的整数');
       }
-      this.store.set('billing:free-grant', n);
-      this.store.audit(adminUser.id, 'billing-free-grant', String(n));
+      this.store.set('billing:free-trial-days', n);
+      this.store.audit(adminUser.id, 'billing-free-trial-days', String(n));
     }
     return this.adminOverview();
   }
 
-  adminAdjustWallet(adminUser, targetUserId, { delta, note = '', exempt } = {}) {
+  adminAdjustWallet(adminUser, targetUserId, { days, delta, clearExpiry = false, note = '', exempt } = {}) {
     const target = this.store.user(targetUserId);
     if (!target) throw new AppError(404, '用户不存在');
     if (exempt !== undefined) {
@@ -1135,24 +1170,29 @@ export class Payments {
       this.store.audit(adminUser.id, 'billing-exempt', `${targetUserId}:${Boolean(exempt)}`);
     }
     let adjusted = false;
-    if (delta !== undefined && delta !== null && delta !== 0) {
-      const amount = Number(delta);
-      if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 10_000_000) {
-        throw new AppError(400, '调账点数须为非零整数（绝对值不超过 10,000,000）');
-      }
-      const cleanNote = String(note || '').trim().slice(0, 200) || (amount > 0 ? '管理员赠送/充值' : '管理员扣减调账');
+    if (clearExpiry) {
       this.store.tx(() => {
-        const wallet = this.ensureWallet(targetUserId);
-        const nextBalance = wallet.balance + amount;
-        const ts = nowIso();
-        this.db.prepare(
-          'UPDATE wallets SET balance=?,total_recharged=total_recharged+?,updated_at=? WHERE user_id=?'
-        ).run(nextBalance, amount > 0 ? amount : 0, ts, targetUserId);
-        const refId = `admin:${randomUUID()}`;
-        this.db.prepare(
-          'INSERT INTO credit_ledger(id,user_id,delta,balance_after,kind,ref_id,note,meta,created_at) VALUES(?,?,?,?,?,?,?,?,?)'
-        ).run(randomUUID(), targetUserId, amount, nextBalance, 'admin_adjust', refId, cleanNote, JSON.stringify({ actorId: adminUser.id }), ts);
-        this.store.audit(adminUser.id, 'wallet-adjust', `${targetUserId}:${amount > 0 ? '+' : ''}${amount}`);
+        this.ensureWallet(targetUserId);
+        this.db.prepare('UPDATE wallets SET plan_expires_at=NULL,updated_at=? WHERE user_id=?').run(nowIso(), targetUserId);
+        this.store.audit(adminUser.id, 'wallet-clear-expiry', targetUserId);
+      });
+      adjusted = true;
+    }
+    const rawDays = days !== undefined ? days : delta;
+    if (rawDays !== undefined && rawDays !== null && rawDays !== 0) {
+      const amount = Number(rawDays);
+      if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 3650) {
+        throw new AppError(400, '调整天数须为非零整数（绝对值不超过 3650 天）');
+      }
+      const cleanNote = String(note || '').trim().slice(0, 200) || (amount > 0 ? `管理员赠送 ${amount} 天月卡` : `管理员扣减 ${Math.abs(amount)} 天`);
+      this.store.tx(() => {
+        this.extendMembershipInTx(targetUserId, amount, {
+          kind: 'admin_adjust',
+          refId: `admin:${randomUUID()}`,
+          note: cleanNote,
+          meta: { actorId: adminUser.id },
+        });
+        this.store.audit(adminUser.id, 'wallet-adjust', `${targetUserId}:${amount > 0 ? '+' : ''}${amount}d`);
       });
       adjusted = true;
     }
@@ -1171,32 +1211,39 @@ export class Payments {
       JOIN users u ON u.id = o.user_id
       ORDER BY o.created_at DESC
       LIMIT ?
-    `).all(n).map(r => ({
-      id: r.id,
-      userId: r.user_id,
-      username: r.username,
-      planId: r.plan_id,
-      planName: r.plan_name,
-      amountFen: r.amount_fen,
-      amountYuan: formatFenToYuan(r.amount_fen),
-      credits: r.credits,
-      status: r.status,
-      providerTradeNo: r.provider_trade_no || null,
-      createdAt: r.created_at,
-      completedAt: r.completed_at || null,
-    }));
+    `).all(n).map(r => {
+      const durationDays = Number(r.duration_days) || Number(r.credits) || 30;
+      return {
+        id: r.id,
+        userId: r.user_id,
+        username: r.username,
+        planId: r.plan_id,
+        planName: r.plan_name,
+        amountFen: r.amount_fen,
+        amountYuan: formatFenToYuan(r.amount_fen),
+        durationDays,
+        credits: durationDays,
+        status: r.status,
+        providerTradeNo: r.provider_trade_no || null,
+        createdAt: r.created_at,
+        completedAt: r.completed_at || null,
+      };
+    });
     const stats = this.db.prepare(`
       SELECT
         COUNT(*) AS totalOrders,
         SUM(CASE WHEN status='COMPLETED' THEN 1 ELSE 0 END) AS completedOrders,
         COALESCE(SUM(CASE WHEN status='COMPLETED' THEN amount_fen ELSE 0 END), 0) AS revenueFen,
-        COALESCE(SUM(CASE WHEN status='COMPLETED' THEN credits ELSE 0 END), 0) AS creditsSold
+        COALESCE(SUM(CASE WHEN status='COMPLETED' THEN duration_days ELSE 0 END), 0) AS daysSold
       FROM payment_orders
     `).get();
+    const activeMembers = this.db.prepare('SELECT COUNT(*) n FROM wallets WHERE plan_expires_at > ?').get(Date.now()).n;
     const redeemList = this.adminListRedeemCodes({ limit: 30 });
     return {
+      planType: 'monthly_pass',
       billingMode: this.billingMode(),
-      freeGrantCredits: this.freeGrantCredits(),
+      freeTrialDays: this.freeTrialDays(),
+      activeMembers: Number(activeMembers) || 0,
       alipay: this.alipay.publicConfig(),
       xianyu: this.xianyuConfig(),
       fulfillConfigured: Boolean(this.fulfillToken()),
@@ -1206,7 +1253,7 @@ export class Payments {
         completedOrders: Number(stats.completedOrders) || 0,
         revenueFen: Number(stats.revenueFen) || 0,
         revenueYuan: ((Number(stats.revenueFen) || 0) / 100).toFixed(2),
-        creditsSold: Number(stats.creditsSold) || 0,
+        daysSold: Number(stats.daysSold) || 0,
       },
       redeemStats: redeemList.stats,
       redeemCodes: redeemList.codes,

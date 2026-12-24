@@ -3,6 +3,7 @@ export function createBillingManager({ api, toast, onPaid }) {
   const dialog = $('#billing-dialog');
   const errorBox = $('#billing-error');
   const balanceVal = $('#billing-balance');
+  const balanceUnit = $('#billing-balance-unit');
   const modeBadge = $('#billing-mode-badge');
   const accountHint = $('#billing-account-hint');
   const redeemForm = $('#billing-redeem-form');
@@ -123,17 +124,30 @@ export function createBillingManager({ api, toast, onPaid }) {
   function renderHeader() {
     const w = overview?.wallet;
     if (!w) return;
-    if (balanceVal) balanceVal.textContent = fmtNum(w.balance);
+    if (balanceVal && balanceUnit) {
+      if (w.exempt) {
+        balanceVal.textContent = '永久有效';
+        balanceUnit.textContent = '（白名单）';
+      } else if (w.active) {
+        balanceVal.textContent = `剩余 ${fmtNum(w.remainingDays)}`;
+        balanceUnit.textContent = '天';
+      } else {
+        balanceVal.textContent = w.expired ? '已到期' : '未开通';
+        balanceUnit.textContent = '';
+      }
+    }
     if (modeBadge) {
-      modeBadge.textContent = w.enforced ? (w.exempt ? '白名单免扣费' : '计费已启用') : '公测免费期';
+      modeBadge.textContent = w.enforced ? (w.exempt ? '白名单免月卡' : '月卡制已启用') : '公测免费期';
       modeBadge.classList.toggle('is-enforced', Boolean(w.enforced && !w.exempt));
     }
     if (accountHint) {
       const parts = [];
       if (overview.username) parts.push(`当前账号：${overview.username}`);
       if (w.alipaySandbox) parts.push('支付宝沙箱环境');
-      if (w.blocked) parts.push('当前余额不足，完成充值或输入兑换码后立即恢复使用');
-      else parts.push(`累计充值 ${fmtNum(w.totalRecharged)} 点 · 累计消耗 ${fmtNum(w.totalSpent)} 点`);
+      if (w.active && w.planExpiresLabel) parts.push(`到期时间：${w.planExpiresLabel}`);
+      else if (w.expired && w.planExpiresLabel) parts.push(`已于 ${w.planExpiresLabel} 到期`);
+      else if (w.blocked) parts.push('¥6 / 月，输入兑换码后立即开通 30 天');
+      else parts.push('¥6 / 月，支持闲鱼购码兑换，多张卡密有效期自动顺延');
       accountHint.textContent = parts.join(' · ');
     }
     const isGuest = overview?.role === 'guest';
@@ -206,7 +220,7 @@ export function createBillingManager({ api, toast, onPaid }) {
       }
       const price = document.createElement('div');
       price.className = 'billing-plan-price';
-      price.innerHTML = `<span>¥</span><strong>${plan.priceYuan}</strong><small>/ ${fmtNum(plan.credits)} 点</small>`;
+      price.innerHTML = `<span>¥</span><strong>${plan.priceYuan}</strong><small>/ ${fmtNum(plan.durationDays || plan.credits)} 天</small>`;
       const note = document.createElement('p');
       note.className = 'billing-plan-note';
       note.textContent = plan.note || '';
@@ -269,7 +283,7 @@ export function createBillingManager({ api, toast, onPaid }) {
     const head = document.createElement('div');
     head.className = 'billing-checkout-head';
     const title = document.createElement('strong');
-    title.textContent = `${o.planName} · ¥${o.amountYuan}（+${fmtNum(o.credits)} 点）`;
+    title.textContent = `${o.planName} · ¥${o.amountYuan}（+${fmtNum(o.durationDays || o.credits)} 天）`;
     const status = document.createElement('span');
     status.className = `billing-order-status is-${String(o.status || '').toLowerCase()}`;
     status.textContent = statusLabels[o.status] || o.status;
@@ -279,7 +293,7 @@ export function createBillingManager({ api, toast, onPaid }) {
     if (o.status === 'COMPLETED') {
       const done = document.createElement('p');
       done.className = 'billing-success-note';
-      done.textContent = `支付成功！已入账 ${fmtNum(o.credits)} 点，现在可以直接继续使用助手。`;
+      done.textContent = `开通成功！已续期 ${fmtNum(o.durationDays || o.credits)} 天，现在可以直接继续使用助手。`;
       wrap.append(done);
     } else if (o.status === 'PENDING') {
       const timerLine = document.createElement('p');
@@ -366,7 +380,7 @@ export function createBillingManager({ api, toast, onPaid }) {
       const strong = document.createElement('strong');
       strong.textContent = `${o.planName} · ¥${o.amountYuan}`;
       const meta = document.createElement('small');
-      meta.textContent = `${fmtTime(o.createdAt)} · +${fmtNum(o.credits)} 点 · ${o.id}`;
+      meta.textContent = `${fmtTime(o.createdAt)} · +${fmtNum(o.durationDays || o.credits)} 天 · ${o.id}`;
       left.append(strong, meta);
       const right = document.createElement('div');
       right.className = 'billing-order-right';
@@ -405,7 +419,7 @@ export function createBillingManager({ api, toast, onPaid }) {
       batchPlanSelect.replaceChildren(...(adminData.plans || []).map(p => {
         const opt = document.createElement('option');
         opt.value = p.id;
-        opt.textContent = `${p.name}（¥${p.priceYuan} · ${fmtNum(p.credits)} 点）`;
+        opt.textContent = `${p.name}（¥${p.priceYuan} · ${fmtNum(p.durationDays || p.credits)} 天）`;
         return opt;
       }));
     }
@@ -427,7 +441,7 @@ export function createBillingManager({ api, toast, onPaid }) {
           row.className = 'billing-order-row';
           const left = document.createElement('div');
           const strong = document.createElement('strong');
-          strong.textContent = `${c.codePreview} · ${c.planName}（${fmtNum(c.credits)} 点）`;
+          strong.textContent = `${c.codePreview} · ${c.planName}（${fmtNum(c.durationDays || c.credits)} 天）`;
           const meta = document.createElement('small');
           const parts = [fmtTime(c.createdAt), c.channel];
           if (c.externalOrderId) parts.push(`单号 ${c.externalOrderId}`);
@@ -518,8 +532,8 @@ export function createBillingManager({ api, toast, onPaid }) {
       if (redeemInput) redeemInput.value = '';
       if (overview && data.wallet) overview.wallet = data.wallet;
       renderHeader();
-      setRedeemStatus(`兑换成功！已到账 ${fmtNum(data.redeemed.credits)} 点（${data.redeemed.planName}），当前余额 ${fmtNum(data.wallet.balance)} 点。`);
-      toast(`兑换成功，已到账 ${fmtNum(data.redeemed.credits)} 点`);
+      setRedeemStatus(`兑换成功！已续期 ${fmtNum(data.redeemed.durationDays)} 天（${data.redeemed.planName}），到期时间 ${data.wallet.planExpiresLabel || ''}（剩余 ${fmtNum(data.wallet.remainingDays)} 天）。`);
+      toast(`兑换成功，已续期 ${fmtNum(data.redeemed.durationDays)} 天`);
       onPaid?.(data);
       await refresh({ keepActive: true });
     } catch (error) {
@@ -567,7 +581,7 @@ export function createBillingManager({ api, toast, onPaid }) {
         renderCheckout();
         await refresh({ keepActive: true });
         if (activeOrder.status === 'COMPLETED') {
-          toast(`支付宝充值成功，已到账 ${fmtNum(activeOrder.credits)} 点`);
+          toast(`月卡开通成功，已续期 ${fmtNum(activeOrder.durationDays || activeOrder.credits)} 天`);
           onPaid?.(data);
         }
       } else if (manual) {

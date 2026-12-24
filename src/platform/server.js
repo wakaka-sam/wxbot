@@ -162,6 +162,7 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     const result=engine.payments.issueFulfillRedeemCode({
      externalOrderId:payload.externalOrderId||payload.orderId||payload.tid||payload.order_no,
      planId:payload.planId||payload.plan_id||payload.skuId||payload.sku_id,
+     durationDays:payload.durationDays!=null?Number(payload.durationDays):(payload.days!=null?Number(payload.days):undefined),
      credits:payload.credits!=null?Number(payload.credits):undefined,
      planName:payload.planName||payload.plan_name,
      channel:payload.channel||'xianyu',
