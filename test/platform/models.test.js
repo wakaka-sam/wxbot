@@ -83,8 +83,9 @@ test('/modellist 与 /model 切换、跨重启持久化、用户隔离、不打�
     const listRes = await post(alice, aid, '/modellist');
     assert.equal(listRes.status, 202);
     assert.match(listRes.data.reply.text, /可选模型（共 5 个）/);
-    assert.match(listRes.data.reply.text, /1\. gemini-4-neon-high — Gemini 4 Neon \(High\) \[标准·20x · \$2\/\$10\] \[当前·默认\]/);
-    assert.match(listRes.data.reply.text, /3\. claude-opus-5-5-high — Claude Opus 5\.5 \(High\) \[旗舰·50x · \$5\/\$25\]/);
+    assert.match(listRes.data.reply.text, /\| 编号 \| 模型 \| 档位\/倍率 \| 单价（\/1M） \| 状态 \|\n\| --- \| --- \| --- \| --- \| --- \|/);
+    assert.match(listRes.data.reply.text, /\| 1 \| gemini-4-neon-high — Gemini 4 Neon \(High\) \| 标准·20x \| \$2\/\$10 \| 当前·默认 \|/);
+    assert.match(listRes.data.reply.text, /\| 3 \| claude-opus-5-5-high — Claude Opus 5\.5 \(High\) \| 旗舰·50x \| \$5\/\$25 \| - \|/);
 
     const aliasRes = await post(alice, aid, '/models refresh');
     assert.equal(aliasRes.status, 202);
@@ -132,7 +133,7 @@ test('/modellist 与 /model 切换、跨重启持久化、用户隔离、不打�
     await f.restart();
     attachList();
     assert.equal(f.app.engine.runtimes.get(aid).harness.model, 'claude-sonnet-5-5-high');
-    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /4\. claude-sonnet-5-5-high — Claude Sonnet 5\.5 \(High\) \[标准·30x · \$3\/\$15\] \[当前\]/);
+    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /\| 4 \| claude-sonnet-5-5-high — Claude Sonnet 5\.5 \(High\) \| 标准·30x \| \$3\/\$15 \| 当前 \|/);
 
     // Unknown model & invalid args return helpful error without changing model
     const badRes = await post(alice, aid, '/model does-not-exist');

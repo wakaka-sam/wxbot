@@ -48,7 +48,7 @@ test('最终回复偏好保留网页进度，免打扰不阻塞命令，取消�
   await c.request(`/api/assistants/${id}/notifications`,{quiet:{start:hhmm(minutes-60),end:hhmm(minutes+60)}});
   r.channel.input('测试延后通知');await until(()=>!r.draining&&f.fake.runs.length===1);await until(()=>!r.delivering);
   assert.equal(f.fake.sent.length,0);assert(f.app.store.messages(id).some(m=>m.kind==='progress'));
-  assert(f.app.store.deliveries(id).length);r.channel.input('/status','quiet-status');await until(()=>f.fake.sent.length===1);assert.match(f.fake.sent[0].text,/微信：/);
+  assert(f.app.store.deliveries(id).length);r.channel.input('/status','quiet-status');await until(()=>f.fake.sent.length===1);assert.match(f.fake.sent[0].text,/\| 微信 \|/);
   await c.request(`/api/assistants/${id}/notifications`,{quiet:null});await until(()=>!r.delivering&&!f.app.store.deliveries(id).length);
   assert.equal(f.fake.sent.filter(x=>x.text.includes('回答：测试延后通知')).length,1);assert(!f.fake.sent.some(x=>x.text.includes('先确认')));
  }finally{await f.close();}

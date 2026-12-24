@@ -430,22 +430,30 @@ function formatModelLabel(model) {
   return model.name && model.name !== model.id ? `${model.id} — ${model.name}` : model.id;
 }
 
+function mdCell(value) {
+  return String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|').trim();
+}
+
 export function formatModelList(models, { current, defaultModelId }) {
   const currentLower = String(current || '').toLowerCase();
   const defaultLower = String(defaultModelId || '').toLowerCase();
   const curPricing = modelPricing(current);
-  const lines = models.map((m, i) => {
+  const rows = models.map((m, i) => {
     const idLower = m.id.toLowerCase();
     const isCurrent = idLower === currentLower;
     const isDefault = idLower === defaultLower;
     const pricing = modelPricing(m.id);
-    const rateTag = ` [${pricing.tierLabel}·${pricing.rateLabel} · ${pricing.priceLabel}]`;
-    const tag = isCurrent && isDefault ? ' [当前·默认]' : isCurrent ? ' [当前]' : isDefault ? ' [默认]' : '';
-    return `${i + 1}. ${formatModelLabel(m)}${rateTag}${tag}`;
+    const status = isCurrent && isDefault ? '当前·默认' : isCurrent ? '当前' : isDefault ? '默认' : '-';
+    return `| ${i + 1} | ${mdCell(formatModelLabel(m))} | ${mdCell(`${pricing.tierLabel}·${pricing.rateLabel}`)} | ${mdCell(pricing.priceLabel)} | ${status} |`;
   });
   const header = `可选模型（共 ${models.length} 个）\n当前模型：${current} [${curPricing.tierLabel}·${curPricing.rateLabel} · ${curPricing.priceLabel}]${currentLower === defaultLower ? '（默认）' : `（自定义，默认：${defaultModelId}）`}`;
+  const table = [
+    '| 编号 | 模型 | 档位/倍率 | 单价（/1M） | 状态 |',
+    '| --- | --- | --- | --- | --- |',
+    ...rows,
+  ].join('\n');
   const footer = '切换：/model 模型ID 或 /model 编号（如 /model 1）；/model default 恢复默认。\n倍率以 GPT-6 Luna 为 1x 基准（参考 OpenRouter 每 1M Token 美元单价，公测期暂不扣费），发送 /usage 查看点数用量。';
-  return `${header}\n${lines.join('\n')}\n${footer}`;
+  return `${header}\n${table}\n${footer}`;
 }
 
 function applyRuntimeModel(runtime, modelId) {

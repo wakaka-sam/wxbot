@@ -16,6 +16,20 @@ const states={active:'启用',paused:'暂停',queued:'等待执行',completed:'�
 const deliveryStates={pending:'待发送',sending:'发送中',sent:'微信已接收',failed:'发送失败',unknown:'结果未确认',skipped:'已跳过'};
 const time=value=>value?new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'short',hour12:false}).format(new Date(value)):'无';
 const short=(text,max=80)=>{text=String(text).replace(/[\x00-\x1f\x7f]/g,' ');return text.length>max?text.slice(0,max)+'…':text;};
+const mdCell=value=>String(value??'').replace(/[\r\n]+/g,' ').replace(/\|/g,'\\|').trim();
+function formatCommandReplyText(text){
+ const lines=String(text||'').replace(/\r\n?/g,'\n').split('\n');
+ const out=[];
+ let prevWasTable=false;
+ for(const line of lines){
+  if(!line.trim())continue;
+  const isTable=/^\s*\|/.test(line);
+  if(out.length)out.push(isTable&&prevWasTable?'\n':'\n\n');
+  out.push(line);
+  prevWasTable=isTable;
+ }
+ return out.join('');
+}
 const invalid=message=>{throw new AppError(400,message);};
 function help(name='',{canSwitchModel=false}={}){
  const available=visibleCommands({canSwitchModel});
@@ -166,11 +180,9 @@ function perform(engine,id,command,requestId,now,source){
   const u=engine.store.user(a.user_id),curModel=assistantModel(engine.store,id,runtime);
   const summary=summarizeAssistantCredits(engine.store.db,id,{now});
   const limit=RUNTIME_LIMITS.guestTurnLimit||30,used=u?.role==='guest'?engine.store.guestTurnsUsed(id):0;
-  let text=formatUsageCommandText(summary,{currentModel:curModel,isGuest:u?.role==='guest',guestTurns:u?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used)}:null});
   const w=engine.payments.walletSummary(u.id);
-  if(w.enforced||w.active){
-   text+=`\n月卡状态：${w.exempt?'白名单免计费':w.active?`剩余 ${w.remainingDays} 天（到期 ${w.planExpiresLabel}）`:'未开通或已到期'}（发送 /pay 续费）`;
-  }
+  const membershipLine=(w.enforced||w.active)?`月卡状态：${w.exempt?'白名单免计费':w.active?`剩余 ${w.remainingDays} 天（到期 ${w.planExpiresLabel}）`:'未开通或已到期'}（发送 /pay 续费）`:'';
+  const text=formatUsageCommandText(summary,{currentModel:curModel,isGuest:u?.role==='guest',guestTurns:u?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used)}:null,membershipLine});
   return {text};
  }
  if(name==='whoami')return {text:`账号：${engine.store.user(a.user_id).role==='guest'?'游客（尚未绑定账号）':engine.store.user(a.user_id).username}\n助手：${a.name}\n角色：${engine.store.user(a.user_id).role==='admin'?'管理员':engine.store.user(a.user_id).role==='guest'?'游客':'普通用户'}\n仅操作当前账号自己的任务、会话和文件。`};
@@ -196,7 +208,19 @@ function perform(engine,id,command,requestId,now,source){
   const userLabel=u?.role==='guest'?'游客（尚未绑定账号）':(u?.username||'未知');
   const counts=engine.store.db.prepare('SELECT state,COUNT(*) n FROM outbox WHERE assistant_id=? GROUP BY state').all(id),count=state=>counts.find(r=>r.state===state)?.n||0;
   const budget=connection?.replyBudget,active=runtime?.active,creditPreview=assistantCreditPreview(engine.store.db,id,{now});
-  return {text:`用户名：${userLabel}\n助手：${a.name}\n微信：${engine.connected(id)?'已连接':'未连接'}${connection?.waitingForFirstMessage?'，等待第一条微信消息':''}\n执行：${active?active.interrupted?'正在停止':active.scheduled?'自动任务执行中':'正在回复':'空闲'}\n等待作业：${engine.store.pending(id).length}\n点数用量：今日 ${formatCredits(creditPreview.todayCredits)} · 本月 ${formatCredits(creditPreview.monthCredits)}（/usage 查看明细）\n微信投递：待发送 ${count('pending')}，发送中 ${count('sending')}；历史失败 ${count('failed')}，结果未确认 ${count('unknown')}\n微信剩余额度：${budget?`${budget.remaining}/${budget.limit}（本条回复发送前）`:'暂无'}\n当前时间：${time(now)}（北京时间）\n额度不足时在微信再发一条消息；/tasks 查看任务，/stop 停止执行。`};
+  const rows=[
+   ['用户名',userLabel],
+   ['助手',a.name],
+   ['微信',`${engine.connected(id)?'已连接':'未连接'}${connection?.waitingForFirstMessage?'（等待第一条微信消息）':''}`],
+   ['执行',active?active.interrupted?'正在停止':active.scheduled?'自动任务执行中':'正在回复':'空闲'],
+   ['等待作业',String(engine.store.pending(id).length)],
+   ['点数用量',`今日 ${formatCredits(creditPreview.todayCredits)} · 本月 ${formatCredits(creditPreview.monthCredits)}（/usage 查看明细）`],
+   ['微信投递',`待发送 ${count('pending')}，发送中 ${count('sending')}；历史失败 ${count('failed')}，结果未确认 ${count('unknown')}`],
+   ['微信剩余额度',budget?`${budget.remaining}/${budget.limit}（本条回复发送前）`:'暂无'],
+   ['当前时间',`${time(now)}（北京时间）`],
+  ];
+  const table=['| 项目 | 状态 |','| --- | --- |',...rows.map(([k,v])=>`| ${mdCell(k)} | ${mdCell(v)} |`)].join('\n');
+  return {text:`实时状态\n${table}\n额度不足时在微信再发一条消息；/tasks 查看任务，/stop 停止执行。`};
  }
  if(name==='tasks'){
   if(words.length>1||args&&!/^[1-9]\d*$/.test(args))invalid('用法：/tasks [页码]，例如 /tasks 2');const page=args?Number(args):1;if(!Number.isSafeInteger(page))invalid('页码无效');
@@ -243,8 +267,8 @@ export function submitCommand(engine,id,text,source,key,command,attachments=[],p
   let outcome;
   try{if(attachments.length)invalid('快捷命令请单独发送，不要携带附件。附件已保留在本条消息；如要分析附件，请用普通文字重新发送。');outcome=preparedOutcome||perform(engine,id,command,requestId,Date.now(),source);if(!outcome.error)outcome.mutate?.();}
   catch(error){if(!(error instanceof AppError))throw error;outcome={text:`命令未执行：${error.message}`,error:true};}
-  // WeChat folds soft line breaks; separate command rows as paragraphs.
-  const reply=store.addMessage(id,{role:'system',kind:'command',source:'command',sourceKey:'command-reply:'+sourceKey,text:outcome.text.replace(/\n+/g,'\n\n'),state:outcome.error?'error':'complete'});
+  // WeChat folds soft line breaks; separate command rows as paragraphs while preserving Markdown tables.
+  const reply=store.addMessage(id,{role:'system',kind:'command',source:'command',sourceKey:'command-reply:'+sourceKey,text:formatCommandReplyText(outcome.text),state:outcome.error?'error':'complete'});
   if(source==='wechat')for(const d of engine.textDeliveries(id,reply.text,`command:${reply.id}`))store.queueDelivery(d.id,id,d.payload);
   store.audit(store.assistant(id).user_id,'command-'+command.name,message.id);
   return {message,reply,duplicate:false,...outcome};

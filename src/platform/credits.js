@@ -448,24 +448,33 @@ export function formatCredits(count) {
   return `${Math.max(0, Math.round(Number(count) || 0)).toLocaleString('zh-CN')} 点`;
 }
 
-export function formatUsageCommandText(summary, { currentModel, isGuest = false, guestTurns = null } = {}) {
+function mdCell(value) {
+  return String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|').trim();
+}
+
+export function formatUsageCommandText(summary, { currentModel, isGuest = false, guestTurns = null, membershipLine = '' } = {}) {
   const curPricing = modelPricing(currentModel);
   const lines = [
     '点数用量统计',
     `当前模型：${currentModel || '默认'} [${curPricing.tierLabel}·${curPricing.rateLabel} · ${curPricing.priceLabel}]`,
-    `今日已用：${formatCredits(summary.today.credits)}（${summary.today.turns} 轮）`,
-    `本月已用（${summary.monthKey}）：${formatCredits(summary.month.credits)}（${summary.month.turns} 轮）`,
-    `累计已用：${formatCredits(summary.total.credits)}（${summary.total.turns} 轮）`,
+    '| 周期 | 已用点数 | 对话轮数 |',
+    '| --- | --- | --- |',
+    `| 今日（${mdCell(summary.todayKey)}） | ${mdCell(formatCredits(summary.today.credits))} | ${summary.today.turns} 轮 |`,
+    `| 本月（${mdCell(summary.monthKey)}） | ${mdCell(formatCredits(summary.month.credits))} | ${summary.month.turns} 轮 |`,
+    `| 累计 | ${mdCell(formatCredits(summary.total.credits))} | ${summary.total.turns} 轮 |`,
   ];
   if (isGuest && guestTurns) {
     lines.push(`游客体验额度：已用 ${guestTurns.used}/${guestTurns.limit} 轮（剩余 ${guestTurns.remaining} 轮），绑定正式账号后解锁全模型切换。`);
   }
   if (summary.monthByModel.length) {
-    lines.push('本月模型明细：');
+    lines.push('本月模型明细');
+    lines.push('| 模型 | 档位/倍率 | 已用点数 | 轮数 |');
+    lines.push('| --- | --- | --- | --- |');
     for (const item of summary.monthByModel.slice(0, 6)) {
-      lines.push(`- ${item.model} [${item.tierLabel}·${item.rateLabel}]：${formatCredits(item.credits)}（${item.turns} 轮）`);
+      lines.push(`| ${mdCell(item.model)} | ${mdCell(`${item.tierLabel}·${item.rateLabel}`)} | ${mdCell(formatCredits(item.credits))} | ${item.turns} 轮 |`);
     }
   }
+  if (membershipLine) lines.push(membershipLine);
   lines.push('发送 /modellist 查看全部模型倍率。');
   return lines.join('\n');
 }
