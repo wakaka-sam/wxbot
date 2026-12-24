@@ -214,21 +214,34 @@ export class AlipayClient {
   async execute(method, bizContent, options = {}) {
     const params = this.buildSignedParams(method, bizContent, options);
     const body = new URLSearchParams(params).toString();
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    timer.unref?.();
     let res;
-    try {
-      res = await this.fetch(this.gateway, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8' },
-        body,
-        signal: controller.signal,
-      });
-    } catch (error) {
-      throw new Error(`支付宝网关请求失败：${error.name === 'AbortError' ? '请求超时' : error.message}`);
-    } finally {
-      clearTimeout(timer);
+    let lastError;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      timer.unref?.();
+      try {
+        res = await this.fetch(this.gateway, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
+            Connection: 'close',
+          },
+          body,
+          signal: controller.signal,
+        });
+        lastError = null;
+        break;
+      } catch (error) {
+        lastError = error;
+        if (error.name === 'AbortError' || attempt === 1) break;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (lastError) {
+      const code = lastError.cause?.code ? ` (${lastError.cause.code})` : '';
+      throw new Error(`支付宝网关请求失败：${lastError.name === 'AbortError' ? '请求超时' : lastError.message + code}`);
     }
 
     const rawText = await res.text();
