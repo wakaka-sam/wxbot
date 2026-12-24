@@ -64,7 +64,7 @@ function buildMigratedHistory(messages,excludeIds,maxBytes=24576){
 export class Engine extends EventEmitter {
   constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl,webhookOptions={},paymentOptions={}}={}){
     super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels,publicUrl:publicUrl||''});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);this.ops=new Operations(store,dir);this.webhooks=new Webhooks(store,dir,webhookOptions);
-    this.payments=new Payments(store,{publicUrl:this.publicUrl,...paymentOptions,onOrderCompleted:(order,wallet)=>this.notifyOrderCompleted(order,wallet)});
+    this.payments=new Payments(store,{publicUrl:this.publicUrl,...paymentOptions,onOrderCompleted:(order,wallet)=>this.notifyOrderCompleted(order,wallet),onRedeemCompleted:(record,userId,wallet,meta)=>this.notifyRedeemCompleted(record,userId,wallet,meta)});
   }
   publish(id,type,data){this.emit('event',{assistantId:id,type,data});}
   async init(){await migrateSingleAssistant(this.store,this.dir);this.store.recover();this.schedules.settle();for(const a of this.store.assistants()){const r=await this.runtime(a);if(a.active){await r.channel.start();this.reconcile(a.id,r);this.wake(a.id);this.deliver(a.id);}}this.tickSchedules();this.scheduleTimer=setInterval(()=>this.tickSchedules(),10000);this.scheduleTimer.unref();}
@@ -245,8 +245,8 @@ export class Engine extends EventEmitter {
       if(source==='web')throw new AppError(402,'当前可用点数已用完，请通过支付宝充值后继续使用。','INSUFFICIENT_CREDITS',{balance:billingAccess.balance,billingUrl:'/billing'});
       const link=this.payments.billingUrl(id)||'网页端「点数与充值」入口';
       const notice=this.publicUrl
-        ?`当前可用点数已用完（余额 ${billingAccess.balance} 点），已暂停继续回复。\n请点开下方专属充值链接完成支付宝支付（30 分钟内有效），到账后即可立即恢复对话：\n${link}\n也可随时发送 /pay 获取新充值链接或 /usage 查看明细。`
-        :`当前可用点数已用完（余额 ${billingAccess.balance} 点），已暂停继续回复。\n请在${link}完成支付宝充值后继续使用（也可发送 /pay 查看充值方式）。`;
+        ?`当前可用点数已用完（余额 ${billingAccess.balance} 点），已暂停继续回复。\n请点开下方专属充值链接完成充值或输入兑换码（30 分钟内有效），到账后立即恢复对话：\n${link}\n如已拿到闲鱼兑换码，直接发送 /redeem 兑换码 即可秒到账；发送 /pay 查看全部充值方式。`
+        :`当前可用点数已用完（余额 ${billingAccess.balance} 点），已暂停继续回复。\n请在${link}完成充值，或直接发送 /redeem 兑换码 立即到账（发送 /pay 查看充值方式）。`;
       const sk=`${source}:${key}`;
       const blocked=this.store.tx(()=>{
         const existing=this.store.db.prepare('SELECT * FROM messages WHERE assistant_id=? AND source_key=?').get(id,sk);
@@ -604,6 +604,26 @@ export class Engine extends EventEmitter {
         });
         this.publish(a.id,'message',msg);
         this.deliver(a.id);
+      }
+      this.publish(a.id,'assistant',this.snapshot(a.id));
+    }
+  }
+  notifyRedeemCompleted(record,userId,wallet,{source='web'}={}){
+    if(!userId||!record?.id)return;
+    const text=`✅ 兑换码充值已到账：${record.planName}（+${Number(record.credits||0).toLocaleString('zh-CN')} 点）\n当前可用余额：${Number(wallet?.balance??0).toLocaleString('zh-CN')} 点\n现在可以直接继续使用助手了。`;
+    for(const a of this.store.assistants(userId)){
+      if(source!=='wechat-command'){
+        const sourceKey=`redeem-completed:${record.id}`;
+        const existing=this.store.db.prepare('SELECT id FROM messages WHERE assistant_id=? AND source_key=?').get(a.id,sourceKey);
+        if(!existing){
+          const msg=this.store.tx(()=>{
+            const m=this.store.addMessage(a.id,{role:'system',kind:'notice',text,source:'payment',sourceKey});
+            for(const d of this.textDeliveries(a.id,text,`redeem:${record.id}:${a.id}`))this.store.queueDelivery(d.id,a.id,{...d.payload,notice:'direct'});
+            return m;
+          });
+          this.publish(a.id,'message',msg);
+          this.deliver(a.id);
+        }
       }
       this.publish(a.id,'assistant',this.snapshot(a.id));
     }

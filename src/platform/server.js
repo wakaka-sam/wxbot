@@ -138,6 +138,38 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
      return send(400,'failure','text/plain; charset=utf-8');
     }
    }
+   // External auto-fulfillment API (e.g. Xianyu / Agiso / custom bot dynamic card issuing): authenticated by Bearer token.
+   if(url.pathname==='/api/payments/fulfill/issue-code'){
+    if(req.method!=='POST')return send(405,{error:'仅支持 POST 请求',code:'METHOD_NOT_ALLOWED'});
+    const ip=req.socket.remoteAddress||'unknown';
+    auth.rate(`fulfill-ip:${ip}`,60,60000);
+    let rawToken='';
+    if(typeof req.headers['x-fulfill-token']==='string'&&req.headers['x-fulfill-token'].trim())rawToken=req.headers['x-fulfill-token'].trim();
+    else if(typeof req.headers.authorization==='string'&&/^Bearer\s+(.+)$/i.test(req.headers.authorization.trim())){
+     rawToken=req.headers.authorization.trim().replace(/^Bearer\s+/i,'').trim();
+    }
+    if(!engine.payments.fulfillToken())throw new AppError(503,'动态发卡接口尚未配置 PLATFORM_FULFILL_TOKEN','FULFILL_NOT_CONFIGURED');
+    if(!engine.payments.verifyFulfillToken(rawToken))throw new AppError(401,'发卡接口鉴权失败','FULFILL_UNAUTHORIZED');
+    const rawBuf=await readLimitedBody(req,64*1024,'请求体过大');
+    const mediaType=String(req.headers['content-type']||'').split(';')[0].trim().toLowerCase();
+    let payload={};
+    if(mediaType==='application/x-www-form-urlencoded'){
+     payload=Object.fromEntries(new URLSearchParams(rawBuf.toString('utf8')).entries());
+    }else if(rawBuf.length){
+     try{payload=JSON.parse(rawBuf.toString('utf8'));}
+     catch{throw new AppError(400,'请求体 JSON 无效');}
+    }
+    const result=engine.payments.issueFulfillRedeemCode({
+     externalOrderId:payload.externalOrderId||payload.orderId||payload.tid||payload.order_no,
+     planId:payload.planId||payload.plan_id||payload.skuId||payload.sku_id,
+     credits:payload.credits!=null?Number(payload.credits):undefined,
+     planName:payload.planName||payload.plan_name,
+     channel:payload.channel||'xianyu',
+     note:payload.note||'',
+     expiresInDays:payload.expiresInDays,
+    });
+    return send(result.duplicate?200:201,result);
+   }
    // External links may load the public shell. Never exempt API requests or writes.
    const publicGet=req.method==='GET'&&(Object.hasOwn(publicFiles,url.pathname)||isAppRoute(url.pathname));
    if(!publicGet){
@@ -203,6 +235,14 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     const targetUser=store.user(info.userId);
     const result=await engine.payments.createOrder(targetUser,{planId:body.planId,isMobile:Boolean(body.isMobile),assistantId:info.assistantId});
     return send(201,result);
+   }
+   if(path==='/api/payments/token-redeem'&&req.method==='POST'){
+    auth.rate(`redeem-ip:${ip}`,20,3600000);
+    const info=engine.payments.inspectBillingToken(body.token||'');
+    if(!info)throw new AppError(401,'该专属充值链接已过期，请在微信发送 /pay 获取新链接','BILLING_TOKEN_INVALID');
+    auth.rate(`redeem-user:${info.userId}`,20,3600000);
+    const targetUser=store.user(info.userId);
+    return send(200,engine.payments.redeemCode(targetUser,body.code,{source:'token-web'}));
    }
    const tokenOrderMatch=path.match(/^\/api\/payments\/token-orders\/([A-Za-z0-9_-]+)(?:\/(cancel))?$/);
    if(tokenOrderMatch){
@@ -305,6 +345,12 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     auth.rate(`payment-create:${user.id}`,20,60000);
     return send(201,await engine.payments.createOrder(user,{planId:body.planId,isMobile:Boolean(body.isMobile)}));
    }
+   if(path==='/api/payments/redeem'){
+    if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
+    auth.rate(`redeem-ip:${ip}`,20,3600000);
+    auth.rate(`redeem-user:${user.id}`,20,3600000);
+    return send(200,engine.payments.redeemCode(user,body.code,{source:'web'}));
+   }
    const orderMatch=path.match(/^\/api\/payments\/orders\/([A-Za-z0-9_-]+)(?:\/(cancel))?$/);
    if(orderMatch){
     const[,orderId,op]=orderMatch;
@@ -360,6 +406,24 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
      const overview=engine.payments.adminUpdateConfig(user,body);
      for(const a of store.assistants())engine.publish(a.id,'assistant',engine.snapshot(a.id));
      return send(200,overview);
+    }
+    if(path==='/api/admin/payments/xianyu'){
+     if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
+     return send(200,{xianyu:engine.payments.adminUpdateXianyuConfig(user,body)});
+    }
+    if(path==='/api/admin/payments/redeem-codes'){
+     if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
+     return send(200,engine.payments.adminListRedeemCodes({status:url.searchParams.get('status')||'',batchId:url.searchParams.get('batchId')||'',limit:url.searchParams.get('limit')?Number(url.searchParams.get('limit')):50}));
+    }
+    if(path==='/api/admin/payments/redeem-codes/batch'){
+     if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
+     auth.rate(`admin-redeem-batch:${user.id}`,30,60000);
+     return send(201,engine.payments.adminGenerateRedeemBatch(user,body));
+    }
+    const revokeMatch=path.match(/^\/api\/admin\/payments\/redeem-codes\/([a-f0-9-]+)\/revoke$/);
+    if(revokeMatch){
+     if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
+     return send(200,engine.payments.adminRevokeRedeemCode(user,revokeMatch[1]));
     }
     const walletAdjMatch=path.match(/^\/api\/admin\/payments\/users\/([a-f0-9-]+)\/adjust$/);
     if(walletAdjMatch){

@@ -20,7 +20,7 @@ const invalid=message=>{throw new AppError(400,message);};
 function help(name='',{canSwitchModel=false}={}){
  const available=visibleCommands({canSwitchModel});
  name=name.replace(/^\//,'').toLowerCase();name=COMMAND_ALIASES[name]||name;
- if(name){const c=available.find(c=>c.name===name);if(!c)invalid('没有这个命令。发送 /help 查看全部命令。');return `${c.summary}\n用法：${c.usage}\n示例：${c.example}`+(name==='task'?'\nID 支持至少 8 位的唯一前缀，先用 /tasks 查询。run 会真实执行并发送结果，不改变原计划；cancel 取消整个规则，pause 暂停后可恢复。history 返回最近 3 次执行，带游标可翻页。':name==='stop'?'\n保留会话和文件；周期规则仍启用，暂停周期请用 /task ID pause。已经产生的外部操作不会撤销。':name==='remind'?'\n默认北京时间。m=分钟，h=小时，d=天。workdays 仅周一至周五，不判断法定节假日。正文原样发送，不调用模型。':name==='settings'?(canSwitchModel?'\n参数只读，不能通过 /settings 修改；切换模型请用 /model 与 /modellist。':'\n参数只读，不能通过 /settings 修改。'):name==='model'?'\n支持输入模型 ID、显示名或 /modellist 中的编号；/model default 恢复默认模型。切换不打断当前回复，从下一轮对话生效并保留上下文。':name==='modellist'?'\n默认缓存 5 分钟；加 refresh（/modellist refresh）可立即重新拉取，并显示各模型点数倍率。':name==='effort'?'\n可选 low（低）、medium（中）、high（高，默认）、xhigh（极高）或 default；别名 /think。切换不打断当前回复，从下一轮生效。':name==='feedback'?'\n直接将建议、Bug 或体验问题提交给管理员；别名 /fb。':name==='usage'?'\n查看今日、本月及累计点数与模型消耗明细。别名：/credits、/quota。':name==='pay'?'\n查看当前可用点数余额、可选套餐及支付宝充值专属链接。别名：/recharge、/billing、/topup。':'');}
+ if(name){const c=available.find(c=>c.name===name);if(!c)invalid('没有这个命令。发送 /help 查看全部命令。');return `${c.summary}\n用法：${c.usage}\n示例：${c.example}`+(name==='task'?'\nID 支持至少 8 位的唯一前缀，先用 /tasks 查询。run 会真实执行并发送结果，不改变原计划；cancel 取消整个规则，pause 暂停后可恢复。history 返回最近 3 次执行，带游标可翻页。':name==='stop'?'\n保留会话和文件；周期规则仍启用，暂停周期请用 /task ID pause。已经产生的外部操作不会撤销。':name==='remind'?'\n默认北京时间。m=分钟，h=小时，d=天。workdays 仅周一至周五，不判断法定节假日。正文原样发送，不调用模型。':name==='settings'?(canSwitchModel?'\n参数只读，不能通过 /settings 修改；切换模型请用 /model 与 /modellist。':'\n参数只读，不能通过 /settings 修改。'):name==='model'?'\n支持输入模型 ID、显示名或 /modellist 中的编号；/model default 恢复默认模型。切换不打断当前回复，从下一轮对话生效并保留上下文。':name==='modellist'?'\n默认缓存 5 分钟；加 refresh（/modellist refresh）可立即重新拉取，并显示各模型点数倍率。':name==='effort'?'\n可选 low（低）、medium（中）、high（高，默认）、xhigh（极高）或 default；别名 /think。切换不打断当前回复，从下一轮生效。':name==='feedback'?'\n直接将建议、Bug 或体验问题提交给管理员；别名 /fb。':name==='usage'?'\n查看今日、本月及累计点数与模型消耗明细。别名：/credits、/quota。':name==='pay'?'\n查看当前可用点数余额、可选套餐、闲鱼购码与充值链接。别名：/recharge、/billing、/topup。':name==='redeem'?'\n输入兑换码为当前账号充值点数；支持直接粘贴整段发货文本自动识别兑换码。别名：/code、/cdk。':'');}
  return '快捷命令\n'+available.map(c=>`/${c.name} — ${c.summary}`).join('\n')+'\n\n/help 命令名 查看示例；例如 /help remind。\n命令请单独发送，不携带附件。查询不会打断当前回复。\n如需把 / 开头的内容当普通聊天，使用双斜杠，例如 //status。';
 }
 function resolveTask(engine,id,ref){
@@ -135,10 +135,17 @@ function perform(engine,id,command,requestId,now,source){
    afterCommit:()=>{if(savedFeedback)engine.notifyAdminsFeedback?.(savedFeedback);},
   };
  }
+ if(name==='redeem'){
+  if(!args)invalid('用法：/redeem <兑换码>\n例如：/redeem WX-A3K9-M7Q2-8N4P（也支持直接粘贴整段发货消息）');
+  const u=engine.store.user(a.user_id);
+  const res=engine.payments.redeemCode(u,args,{source:source==='wechat'?'wechat-command':'web-command'});
+  return {text:`✅ 兑换成功：${res.redeemed.planName}（+${res.redeemed.credits.toLocaleString('zh-CN')} 点）\n兑换码：${res.redeemed.codePreview}\n当前可用余额：${res.wallet.balance.toLocaleString('zh-CN')} 点\n现在可以直接继续使用助手了。`};
+ }
  if(['status','usage','pay','settings','whoami','account','stop','new'].includes(name)&&args)invalid(help(name));
  if(name==='pay'){
   const u=engine.store.user(a.user_id);
   const w=engine.payments.walletSummary(u.id);
+  const xy=engine.payments.xianyuConfig();
   const planLines=engine.payments.plans.map(p=>`· ${p.name}：¥${p.priceYuan} → ${p.credits.toLocaleString('zh-CN')} 点${p.badge?`（${p.badge}）`:''}`).join('\n');
   if(u.role==='guest'){
    const bindUrl=engine.guestBindUrl(id)||'网页端「绑定账号」入口';
@@ -146,10 +153,13 @@ function perform(engine,id,command,requestId,now,source){
   }
   const link=engine.payments.billingUrl(id);
   const modeNote=w.enforced?(w.exempt?'管理员/白名单免扣费':'计费已启用，余额归零后需充值继续'):'当前公测免费期（不强制扣费，可提前充值）';
-  const statusLine=w.alipayConfigured
-    ?(link?`支付宝充值入口（30 分钟内有效）：\n${link}`:'请前往网页端侧边栏「点数与充值」扫码完成支付宝支付。')
-    :'支付宝支付通道尚未配置，请联系管理员处理。';
-  return {text:`点数钱包与支付宝充值\n当前余额：${w.balance.toLocaleString('zh-CN')} 点（累计充值 ${w.totalRecharged.toLocaleString('zh-CN')} 点）\n计费状态：${modeNote}\n\n可选充值包：\n${planLines}\n\n${statusLine}`};
+  const extra=[];
+  if(xy.enabled){
+   extra.push(`闲鱼自助购码：${xy.copyText||xy.storeUrl||xy.hint}`);
+  }
+  extra.push('已有兑换码直接发送：/redeem 兑换码');
+  if(link)extra.push(`网页充值与兑换入口（30 分钟内有效）：\n${link}`);
+  return {text:`点数钱包与充值\n当前余额：${w.balance.toLocaleString('zh-CN')} 点（累计充值 ${w.totalRecharged.toLocaleString('zh-CN')} 点）\n计费状态：${modeNote}\n\n可选充值包：\n${planLines}\n\n${extra.join('\n')}`};
  }
  if(name==='usage'){
   const u=engine.store.user(a.user_id),curModel=assistantModel(engine.store,id,runtime);

@@ -46,3 +46,30 @@ PLATFORM_ALIPAY_MOBILE_PRECREATE_DEEP_LINK=1
 - `GET /api/admin/payments/overview`：查看计费配置、营收统计与最近订单。
 - `POST /api/admin/payments/config`：`{"billingMode":"enforced","freeGrantCredits":300}`。
 - `POST /api/admin/payments/users/:userId/adjust`：`{"delta":1000,"note":"活动赠送","exempt":false}`。
+
+## 5. 闲鱼自动托管与兑换码系统
+
+无需营业执照和备案即可通过闲鱼收款并自动履约：
+
+### 用户兑换方式
+- **微信端**：发送 `/redeem WX-XXXX-XXXX-XXXX`（别名 `/code`、`/cdk`，支持直接粘贴整段闲鱼自动发货话术，自动提取兑换码）。欠费拦截状态下仍可直接兑换并立刻解锁。
+- **网页端**：打开 `/billing`（或微信推送的专属充值链接 `/billing?billing_token=...`），在顶部「使用兑换码充值」输入框粘贴兑换。
+
+### 管理员批量导码（适配阿奇索 / 闲鱼管家静态卡密库）
+- 管理员登录网页后打开 `/billing`，展开底部「管理员：闲鱼自动发卡与计费设置」面板即可：
+  - 一键切换 `beta_free` / `enforced` 计费模式
+  - 在线保存闲鱼商品链接 / 闲鱼口令 / 购买提示文案（无需重启）
+  - 批量生成 1–500 条卡密，一键复制「纯卡密（每行一条）」或「含安全发货话术（不含敏感词）」，直接导入阿奇索 / 闲管家
+  - 查看卡密核销记录，遇到恶意退款可一键作废未核销卡密
+
+### 动态取卡 API（适配支持 Webhook / API 实时发卡的托管工具）
+在 `/etc/wxbot-platform.env` 配置高熵密钥文件 `PLATFORM_FULFILL_TOKEN_FILE` 后，外部托管工具可在买家付款瞬间调用：
+
+```bash
+curl -X POST https://wxbot.wakaka007.cn/api/payments/fulfill/issue-code \
+  -H "Authorization: Bearer $FULFILL_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"externalOrderId":"XY202612240001","planId":"pack_pro","channel":"xianyu"}'
+```
+
+返回 `{ code, deliveryText, credits, planName }`；以 `(channel, externalOrderId)` 做唯一防重，重放不会重复出码。

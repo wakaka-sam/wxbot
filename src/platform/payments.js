@@ -1,7 +1,62 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import QRCode from 'qrcode';
 import { AppError } from './store.js';
 import { AlipayClient, loadAlipayConfigFromEnv, formatFenToYuan } from './alipay.js';
+
+const REDEEM_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+export function generateRedeemCode() {
+  const bytes = randomBytes(12);
+  let raw = '';
+  for (let i = 0; i < 12; i += 1) {
+    raw += REDEEM_ALPHABET[bytes[i] % REDEEM_ALPHABET.length];
+  }
+  return `WX-${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
+}
+
+export function extractRedeemCode(input) {
+  const text = String(input || '').toUpperCase();
+  const hyphenated = text.match(/WX[-_\s]?([2-9A-HJ-NP-Z]{4})[-_\s]?([2-9A-HJ-NP-Z]{4})[-_\s]?([2-9A-HJ-NP-Z]{4})/);
+  if (!hyphenated) return null;
+  return `WX-${hyphenated[1]}-${hyphenated[2]}-${hyphenated[3]}`;
+}
+
+export function hashRedeemCode(code) {
+  return createHash('sha256').update(String(code || '').trim().toUpperCase()).digest('hex');
+}
+
+export function previewRedeemCode(code) {
+  return `${code.slice(0, 7)}…${code.slice(-4)}`;
+}
+
+export function formatXianyuDeliveryLine(code, { planName, credits }) {
+  return `您的点数兑换码：${code}（${planName} · ${Number(credits || 0).toLocaleString('zh-CN')} 点），请回到助手发送 /redeem ${code}，或在充值页粘贴兑换。`;
+}
+
+function readTokenInput(inlineValue, filePath) {
+  const inline = typeof inlineValue === 'string' ? inlineValue.trim() : '';
+  if (inline) return inline;
+  const path = typeof filePath === 'string' ? filePath.trim() : '';
+  if (!path) return '';
+  try {
+    return readFileSync(path, 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+function safeUrl(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  try {
+    const parsed = new URL(value);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
 
 export const DEFAULT_FREE_GRANT_CREDITS = 300;
 export const DEFAULT_ORDER_TTL_MS = 30 * 60 * 1000;
@@ -77,7 +132,7 @@ export function loadRechargePlans(raw = process.env.PLATFORM_PAYMENT_PLANS) {
 }
 
 export class Payments {
-  constructor(store, { alipay, publicUrl, plans, onOrderCompleted, env = process.env } = {}) {
+  constructor(store, { alipay, publicUrl, plans, onOrderCompleted, onRedeemCompleted, env = process.env } = {}) {
     this.store = store;
     this.db = store.db;
     this.publicUrl = String(publicUrl || '').replace(/\/+$/, '');
@@ -85,6 +140,7 @@ export class Payments {
     this.alipay = alipay || new AlipayClient(loadAlipayConfigFromEnv(env, { publicUrl: this.publicUrl }));
     this.plans = plans || loadRechargePlans(env.PLATFORM_PAYMENT_PLANS);
     this.onOrderCompleted = onOrderCompleted || null;
+    this.onRedeemCompleted = onRedeemCompleted || null;
     this.orderTtlMs = Math.max(60_000, Number(env.PLATFORM_PAYMENT_ORDER_TTL_MS) || DEFAULT_ORDER_TTL_MS);
     this.maxPendingOrders = Math.max(1, Math.min(20, Number(env.PLATFORM_PAYMENT_MAX_PENDING) || DEFAULT_MAX_PENDING_ORDERS));
     this.reconciling = false;
@@ -146,6 +202,28 @@ export class Payments {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS billing_access_tokens_user ON billing_access_tokens(user_id, created_at);
+      CREATE TABLE IF NOT EXISTS redeem_codes(
+        id TEXT PRIMARY KEY,
+        hash TEXT UNIQUE NOT NULL,
+        code_preview TEXT NOT NULL,
+        plan_id TEXT,
+        plan_name TEXT NOT NULL,
+        credits INTEGER NOT NULL,
+        batch_id TEXT NOT NULL,
+        channel TEXT NOT NULL DEFAULT 'xianyu',
+        external_order_id TEXT,
+        note TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'ACTIVE',
+        created_by TEXT,
+        used_by TEXT REFERENCES users(id),
+        used_at TEXT,
+        expires_at INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS redeem_codes_batch ON redeem_codes(batch_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS redeem_codes_status ON redeem_codes(status, created_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS redeem_codes_external_order ON redeem_codes(channel, external_order_id) WHERE external_order_id IS NOT NULL AND external_order_id != '';
     `);
   }
 
@@ -364,7 +442,382 @@ export class Payments {
     }));
   }
 
+  xianyuConfig() {
+    const stored = this.store.get('billing:xianyu');
+    let envPlanLinks = {};
+    if (this.env.PLATFORM_XIANYU_PLAN_LINKS) {
+      try {
+        const parsed = JSON.parse(this.env.PLATFORM_XIANYU_PLAN_LINKS);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) envPlanLinks = parsed;
+      } catch {}
+    }
+    const base = {
+      enabled: ['1', 'true', 'yes', 'on'].includes(String(this.env.PLATFORM_XIANYU_ENABLED || '').trim().toLowerCase()),
+      storeUrl: safeUrl(this.env.PLATFORM_XIANYU_STORE_URL || ''),
+      copyText: String(this.env.PLATFORM_XIANYU_COPY_TEXT || '').trim(),
+      hint: String(this.env.PLATFORM_XIANYU_HINT || '').trim(),
+      planLinks: envPlanLinks,
+    };
+    const merged = stored && typeof stored === 'object'
+      ? {
+          enabled: stored.enabled !== undefined ? Boolean(stored.enabled) : base.enabled,
+          storeUrl: stored.storeUrl !== undefined ? safeUrl(stored.storeUrl) : base.storeUrl,
+          copyText: stored.copyText !== undefined ? String(stored.copyText || '').trim() : base.copyText,
+          hint: stored.hint !== undefined ? String(stored.hint || '').trim() : base.hint,
+          planLinks: stored.planLinks && typeof stored.planLinks === 'object' ? stored.planLinks : base.planLinks,
+        }
+      : base;
+    const cleanPlanLinks = {};
+    for (const [planId, entry] of Object.entries(merged.planLinks || {})) {
+      if (!entry || typeof entry !== 'object') continue;
+      const url = safeUrl(entry.url || '');
+      const copyText = String(entry.copyText || '').trim().slice(0, 400);
+      if (url || copyText) cleanPlanLinks[planId] = { url, copyText };
+    }
+    const hasAnyGuide = Boolean(merged.storeUrl || merged.copyText || Object.keys(cleanPlanLinks).length);
+    return {
+      enabled: merged.enabled || hasAnyGuide,
+      storeUrl: merged.storeUrl,
+      copyText: merged.copyText.slice(0, 400),
+      hint: merged.hint.slice(0, 500) || '在闲鱼拍下对应点数套餐，自动发货收到兑换码后，粘贴到上方兑换或在微信发送 /redeem 兑换码即可秒到账。',
+      planLinks: cleanPlanLinks,
+    };
+  }
+
+  adminUpdateXianyuConfig(adminUser, patch = {}) {
+    const current = this.xianyuConfig();
+    const nextPlanLinks = { ...(current.planLinks || {}) };
+    if (patch.planLinks && typeof patch.planLinks === 'object' && !Array.isArray(patch.planLinks)) {
+      for (const [planId, entry] of Object.entries(patch.planLinks)) {
+        if (!entry || (!entry.url && !entry.copyText)) {
+          delete nextPlanLinks[planId];
+          continue;
+        }
+        const rawUrl = String(entry.url || '').trim();
+        const url = rawUrl ? safeUrl(rawUrl) : '';
+        if (rawUrl && !url) throw new AppError(400, `套餐 ${planId} 的闲鱼链接格式无效（须为 http/https）`);
+        nextPlanLinks[planId] = { url, copyText: String(entry.copyText || '').trim().slice(0, 400) };
+      }
+    }
+    const rawStoreUrl = patch.storeUrl !== undefined ? String(patch.storeUrl || '').trim() : current.storeUrl;
+    const storeUrl = rawStoreUrl ? safeUrl(rawStoreUrl) : '';
+    if (rawStoreUrl && !storeUrl) throw new AppError(400, '闲鱼店铺/商品链接须为有效的 http/https 地址');
+    const next = {
+      enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : current.enabled,
+      storeUrl,
+      copyText: patch.copyText !== undefined ? String(patch.copyText || '').trim().slice(0, 400) : current.copyText,
+      hint: patch.hint !== undefined ? String(patch.hint || '').trim().slice(0, 500) : current.hint,
+      planLinks: nextPlanLinks,
+    };
+    this.store.set('billing:xianyu', next);
+    this.store.audit(adminUser.id, 'billing-xianyu-config', next.enabled ? 'enabled' : 'disabled');
+    return this.xianyuConfig();
+  }
+
+  fulfillToken() {
+    return readTokenInput(this.env.PLATFORM_FULFILL_TOKEN, this.env.PLATFORM_FULFILL_TOKEN_FILE);
+  }
+
+  verifyFulfillToken(candidate) {
+    const expected = this.fulfillToken();
+    const actual = String(candidate || '').trim();
+    if (!expected || !actual) return false;
+    const a = createHash('sha256').update(expected).digest();
+    const b = createHash('sha256').update(actual).digest();
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  resolveRedeemTarget({ planId, credits, planName } = {}) {
+    if (planId) {
+      const plan = this.plans.find(p => p.id === String(planId).trim());
+      if (!plan) throw new AppError(400, `未找到套餐 ${planId}`, 'INVALID_PLAN');
+      return { planId: plan.id, planName: plan.name, credits: plan.credits };
+    }
+    const n = Number(credits);
+    if (!Number.isInteger(n) || n < 1 || n > 10_000_000) {
+      throw new AppError(400, '请指定有效的 planId 或点数（1–10,000,000 整数）');
+    }
+    return {
+      planId: null,
+      planName: String(planName || '').trim().slice(0, 60) || `自定义 ${n} 点卡密`,
+      credits: n,
+    };
+  }
+
+  adminGenerateRedeemBatch(adminUser, { planId, credits, planName, count = 10, channel = 'xianyu', note = '', expiresInDays = null } = {}) {
+    const qty = Number(count);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 500) {
+      throw new AppError(400, '单次生成数量须为 1–500 的整数');
+    }
+    const target = this.resolveRedeemTarget({ planId, credits, planName });
+    const cleanChannel = String(channel || 'xianyu').trim().toLowerCase().slice(0, 32) || 'xianyu';
+    const cleanNote = String(note || '').trim().slice(0, 200);
+    let expiresAt = null;
+    if (expiresInDays !== null && expiresInDays !== undefined && String(expiresInDays).trim() !== '') {
+      const days = Number(expiresInDays);
+      if (!Number.isFinite(days) || days < 1 || days > 3650) throw new AppError(400, '有效天数须为 1–3650');
+      expiresAt = Date.now() + Math.round(days * 86400 * 1000);
+    }
+    const batchId = `B${new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14)}${randomBytes(2).toString('hex').toUpperCase()}`;
+    const ts = nowIso();
+    const codes = [];
+
+    this.store.tx(() => {
+      const stmt = this.db.prepare(`
+        INSERT INTO redeem_codes(id,hash,code_preview,plan_id,plan_name,credits,batch_id,channel,external_order_id,note,status,created_by,expires_at,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,NULL,?,'ACTIVE',?,?,?,?)
+      `);
+      for (let i = 0; i < qty; i += 1) {
+        const code = generateRedeemCode();
+        stmt.run(
+          randomUUID(),
+          hashRedeemCode(code),
+          previewRedeemCode(code),
+          target.planId,
+          target.planName,
+          target.credits,
+          batchId,
+          cleanChannel,
+          cleanNote,
+          adminUser.id,
+          expiresAt,
+          ts,
+          ts
+        );
+        codes.push(code);
+      }
+      this.store.audit(adminUser.id, 'redeem-batch-created', `${batchId}:${qty}x${target.credits}:${cleanChannel}`);
+    });
+
+    return {
+      batchId,
+      channel: cleanChannel,
+      planId: target.planId,
+      planName: target.planName,
+      credits: target.credits,
+      count: codes.length,
+      expiresAt,
+      codes,
+      exportText: codes.join('\n'),
+      exportDeliveryLines: codes.map(code => formatXianyuDeliveryLine(code, target)).join('\n'),
+    };
+  }
+
+  issueFulfillRedeemCode({ externalOrderId, planId, credits, planName, channel = 'xianyu', note = '', expiresInDays = null } = {}) {
+    const extId = String(externalOrderId || '').trim().slice(0, 128);
+    if (!extId) throw new AppError(400, '缺少 externalOrderId（闲鱼/外部订单号，用于防重出码）');
+    const cleanChannel = String(channel || 'xianyu').trim().toLowerCase().slice(0, 32) || 'xianyu';
+    const target = this.resolveRedeemTarget({ planId, credits, planName });
+    const cleanNote = String(note || '').trim().slice(0, 200);
+    let expiresAt = null;
+    if (expiresInDays !== null && expiresInDays !== undefined && String(expiresInDays).trim() !== '') {
+      const days = Number(expiresInDays);
+      if (!Number.isFinite(days) || days < 1 || days > 3650) throw new AppError(400, '有效天数须为 1–3650');
+      expiresAt = Date.now() + Math.round(days * 86400 * 1000);
+    }
+
+    return this.store.tx(() => {
+      const existing = this.db.prepare('SELECT * FROM redeem_codes WHERE channel=? AND external_order_id=?').get(cleanChannel, extId);
+      if (existing) {
+        return {
+          duplicate: true,
+          alreadyIssued: true,
+          id: existing.id,
+          codePreview: existing.code_preview,
+          planId: existing.plan_id,
+          planName: existing.plan_name,
+          credits: existing.credits,
+          status: existing.status,
+          externalOrderId: existing.external_order_id,
+          message: '该外部订单已出过兑换码（为保障安全数据库不存明文）；如需补发请先在后台吊销原码或更换订单号。',
+        };
+      }
+      const code = generateRedeemCode();
+      const id = randomUUID();
+      const ts = nowIso();
+      const batchId = `API_${cleanChannel.toUpperCase()}`;
+      this.db.prepare(`
+        INSERT INTO redeem_codes(id,hash,code_preview,plan_id,plan_name,credits,batch_id,channel,external_order_id,note,status,created_by,expires_at,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,'ACTIVE','fulfill-api',?,?,?)
+      `).run(
+        id,
+        hashRedeemCode(code),
+        previewRedeemCode(code),
+        target.planId,
+        target.planName,
+        target.credits,
+        batchId,
+        cleanChannel,
+        extId,
+        cleanNote,
+        expiresAt,
+        ts,
+        ts
+      );
+      this.store.audit('fulfill-api', 'redeem-code-issued', `${cleanChannel}:${extId}:${target.credits}`);
+      return {
+        duplicate: false,
+        id,
+        code,
+        codePreview: previewRedeemCode(code),
+        planId: target.planId,
+        planName: target.planName,
+        credits: target.credits,
+        channel: cleanChannel,
+        externalOrderId: extId,
+        deliveryText: formatXianyuDeliveryLine(code, target),
+      };
+    });
+  }
+
+  adminListRedeemCodes({ status = '', batchId = '', limit = 50 } = {}) {
+    const n = Math.max(1, Math.min(200, Number(limit) || 50));
+    const where = [];
+    const params = [];
+    if (status && ['ACTIVE', 'USED', 'REVOKED'].includes(String(status).toUpperCase())) {
+      where.push('r.status=?');
+      params.push(String(status).toUpperCase());
+    }
+    if (batchId && String(batchId).trim()) {
+      where.push('r.batch_id=?');
+      params.push(String(batchId).trim());
+    }
+    const sql = `
+      SELECT r.*, u.username AS used_by_username
+      FROM redeem_codes r
+      LEFT JOIN users u ON u.id = r.used_by
+      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+      ORDER BY r.created_at DESC
+      LIMIT ?
+    `;
+    const rows = this.db.prepare(sql).all(...params, n).map(r => ({
+      id: r.id,
+      codePreview: r.code_preview,
+      planId: r.plan_id,
+      planName: r.plan_name,
+      credits: r.credits,
+      batchId: r.batch_id,
+      channel: r.channel,
+      externalOrderId: r.external_order_id || null,
+      note: r.note || '',
+      status: r.status,
+      usedBy: r.used_by || null,
+      usedByUsername: r.used_by_username || null,
+      usedAt: r.used_at || null,
+      expiresAt: r.expires_at || null,
+      createdAt: r.created_at,
+    }));
+    const summary = this.db.prepare(`
+      SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN status='ACTIVE' THEN 1 ELSE 0 END) AS active,
+        SUM(CASE WHEN status='USED' THEN 1 ELSE 0 END) AS used,
+        SUM(CASE WHEN status='REVOKED' THEN 1 ELSE 0 END) AS revoked,
+        COALESCE(SUM(CASE WHEN status='ACTIVE' THEN credits ELSE 0 END), 0) AS activeCredits,
+        COALESCE(SUM(CASE WHEN status='USED' THEN credits ELSE 0 END), 0) AS redeemedCredits
+      FROM redeem_codes
+    `).get();
+    return {
+      stats: {
+        total: Number(summary.total) || 0,
+        active: Number(summary.active) || 0,
+        used: Number(summary.used) || 0,
+        revoked: Number(summary.revoked) || 0,
+        activeCredits: Number(summary.activeCredits) || 0,
+        redeemedCredits: Number(summary.redeemedCredits) || 0,
+      },
+      codes: rows,
+    };
+  }
+
+  adminRevokeRedeemCode(adminUser, codeId) {
+    const row = this.db.prepare('SELECT * FROM redeem_codes WHERE id=?').get(codeId);
+    if (!row) throw new AppError(404, '兑换码不存在');
+    if (row.status === 'USED') throw new AppError(409, '该兑换码已被使用，无法吊销');
+    if (row.status === 'REVOKED') return { ok: true, id: row.id, status: 'REVOKED', alreadyRevoked: true };
+    this.db.prepare("UPDATE redeem_codes SET status='REVOKED',updated_at=? WHERE id=? AND status='ACTIVE'")
+      .run(nowIso(), codeId);
+    this.store.audit(adminUser.id, 'redeem-code-revoked', `${row.id}:${row.code_preview}`);
+    return { ok: true, id: row.id, status: 'REVOKED', alreadyRevoked: false };
+  }
+
+  redeemCode(user, rawInput, { source = 'web' } = {}) {
+    if (!user) throw new AppError(401, '请先登录');
+    if (user.role === 'guest') {
+      throw new AppError(403, '游客账号请先绑定正式账号后再兑换点数，以免点数丢失', 'GUEST_BIND_REQUIRED');
+    }
+    const code = extractRedeemCode(rawInput);
+    if (!code) {
+      throw new AppError(400, '兑换码格式无效，请粘贴完整兑换码（如 WX-XXXX-XXXX-XXXX）', 'INVALID_REDEEM_CODE');
+    }
+    const hash = hashRedeemCode(code);
+
+    const outcome = this.store.tx(() => {
+      const row = this.db.prepare('SELECT * FROM redeem_codes WHERE hash=?').get(hash);
+      if (!row) throw new AppError(404, '兑换码不存在，请核对后重试', 'REDEEM_CODE_NOT_FOUND');
+      if (row.status === 'USED') {
+        throw new AppError(409, row.used_by === user.id ? '该兑换码你已兑换过，请勿重复使用' : '该兑换码已被使用', 'REDEEM_CODE_USED');
+      }
+      if (row.status === 'REVOKED') {
+        throw new AppError(410, '该兑换码已作废，请联系卖家处理', 'REDEEM_CODE_REVOKED');
+      }
+      if (row.expires_at && row.expires_at <= Date.now()) {
+        throw new AppError(410, '该兑换码已过期', 'REDEEM_CODE_EXPIRED');
+      }
+
+      const ts = nowIso();
+      const updated = this.db.prepare(
+        "UPDATE redeem_codes SET status='USED',used_by=?,used_at=?,updated_at=? WHERE id=? AND status='ACTIVE'"
+      ).run(user.id, ts, ts, row.id);
+      if (updated.changes !== 1) {
+        throw new AppError(409, '该兑换码已被使用', 'REDEEM_CODE_USED');
+      }
+
+      const wallet = this.ensureWallet(user.id);
+      const nextBalance = wallet.balance + row.credits;
+      this.db.prepare('UPDATE wallets SET balance=?,total_recharged=total_recharged+?,updated_at=? WHERE user_id=?')
+        .run(nextBalance, row.credits, ts, user.id);
+      const refId = `redeem:${row.id}`;
+      this.db.prepare(
+        'INSERT INTO credit_ledger(id,user_id,delta,balance_after,kind,ref_id,note,meta,created_at) VALUES(?,?,?,?,?,?,?,?,?)'
+      ).run(
+        randomUUID(),
+        user.id,
+        row.credits,
+        nextBalance,
+        'redeem',
+        refId,
+        `兑换码充值：${row.plan_name}（${row.code_preview}）`,
+        JSON.stringify({ codeId: row.id, channel: row.channel, externalOrderId: row.external_order_id, source }),
+        ts
+      );
+      this.store.audit(user.id, 'redeem-code-used', `${row.id}:+${row.credits}:${source}`);
+      return {
+        record: {
+          id: row.id,
+          codePreview: row.code_preview,
+          planId: row.plan_id,
+          planName: row.plan_name,
+          credits: row.credits,
+          channel: row.channel,
+          usedAt: ts,
+        },
+        userId: user.id,
+        source,
+      };
+    });
+
+    const wallet = this.walletSummary(outcome.userId);
+    if (this.onRedeemCompleted) {
+      try {
+        this.onRedeemCompleted(outcome.record, outcome.userId, wallet, { source: outcome.source });
+      } catch {}
+    }
+    return { ok: true, redeemed: outcome.record, wallet };
+  }
+
   async userBillingOverview(userId) {
+    const user = this.store.user(userId);
     const wallet = this.walletSummary(userId);
     const rawOrders = this.listUserOrders(userId, { limit: 15 });
     const orders = [];
@@ -372,11 +825,14 @@ export class Payments {
       orders.push(await this.formatOrder(o, { includeQrDataUrl: o.status === 'PENDING' && o.expires_at > Date.now() }));
     }
     return {
+      username: user?.username || null,
+      role: user?.role || 'user',
       wallet,
       plans: this.plans,
       orders,
       ledger: this.listUserLedger(userId, { limit: 20 }),
       alipay: this.alipay.publicConfig(),
+      xianyu: this.xianyuConfig(),
     };
   }
 
@@ -737,10 +1193,13 @@ export class Payments {
         COALESCE(SUM(CASE WHEN status='COMPLETED' THEN credits ELSE 0 END), 0) AS creditsSold
       FROM payment_orders
     `).get();
+    const redeemList = this.adminListRedeemCodes({ limit: 30 });
     return {
       billingMode: this.billingMode(),
       freeGrantCredits: this.freeGrantCredits(),
       alipay: this.alipay.publicConfig(),
+      xianyu: this.xianyuConfig(),
+      fulfillConfigured: Boolean(this.fulfillToken()),
       plans: this.plans,
       stats: {
         totalOrders: Number(stats.totalOrders) || 0,
@@ -749,6 +1208,8 @@ export class Payments {
         revenueYuan: ((Number(stats.revenueFen) || 0) / 100).toFixed(2),
         creditsSold: Number(stats.creditsSold) || 0,
       },
+      redeemStats: redeemList.stats,
+      redeemCodes: redeemList.codes,
       orders,
     };
   }

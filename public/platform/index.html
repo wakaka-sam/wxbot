@@ -14,7 +14,7 @@
  <div class="admin-controls"><div><label for="admin-filter">用户筛选</label><select id="admin-filter"><option value="all">全部用户</option><option value="active">24h 活跃用户</option><option value="inactive">24h 非活跃用户</option><option value="connected">已连接微信</option><option value="disconnected">未连接微信</option></select></div><div><label for="admin-sort">排序</label><select id="admin-sort"><option value="recent">最近使用优先</option><option value="credits">按点数从高到低</option><option value="created">最新注册优先</option><option value="name">按用户名</option></select></div></div>
  <p id="admin-results" class="admin-results"></p><div id="admin-users" class="admin-users" aria-label="用户列表"></div><p id="admin-empty" class="admin-empty" hidden>没有匹配的用户</p>
  <p id="admin-refresh-status" class="admin-refresh-status" role="status">正在读取用户…</p>
- </aside><section id="admin-dashboard-panel" class="admin-dashboard-panel" aria-label="数据看板" hidden></section><section id="admin-ops-panel" class="admin-dashboard-panel admin-ops-panel" aria-label="运营平台" hidden></section><section id="chat-panel" class="chat-panel"><div id="chat-empty" class="chat-empty"><p class="eyebrow">CLAWBOT WORKSPACE</p><h2>你的私人助手</h2><p id="empty-detail">正在打开会话…</p></div><div id="chat-content" class="chat-content" hidden><div id="readonly-banner" class="notice" hidden>只读查看 · 历史消息与实时回复</div><div id="admin-user-detail" class="admin-user-detail" hidden></div><div id="connection-gate" class="connection-gate" hidden><div><strong>连接微信后，开始对话</strong><p>微信断开时，智能聊天暂停；仍可输入 /help、/status 或管理自动任务。重新连接后可继续原来的会话。</p></div><button id="gate-connect" class="primary" type="button">连接微信</button></div><div id="guest-limit-gate" class="guest-limit-gate" hidden><div><strong>游客 30 轮体验对话已用完</strong><p>绑定正式账号即可立即解除上限，原有对话、文件、自动任务与微信连接都会完整保留。</p></div><button id="guest-limit-bind" class="primary" type="button">立即绑定账号</button></div><div id="billing-limit-gate" class="guest-limit-gate billing-limit-gate" hidden><div><strong>可用点数已用完，需充值后继续使用</strong><p id="billing-limit-detail">完成支付宝支付后点数自动到账，可立即恢复对话与智能任务；仍可发送 /pay 或 /usage。</p></div><button id="billing-limit-topup" class="primary" type="button">支付宝充值</button></div><div id="chat-controls" class="chat-controls" hidden><label class="model-picker" hidden><span class="model-picker-label">模型</span><select id="model-select" aria-label="切换对话模型"></select></label><label class="effort-picker" hidden><span class="model-picker-label">思考</span><select id="effort-select" aria-label="切换思考强度"><option value="low">低</option><option value="medium">中</option><option value="high">高（默认）</option><option value="xhigh">极高</option></select></label><button id="new-session" type="button" class="text-button new-session-btn" title="清空当前模型上下文，开启全新对话（历史记录与记忆文件保留）">＋ 新对话</button></div><div id="chat-status" class="chat-status" role="status"></div><div id="message-scroll" class="message-scroll"><button id="load-history" class="text-button history-button">加载更早的对话</button><div id="messages" class="messages" aria-live="polite"></div><div id="conversation-empty" class="conversation-empty"><span>✳</span><h2>从一句话开始。</h2><p>聊聊你的想法，让助手帮你完成。</p></div></div><form id="chat-form" class="composer"><div id="command-menu" class="command-menu" role="listbox" aria-label="快捷命令" hidden></div><div id="upload-list" class="upload-list" aria-live="polite"></div><input id="upload-input" type="file" multiple hidden><textarea id="chat-input" rows="2" maxlength="20000" placeholder="连接微信后发送消息…" aria-label="消息内容" aria-controls="command-menu" aria-autocomplete="list" aria-expanded="false" disabled></textarea><p id="send-error" class="error" role="alert" hidden></p><div class="composer-footer"><span id="composer-hint">微信与网页共享上下文</span><div><button id="commands-open" type="button" class="text-button" aria-label="快捷命令" title="快捷命令：输入 /，使用方向键和 Tab 选择">/</button><button id="upload-open" type="button" class="text-button" title="上传文件，也可以拖入文件或粘贴截图">添加附件</button><button id="interrupt" type="button" class="text-button" hidden>停止回复</button><button id="send" type="submit" class="primary" aria-label="发送消息" disabled>↑</button></div></div></form></div></section></section>
+ </aside><section id="admin-dashboard-panel" class="admin-dashboard-panel" aria-label="数据看板" hidden></section><section id="admin-ops-panel" class="admin-dashboard-panel admin-ops-panel" aria-label="运营平台" hidden></section><section id="chat-panel" class="chat-panel"><div id="chat-empty" class="chat-empty"><p class="eyebrow">CLAWBOT WORKSPACE</p><h2>你的私人助手</h2><p id="empty-detail">正在打开会话…</p></div><div id="chat-content" class="chat-content" hidden><div id="readonly-banner" class="notice" hidden>只读查看 · 历史消息与实时回复</div><div id="admin-user-detail" class="admin-user-detail" hidden></div><div id="connection-gate" class="connection-gate" hidden><div><strong>连接微信后，开始对话</strong><p>微信断开时，智能聊天暂停；仍可输入 /help、/status 或管理自动任务。重新连接后可继续原来的会话。</p></div><button id="gate-connect" class="primary" type="button">连接微信</button></div><div id="guest-limit-gate" class="guest-limit-gate" hidden><div><strong>游客 30 轮体验对话已用完</strong><p>绑定正式账号即可立即解除上限，原有对话、文件、自动任务与微信连接都会完整保留。</p></div><button id="guest-limit-bind" class="primary" type="button">立即绑定账号</button></div><div id="billing-limit-gate" class="guest-limit-gate billing-limit-gate" hidden><div><strong>可用点数已用完，需充值后继续使用</strong><p id="billing-limit-detail">在闲鱼购码后发送 /redeem 兑换码，或通过充值页立即到账；仍可发送 /pay 或 /usage。</p></div><button id="billing-limit-topup" class="primary" type="button">充值 / 兑换码</button></div><div id="chat-controls" class="chat-controls" hidden><label class="model-picker" hidden><span class="model-picker-label">模型</span><select id="model-select" aria-label="切换对话模型"></select></label><label class="effort-picker" hidden><span class="model-picker-label">思考</span><select id="effort-select" aria-label="切换思考强度"><option value="low">低</option><option value="medium">中</option><option value="high">高（默认）</option><option value="xhigh">极高</option></select></label><button id="new-session" type="button" class="text-button new-session-btn" title="清空当前模型上下文，开启全新对话（历史记录与记忆文件保留）">＋ 新对话</button></div><div id="chat-status" class="chat-status" role="status"></div><div id="message-scroll" class="message-scroll"><button id="load-history" class="text-button history-button">加载更早的对话</button><div id="messages" class="messages" aria-live="polite"></div><div id="conversation-empty" class="conversation-empty"><span>✳</span><h2>从一句话开始。</h2><p>聊聊你的想法，让助手帮你完成。</p></div></div><form id="chat-form" class="composer"><div id="command-menu" class="command-menu" role="listbox" aria-label="快捷命令" hidden></div><div id="upload-list" class="upload-list" aria-live="polite"></div><input id="upload-input" type="file" multiple hidden><textarea id="chat-input" rows="2" maxlength="20000" placeholder="连接微信后发送消息…" aria-label="消息内容" aria-controls="command-menu" aria-autocomplete="list" aria-expanded="false" disabled></textarea><p id="send-error" class="error" role="alert" hidden></p><div class="composer-footer"><span id="composer-hint">微信与网页共享上下文</span><div><button id="commands-open" type="button" class="text-button" aria-label="快捷命令" title="快捷命令：输入 /，使用方向键和 Tab 选择">/</button><button id="upload-open" type="button" class="text-button" title="上传文件，也可以拖入文件或粘贴截图">添加附件</button><button id="interrupt" type="button" class="text-button" hidden>停止回复</button><button id="send" type="submit" class="primary" aria-label="发送消息" disabled>↑</button></div></div></form></div></section></section>
  </main>
 </div>
 <dialog id="files-dialog" class="files-dialog" aria-labelledby="files-title">
@@ -88,15 +88,73 @@
  </details>
 </dialog>
 <dialog id="pair-dialog"><div class="dialog-title"><h2 id="pair-title">连接微信</h2><button class="icon" data-close="pair-dialog" aria-label="关闭">×</button></div><p id="pair-detail" class="muted" role="status"></p><div id="pair-qr-panel"><div class="qr-box"><img id="qr" alt="使用微信扫描连接助手" hidden><div id="qr-placeholder">▦<small>生成二维码后，先保存图片，再回微信首页扫一扫</small></div></div><p class="dialog-note">请先保存二维码图片，再回到微信首页打开「扫一扫」，从相册选择刚保存的图片完成扫码。连接成功后，可以直接在微信中输入消息与助手沟通。</p></div><div id="pair-success" class="pair-success" role="status" hidden><div class="pair-success-icon" aria-hidden="true">✓</div><strong>等待你的第一条消息</strong><p>请在微信中给助手发送一条消息。收到后，此窗口会自动关闭。</p></div><form id="verify-form" hidden><label for="pair-code">手机显示的数字配对码</label><div class="input-row"><input id="pair-code" required inputmode="numeric" pattern="[0-9]{1,12}" maxlength="12"><button class="primary" type="submit">确认配对</button></div></form><p id="pair-error" class="error" hidden></p><button id="qr-refresh" class="primary full">生成二维码</button><button id="disconnect" class="text-button full" hidden>断开微信连接</button></dialog>
-<dialog id="usage-dialog" class="account-dialog usage-dialog" aria-labelledby="usage-title"><div class="dialog-title"><div class="usage-dialog-heading"><h2 id="usage-title">点数用量</h2></div><button class="icon" type="button" data-close="usage-dialog" aria-label="关闭">×</button></div><p id="usage-dialog-model" class="muted"></p><div id="usage-dialog-kpis" class="usage-kpis"></div><section class="usage-section"><h3>本月模型明细</h3><div id="usage-dialog-models" class="usage-model-list"></div></section><p id="usage-dialog-note" class="muted usage-formula-note"></p><div class="dialog-buttons"><button id="usage-open-billing" class="primary" type="button">支付宝充值 / 订单</button></div></dialog>
+<dialog id="usage-dialog" class="account-dialog usage-dialog" aria-labelledby="usage-title"><div class="dialog-title"><div class="usage-dialog-heading"><h2 id="usage-title">点数用量</h2></div><button class="icon" type="button" data-close="usage-dialog" aria-label="关闭">×</button></div><p id="usage-dialog-model" class="muted"></p><div id="usage-dialog-kpis" class="usage-kpis"></div><section class="usage-section"><h3>本月模型明细</h3><div id="usage-dialog-models" class="usage-model-list"></div></section><p id="usage-dialog-note" class="muted usage-formula-note"></p><div class="dialog-buttons"><button id="usage-open-billing" class="primary" type="button">充值 / 兑换码</button></div></dialog>
 <dialog id="billing-dialog" class="workspace-tools-dialog billing-dialog" aria-labelledby="billing-title">
- <div class="dialog-title"><div class="billing-dialog-heading"><h2 id="billing-title">点数与支付宝充值</h2><span id="billing-mode-badge" class="usage-badge">公测免费期</span></div><button id="billing-close" class="icon" type="button" aria-label="关闭充值窗口">×</button></div>
+ <div class="dialog-title"><div class="billing-dialog-heading"><h2 id="billing-title">点数充值与兑换</h2><span id="billing-mode-badge" class="usage-badge">公测免费期</span></div><button id="billing-close" class="icon" type="button" aria-label="关闭充值窗口">×</button></div>
  <div class="billing-balance-card"><div><span>当前可用余额</span><strong id="billing-balance">0</strong><small>点</small></div><button id="billing-refresh" class="text-button" type="button">刷新</button></div>
  <p id="billing-account-hint" class="muted"></p>
  <p id="billing-error" class="error" role="alert" hidden></p>
+ <section class="billing-section billing-redeem-box">
+  <h3>使用兑换码充值（闲鱼卡密）</h3>
+  <form id="billing-redeem-form" class="input-row">
+   <input id="billing-redeem-input" type="text" maxlength="300" placeholder="粘贴兑换码（如 WX-XXXX-XXXX-XXXX）或整段发货消息" autocomplete="off">
+   <button id="billing-redeem-submit" class="primary" type="submit">立即兑换</button>
+  </form>
+  <p id="billing-redeem-status" class="billing-success-note" role="status" hidden></p>
+ </section>
+ <section id="billing-xianyu-card" class="billing-xianyu-card" hidden></section>
  <section id="billing-checkout" class="billing-checkout" hidden></section>
- <section class="billing-section"><h3>选择充值套餐</h3><div id="billing-plans" class="billing-plans"></div></section>
+ <section class="billing-section"><h3>充值套餐</h3><div id="billing-plans" class="billing-plans"></div></section>
  <section class="billing-section"><h3>最近充值订单</h3><p id="billing-orders-empty" class="muted" hidden>暂无充值订单。</p><div id="billing-orders" class="billing-orders"></div></section>
+ <details id="billing-admin-panel" class="billing-admin-panel" hidden>
+  <summary>管理员：闲鱼自动发卡与计费设置</summary>
+  <div class="billing-admin-body">
+   <div class="billing-admin-row">
+    <span class="billing-admin-label">计费模式</span>
+    <div class="billing-admin-actions">
+     <button id="billing-mode-beta" type="button" class="secondary">公测免费期</button>
+     <button id="billing-mode-enforced" type="button" class="secondary">开启余额拦截</button>
+    </div>
+   </div>
+   <hr class="account-divider">
+   <form id="billing-xianyu-form" class="billing-admin-form">
+    <h4>闲鱼购码引导配置</h4>
+    <label for="billing-xy-url">闲鱼商品 / 店铺链接（可选）</label>
+    <input id="billing-xy-url" type="url" maxlength="400" placeholder="https://m.tb.cn/...">
+    <label for="billing-xy-copy">闲鱼口令（推荐，用户可一键复制后打开闲鱼）</label>
+    <textarea id="billing-xy-copy" rows="2" maxlength="400" placeholder="粘贴闲鱼分享口令"></textarea>
+    <label for="billing-xy-hint">购码提示文案</label>
+    <input id="billing-xy-hint" type="text" maxlength="500" placeholder="在闲鱼拍下对应点数套餐，自动发货后粘贴兑换码即可秒到账。">
+    <div class="dialog-buttons"><button id="billing-xy-save" class="primary" type="submit">保存闲鱼配置</button></div>
+   </form>
+   <hr class="account-divider">
+   <form id="billing-batch-form" class="billing-admin-form">
+    <h4>批量生成闲鱼卡密（导出导入阿奇索 / 闲管家）</h4>
+    <div class="billing-batch-grid">
+     <label>套餐<select id="billing-batch-plan"></select></label>
+     <label>数量（1–500）<input id="billing-batch-count" type="number" min="1" max="500" value="20" required></label>
+     <label>备注（可选）<input id="billing-batch-note" type="text" maxlength="100" placeholder="如：闲鱼首批库存"></label>
+    </div>
+    <div class="dialog-buttons"><button id="billing-batch-submit" class="primary" type="submit">生成卡密批次</button></div>
+   </form>
+   <div id="billing-batch-output" class="billing-batch-output" hidden>
+    <div class="billing-admin-row">
+     <strong id="billing-batch-meta"></strong>
+     <div class="billing-admin-actions">
+      <button id="billing-copy-codes" type="button" class="secondary">复制纯卡密</button>
+      <button id="billing-copy-delivery" type="button" class="secondary">复制含发货话术</button>
+     </div>
+    </div>
+    <textarea id="billing-batch-text" rows="5" readonly></textarea>
+   </div>
+   <hr class="account-divider">
+   <div class="billing-admin-row">
+    <h4>卡密库存与核销记录</h4>
+    <span id="billing-code-stats" class="muted"></span>
+   </div>
+   <div id="billing-admin-codes" class="billing-orders"></div>
+  </div>
+ </details>
 </dialog>
 <dialog id="password-dialog" class="account-dialog" aria-labelledby="account-dialog-title"><div class="dialog-title"><h2 id="account-dialog-title">账号设置</h2><button class="icon" type="button" data-close="password-dialog" aria-label="关闭">×</button></div><section class="account-section" aria-labelledby="email-section-title"><div class="account-section-head"><h3 id="email-section-title">绑定邮箱</h3><span id="account-email-badge" class="account-badge">未绑定</span></div><p id="account-email-current" class="muted"></p><form id="email-bind-form"><label for="account-email-input">邮箱地址</label><div class="input-row"><input id="account-email-input" type="email" maxlength="120" required placeholder="name@example.com" autocomplete="email"><button id="email-send-code" class="secondary" type="button">发送验证码</button></div><label for="account-email-code">邮箱验证码（6 位数字）</label><div class="input-row"><input id="account-email-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="输入 6 位验证码" autocomplete="one-time-code" required><button id="email-verify-submit" class="primary" type="submit">确认绑定</button></div><p id="email-status" class="muted" role="status" hidden></p><p id="email-error" class="error" role="alert" hidden></p></form><button id="email-unbind" class="text-button danger" type="button" hidden>解除邮箱绑定</button></section><hr class="account-divider"><section class="account-section" aria-labelledby="password-section-title"><h3 id="password-section-title">修改密码</h3><form id="password-form"><label for="old-password">原密码</label><input id="old-password" type="password" required autocomplete="current-password"><label for="new-password">新密码</label><input id="new-password" type="password" required minlength="10" maxlength="128" autocomplete="new-password"><p id="password-error" class="error" hidden></p><div class="dialog-buttons"><button class="primary" type="submit">更新密码</button></div></form></section></dialog>
 <div id="toast" class="toast" role="status" hidden></div><div id="boot" class="boot">正在打开工作台…</div><script type="module" src="/app.js"></script></body></html>

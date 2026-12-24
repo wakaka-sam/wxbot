@@ -417,3 +417,24 @@ dialog{width:min(440px,calc(100vw - 32px));max-height:90dvh;overflow:auto;border
 .billing-order-status.is-completed,.billing-order-status.is-paid{background:#e7f3eb;color:#176848}
 .billing-order-status.is-pending{background:#fef3c7;color:#92400e}
 .billing-order-status.is-failed,.billing-order-status.is-expired,.billing-order-status.is-cancelled{background:#f3f2ee;color:#747871}
+
+.billing-redeem-box{margin-top:12px}
+.billing-redeem-box .input-row{display:flex;gap:8px;align-items:center}
+.billing-redeem-box input{flex:1;min-width:0}
+.billing-redeem-box .billing-success-note{margin-top:8px}
+.billing-xianyu-card{margin-top:12px;padding:12px 14px;border-radius:12px;border:1px solid #f0d7a8;background:#fffbf2;display:grid;gap:8px}
+.billing-xianyu-head strong{font-size:13.5px;color:#8a4f08}
+.billing-xianyu-card p{margin:0;font-size:12px;line-height:1.5}
+.billing-xianyu-actions{display:flex;gap:8px;flex-wrap:wrap}
+.billing-admin-panel{margin-top:18px;border:1px solid #dfe5db;border-radius:12px;padding:10px 14px;background:#faf9f5}
+.billing-admin-panel summary{cursor:pointer;font-size:13.5px;font-weight:650;color:#242724}
+.billing-admin-body{margin-top:12px;display:grid;gap:12px}
+.billing-admin-body h4{margin:0;font-size:13px;font-weight:650;color:#2c352d}
+.billing-admin-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.billing-admin-label{font-size:13px;font-weight:600;color:#2c352d}
+.billing-admin-actions{display:flex;gap:8px;flex-wrap:wrap}
+.billing-admin-form{display:grid;gap:8px}
+.billing-batch-grid{display:grid;grid-template-columns:1.4fr .8fr 1fr;gap:8px}
+@media(max-width:680px){.billing-batch-grid{grid-template-columns:1fr}}
+.billing-batch-output{display:grid;gap:8px;padding:10px;border-radius:10px;border:1px solid #cfe2d5;background:#f7fbf8}
+.billing-batch-output textarea{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}

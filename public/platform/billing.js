@@ -5,6 +5,11 @@ export function createBillingManager({ api, toast, onPaid }) {
   const balanceVal = $('#billing-balance');
   const modeBadge = $('#billing-mode-badge');
   const accountHint = $('#billing-account-hint');
+  const redeemForm = $('#billing-redeem-form');
+  const redeemInput = $('#billing-redeem-input');
+  const redeemSubmit = $('#billing-redeem-submit');
+  const redeemStatus = $('#billing-redeem-status');
+  const xianyuCard = $('#billing-xianyu-card');
   const plansBox = $('#billing-plans');
   const checkoutBox = $('#billing-checkout');
   const ordersBox = $('#billing-orders');
@@ -12,11 +17,33 @@ export function createBillingManager({ api, toast, onPaid }) {
   const refreshBtn = $('#billing-refresh');
   const closeBtn = $('#billing-close');
 
+  // Admin panel controls
+  const adminPanel = $('#billing-admin-panel');
+  const modeBetaBtn = $('#billing-mode-beta');
+  const modeEnforcedBtn = $('#billing-mode-enforced');
+  const xyForm = $('#billing-xianyu-form');
+  const xyUrlInput = $('#billing-xy-url');
+  const xyCopyInput = $('#billing-xy-copy');
+  const xyHintInput = $('#billing-xy-hint');
+  const batchForm = $('#billing-batch-form');
+  const batchPlanSelect = $('#billing-batch-plan');
+  const batchCountInput = $('#billing-batch-count');
+  const batchNoteInput = $('#billing-batch-note');
+  const batchOutput = $('#billing-batch-output');
+  const batchMeta = $('#billing-batch-meta');
+  const batchText = $('#billing-batch-text');
+  const copyCodesBtn = $('#billing-copy-codes');
+  const copyDeliveryBtn = $('#billing-copy-delivery');
+  const codeStatsEl = $('#billing-code-stats');
+  const adminCodesBox = $('#billing-admin-codes');
+
   let activeToken = null;
   let activeOrder = null;
   let pollTimer = null;
   let countdownTimer = null;
   let overview = null;
+  let adminData = null;
+  let lastBatch = null;
   let creatingPlanId = null;
 
   const isWechatUa = () => /MicroMessenger/i.test(navigator.userAgent || '');
@@ -31,12 +58,39 @@ export function createBillingManager({ api, toast, onPaid }) {
     EXPIRED: '已过期',
     CANCELLED: '已取消',
     FAILED: '下单失败',
+    ACTIVE: '未兑换',
+    USED: '已核销',
+    REVOKED: '已作废',
   };
+
+  async function copyClipboard(text) {
+    if (!text) return false;
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.append(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    }
+  }
 
   function setError(msg = '') {
     if (!errorBox) return;
     errorBox.hidden = !msg;
     errorBox.textContent = msg;
+  }
+
+  function setRedeemStatus(msg = '') {
+    if (!redeemStatus) return;
+    redeemStatus.hidden = !msg;
+    redeemStatus.textContent = msg;
   }
 
   function stopPolling() {
@@ -49,8 +103,14 @@ export function createBillingManager({ api, toast, onPaid }) {
     activeToken = null;
     activeOrder = null;
     overview = null;
+    adminData = null;
+    lastBatch = null;
     creatingPlanId = null;
     setError('');
+    setRedeemStatus('');
+    if (redeemInput) redeemInput.value = '';
+    if (batchOutput) batchOutput.hidden = true;
+    if (adminPanel) { adminPanel.hidden = true; adminPanel.open = false; }
   }
 
   function buildOrderStatusPath(orderId, sync = true) {
@@ -72,11 +132,56 @@ export function createBillingManager({ api, toast, onPaid }) {
       const parts = [];
       if (overview.username) parts.push(`当前账号：${overview.username}`);
       if (w.alipaySandbox) parts.push('支付宝沙箱环境');
-      if (!w.alipayConfigured) parts.push('支付宝商户参数尚未配置');
-      else if (w.blocked) parts.push('当前余额不足，完成支付宝支付后立即恢复使用');
+      if (w.blocked) parts.push('当前余额不足，完成充值或输入兑换码后立即恢复使用');
       else parts.push(`累计充值 ${fmtNum(w.totalRecharged)} 点 · 累计消耗 ${fmtNum(w.totalSpent)} 点`);
       accountHint.textContent = parts.join(' · ');
     }
+    const isGuest = overview?.role === 'guest';
+    if (redeemInput) redeemInput.disabled = isGuest;
+    if (redeemSubmit) redeemSubmit.disabled = isGuest;
+  }
+
+  function renderXianyuCard() {
+    if (!xianyuCard) return;
+    const xy = overview?.xianyu;
+    if (!xy || !xy.enabled) {
+      xianyuCard.hidden = true;
+      xianyuCard.replaceChildren();
+      return;
+    }
+    xianyuCard.hidden = false;
+    const head = document.createElement('div');
+    head.className = 'billing-xianyu-head';
+    const title = document.createElement('strong');
+    title.textContent = '闲鱼自助购码（支付宝担保 · 24h 自动发货）';
+    head.append(title);
+
+    const hint = document.createElement('p');
+    hint.className = 'muted';
+    hint.textContent = xy.hint || '在闲鱼拍下对应点数套餐，收到兑换码后粘贴到上方兑换或在微信发送 /redeem 兑换码即可秒到账。';
+
+    const actions = document.createElement('div');
+    actions.className = 'billing-xianyu-actions';
+    if (xy.copyText) {
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'primary';
+      copyBtn.textContent = '复制闲鱼口令';
+      copyBtn.onclick = async () => {
+        if (await copyClipboard(xy.copyText)) toast('已复制闲鱼口令，打开闲鱼 App 即可跳转购买');
+      };
+      actions.append(copyBtn);
+    }
+    if (xy.storeUrl) {
+      const link = document.createElement('a');
+      link.className = xy.copyText ? 'secondary billing-link-btn' : 'primary billing-link-btn';
+      link.href = xy.storeUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = '打开闲鱼商品页';
+      actions.append(link);
+    }
+    xianyuCard.replaceChildren(head, hint, ...(actions.childNodes.length ? [actions] : []));
   }
 
   function renderPlans() {
@@ -84,6 +189,7 @@ export function createBillingManager({ api, toast, onPaid }) {
     const plans = overview?.plans || [];
     const configured = Boolean(overview?.wallet?.alipayConfigured);
     const isGuest = overview?.role === 'guest';
+    const xy = overview?.xianyu;
     plansBox.replaceChildren(...plans.map(plan => {
       const card = document.createElement('div');
       card.className = 'billing-plan-card' + (plan.badge === '推荐' ? ' is-featured' : '');
@@ -104,13 +210,38 @@ export function createBillingManager({ api, toast, onPaid }) {
       const note = document.createElement('p');
       note.className = 'billing-plan-note';
       note.textContent = plan.note || '';
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'primary full';
-      btn.disabled = !configured || isGuest || Boolean(creatingPlanId);
-      btn.textContent = creatingPlanId === plan.id ? '正在创建支付宝订单…' : (isGuest ? '请先绑定正式账号' : (!configured ? '支付宝暂未配置' : '支付宝支付'));
-      btn.onclick = () => void createOrder(plan.id);
-      card.append(top, price, note, btn);
+
+      const buttons = [];
+      const planXy = xy?.planLinks?.[plan.id];
+      const xyCopy = planXy?.copyText || (xy?.enabled ? xy.copyText : '');
+      const xyUrl = planXy?.url || (xy?.enabled ? xy.storeUrl : '');
+
+      if (xyCopy || xyUrl) {
+        const xyBtn = document.createElement('button');
+        xyBtn.type = 'button';
+        xyBtn.className = configured ? 'secondary full' : 'primary full';
+        xyBtn.textContent = xyCopy ? '闲鱼购码（复制口令）' : '去闲鱼购码';
+        xyBtn.onclick = async () => {
+          if (xyCopy && await copyClipboard(xyCopy)) {
+            toast(`已复制「${plan.name}」闲鱼口令，打开闲鱼 App 拍下即可收到兑换码`);
+          } else if (xyUrl) {
+            window.open(xyUrl, '_blank', 'noopener,noreferrer');
+          }
+        };
+        buttons.push(xyBtn);
+      }
+
+      if (configured || !buttons.length) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'primary full';
+        btn.disabled = !configured || isGuest || Boolean(creatingPlanId);
+        btn.textContent = creatingPlanId === plan.id ? '正在创建支付宝订单…' : (isGuest ? '请先绑定正式账号' : (!configured ? '请使用闲鱼兑换码' : '支付宝支付'));
+        btn.onclick = () => void createOrder(plan.id);
+        buttons.push(btn);
+      }
+
+      card.append(top, price, note, ...buttons);
       return card;
     }));
   }
@@ -256,6 +387,84 @@ export function createBillingManager({ api, toast, onPaid }) {
     }));
   }
 
+  function renderAdminPanel() {
+    if (!adminPanel) return;
+    const isAdmin = !activeToken && overview?.role === 'admin';
+    adminPanel.hidden = !isAdmin;
+    if (!isAdmin || !adminData) return;
+
+    const enforced = adminData.billingMode === 'enforced';
+    if (modeBetaBtn) modeBetaBtn.classList.toggle('primary', !enforced);
+    if (modeEnforcedBtn) modeEnforcedBtn.classList.toggle('primary', enforced);
+
+    if (xyUrlInput && document.activeElement !== xyUrlInput) xyUrlInput.value = adminData.xianyu?.storeUrl || '';
+    if (xyCopyInput && document.activeElement !== xyCopyInput) xyCopyInput.value = adminData.xianyu?.copyText || '';
+    if (xyHintInput && document.activeElement !== xyHintInput) xyHintInput.value = adminData.xianyu?.hint || '';
+
+    if (batchPlanSelect && !batchPlanSelect.options.length) {
+      batchPlanSelect.replaceChildren(...(adminData.plans || []).map(p => {
+        const opt = document.createElement('option');
+        opt.value = p.id;
+        opt.textContent = `${p.name}（¥${p.priceYuan} · ${fmtNum(p.credits)} 点）`;
+        return opt;
+      }));
+    }
+
+    const st = adminData.redeemStats || {};
+    if (codeStatsEl) {
+      codeStatsEl.textContent = `可用 ${st.active || 0} · 已核销 ${st.used || 0} · 已作废 ${st.revoked || 0}`;
+    }
+    if (adminCodesBox) {
+      const codes = adminData.redeemCodes || [];
+      if (!codes.length) {
+        const empty = document.createElement('p');
+        empty.className = 'muted';
+        empty.textContent = '尚未生成卡密。点击上方「生成卡密批次」即可批量导出导入闲鱼自动发货工具。';
+        adminCodesBox.replaceChildren(empty);
+      } else {
+        adminCodesBox.replaceChildren(...codes.map(c => {
+          const row = document.createElement('div');
+          row.className = 'billing-order-row';
+          const left = document.createElement('div');
+          const strong = document.createElement('strong');
+          strong.textContent = `${c.codePreview} · ${c.planName}（${fmtNum(c.credits)} 点）`;
+          const meta = document.createElement('small');
+          const parts = [fmtTime(c.createdAt), c.channel];
+          if (c.externalOrderId) parts.push(`单号 ${c.externalOrderId}`);
+          if (c.usedByUsername) parts.push(`核销人：${c.usedByUsername}`);
+          if (c.note) parts.push(c.note);
+          meta.textContent = parts.join(' · ');
+          left.append(strong, meta);
+
+          const right = document.createElement('div');
+          right.className = 'billing-order-right';
+          const badge = document.createElement('span');
+          badge.className = `billing-order-status is-${String(c.status || '').toLowerCase()}`;
+          badge.textContent = statusLabels[c.status] || c.status;
+          right.append(badge);
+          if (c.status === 'ACTIVE') {
+            const rev = document.createElement('button');
+            rev.type = 'button';
+            rev.className = 'text-button danger';
+            rev.textContent = '作废';
+            rev.onclick = () => void revokeCode(c.id);
+            right.append(rev);
+          }
+          row.append(left, right);
+          return row;
+        }));
+      }
+    }
+  }
+
+  async function refreshAdmin() {
+    if (activeToken || overview?.role !== 'admin') return;
+    try {
+      adminData = await api('/admin/payments/overview');
+      renderAdminPanel();
+    } catch {}
+  }
+
   async function refresh({ keepActive = true } = {}) {
     setError('');
     try {
@@ -271,6 +480,7 @@ export function createBillingManager({ api, toast, onPaid }) {
       }
       overview = data;
       renderHeader();
+      renderXianyuCard();
       renderPlans();
       renderOrders();
       if (keepActive && activeOrder) {
@@ -284,10 +494,38 @@ export function createBillingManager({ api, toast, onPaid }) {
           renderCheckout();
         }
       }
+      if (!activeToken && overview?.role === 'admin') {
+        void refreshAdmin();
+      }
       return true;
     } catch (error) {
       setError(error.message || '读取充值信息失败');
       return false;
+    }
+  }
+
+  async function submitRedeem(e) {
+    e.preventDefault();
+    const code = (redeemInput?.value || '').trim();
+    if (!code) return;
+    setError('');
+    setRedeemStatus('');
+    if (redeemSubmit) redeemSubmit.disabled = true;
+    try {
+      const endpoint = activeToken ? '/payments/token-redeem' : '/payments/redeem';
+      const payload = activeToken ? { token: activeToken, code } : { code };
+      const data = await api(endpoint, payload);
+      if (redeemInput) redeemInput.value = '';
+      if (overview && data.wallet) overview.wallet = data.wallet;
+      renderHeader();
+      setRedeemStatus(`兑换成功！已到账 ${fmtNum(data.redeemed.credits)} 点（${data.redeemed.planName}），当前余额 ${fmtNum(data.wallet.balance)} 点。`);
+      toast(`兑换成功，已到账 ${fmtNum(data.redeemed.credits)} 点`);
+      onPaid?.(data);
+      await refresh({ keepActive: true });
+    } catch (error) {
+      setError(error.message || '兑换失败');
+    } finally {
+      if (redeemSubmit) redeemSubmit.disabled = overview?.role === 'guest';
     }
   }
 
@@ -363,6 +601,66 @@ export function createBillingManager({ api, toast, onPaid }) {
     }
   }
 
+  async function switchBillingMode(mode) {
+    setError('');
+    try {
+      adminData = await api('/admin/payments/config', { billingMode: mode });
+      renderAdminPanel();
+      await refresh({ keepActive: true });
+      toast(mode === 'enforced' ? '已开启余额拦截计费模式' : '已切回公测免费期');
+    } catch (error) {
+      setError(error.message || '切换计费模式失败');
+    }
+  }
+
+  async function saveXianyuConfig(e) {
+    e.preventDefault();
+    setError('');
+    try {
+      const storeUrl = (xyUrlInput?.value || '').trim();
+      const copyText = (xyCopyInput?.value || '').trim();
+      const hint = (xyHintInput?.value || '').trim();
+      await api('/admin/payments/xianyu', { enabled: Boolean(storeUrl || copyText), storeUrl, copyText, hint });
+      toast('闲鱼购码配置已保存');
+      await refresh({ keepActive: true });
+    } catch (error) {
+      setError(error.message || '保存闲鱼配置失败');
+    }
+  }
+
+  async function generateBatch(e) {
+    e.preventDefault();
+    setError('');
+    try {
+      const planId = batchPlanSelect?.value;
+      const count = Number(batchCountInput?.value || 20);
+      const note = (batchNoteInput?.value || '').trim();
+      const res = await api('/admin/payments/redeem-codes/batch', { planId, count, channel: 'xianyu', note });
+      lastBatch = res;
+      if (batchOutput && batchMeta && batchText) {
+        batchOutput.hidden = false;
+        batchMeta.textContent = `已生成 ${res.count} 条「${res.planName}」卡密（批次 ${res.batchId}）`;
+        batchText.value = res.exportText;
+      }
+      toast(`已生成 ${res.count} 条闲鱼卡密`);
+      await refreshAdmin();
+    } catch (error) {
+      setError(error.message || '批量生码失败');
+    }
+  }
+
+  async function revokeCode(codeId) {
+    if (!confirm('确定作废这张未使用的兑换码吗？作废后将无法兑换。')) return;
+    setError('');
+    try {
+      await api(`/admin/payments/redeem-codes/${encodeURIComponent(codeId)}/revoke`, {});
+      toast('兑换码已作废');
+      await refreshAdmin();
+    } catch (error) {
+      setError(error.message || '作废失败');
+    }
+  }
+
   async function open({ token = null } = {}) {
     reset();
     activeToken = token || null;
@@ -370,6 +668,17 @@ export function createBillingManager({ api, toast, onPaid }) {
     await refresh({ keepActive: false });
   }
 
+  if (redeemForm) redeemForm.onsubmit = e => void submitRedeem(e);
+  if (modeBetaBtn) modeBetaBtn.onclick = () => void switchBillingMode('beta_free');
+  if (modeEnforcedBtn) modeEnforcedBtn.onclick = () => void switchBillingMode('enforced');
+  if (xyForm) xyForm.onsubmit = e => void saveXianyuConfig(e);
+  if (batchForm) batchForm.onsubmit = e => void generateBatch(e);
+  if (copyCodesBtn) copyCodesBtn.onclick = async () => {
+    if (lastBatch && await copyClipboard(lastBatch.exportText)) toast('已复制纯卡密（每行 1 条，可直接导入阿奇索/闲管家）');
+  };
+  if (copyDeliveryBtn) copyDeliveryBtn.onclick = async () => {
+    if (lastBatch && await copyClipboard(lastBatch.exportDeliveryLines)) toast('已复制含安全发货话术的卡密列表');
+  };
   if (refreshBtn) refreshBtn.onclick = () => void refresh({ keepActive: true });
   if (closeBtn) closeBtn.onclick = () => { stopPolling(); dialog?.close(); };
   dialog?.addEventListener('close', () => stopPolling());

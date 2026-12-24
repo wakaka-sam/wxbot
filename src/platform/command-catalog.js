@@ -7,7 +7,8 @@ export const COMMANDS=[
  {name:'help',summary:'查看全部命令和用法',usage:'/help [命令名]',example:'/help task'},
  {name:'status',summary:'查看连接、执行、队列、点数和微信额度',usage:'/status',example:'/status'},
  {name:'usage',summary:'查看个人点数用量',usage:'/usage',example:'/usage'},
- {name:'pay',summary:'查看可用余额与支付宝充值入口',usage:'/pay',example:'/pay'},
+ {name:'pay',summary:'查看可用余额与充值入口',usage:'/pay',example:'/pay'},
+ {name:'redeem',summary:'使用兑换码（如闲鱼卡密）充值点数',usage:'/redeem <兑换码>',example:'/redeem WX-A3K9-M7Q2-8N4P'},
  {name:'settings',summary:'查看模型、时区和功能限制',usage:'/settings',example:'/settings'},
  {name:'model',summary:'查看或切换当前对话模型',usage:'/model；/model <模型ID或编号>；/model default',example:'/model claude-opus-5-5-high',restricted:'model-switch'},
  {name:'modellist',summary:'查看可选模型列表',usage:'/modellist [refresh]',example:'/modellist',restricted:'model-switch'},
@@ -28,7 +29,7 @@ export const COMMANDS=[
  {name:'templates',summary:'查看可用任务模板',usage:'/templates',example:'/templates'},
  {name:'template',summary:'预览或创建模板任务',usage:'/template 模板ID preview|create HH:mm 主题',example:'/template morning preview 09:00 科技动态'},
 ];
-export const COMMAND_ALIASES={config:'settings',schedule:'tasks',models:'modellist',think:'effort',reasoning:'effort',fb:'feedback',webhooks:'webhook',credits:'usage',quota:'usage',recharge:'pay',billing:'pay',topup:'pay','?':'help'};
+export const COMMAND_ALIASES={config:'settings',schedule:'tasks',models:'modellist',think:'effort',reasoning:'effort',fb:'feedback',webhooks:'webhook',credits:'usage',quota:'usage',recharge:'pay',billing:'pay',topup:'pay',code:'redeem',cdk:'redeem',duihuan:'redeem','?':'help'};
 export function parseCommand(text){
  if(typeof text!=='string')return null;
  const match=text.trim().match(/^\/([a-z][a-z0-9_-]*|\?)(?:\s+([\s\S]*))?$/i);

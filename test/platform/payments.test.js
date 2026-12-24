@@ -301,7 +301,7 @@ test('端到端：开启计费后余额扣减、双端拦截、支付宝扫码/�
     // Commands like /pay and /usage still work when blocked
     const payCmd = await alice.request(`/api/assistants/${aid}/messages`, { text: '/pay' });
     assert.equal(payCmd.status, 202);
-    assert.match(payCmd.data.reply.text, /点数钱包与支付宝充值/);
+    assert.match(payCmd.data.reply.text, /点数钱包与充值/);
     assert.match(payCmd.data.reply.text, /https:\/\/wxbot\.example\.com\/billing\?billing_token=/);
 
     // Turn via WeChat when blocked replies with a scoped billing link
@@ -431,6 +431,159 @@ test('端到端：开启计费后余额扣减、双端拦截、支付宝扫码/�
     assert.equal(adj.status, 200);
     assert.equal(adj.data.wallet.balance, 500);
     assert.equal(adj.data.wallet.exempt, true);
+  } finally {
+    await f.close();
+  }
+});
+
+test('闲鱼兑换码全流程：批量生码导出、微信/网页/免登链接核销、吊销、闲鱼引导配置与动态取卡 API', async () => {
+  const customFake = mocks();
+  const fulfillSecret = 'test-fulfill-secret-token-xyz-999';
+  const f = await fixture({
+    publicUrl: 'https://wxbot.example.com',
+    engineOptions: {
+      channelFactory: customFake.options.channelFactory,
+      paymentOptions: {
+        env: { ...process.env, PLATFORM_FULFILL_TOKEN: fulfillSecret },
+      },
+      harnessFactory: () => ({
+        kind: 'codex',
+        model: 'gpt-6.3-astra',
+        async prepare() { return { threadId: 't-xy-1' }; },
+        async run({ onEvent }) {
+          onEvent({ type: 'message', itemId: 'xy-item-1', text: '处理完成' });
+          return {
+            text: '处理完成',
+            harness: 'codex',
+            model: 'gpt-6.3-astra',
+            usage: { inputTokens: 30000, cachedReadTokens: 300000, outputTokens: 2000, totalTokens: 332000 },
+          };
+        },
+        async interrupt() {},
+        async close() {},
+      }),
+    },
+  });
+
+  try {
+    const admin = f.client();
+    await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' });
+    const bob = await register(f, 'bobxy');
+    const aid = await create(bob, 'Bob闲鱼助手');
+    const runtime = f.app.engine.runtimes.get(aid);
+    await runtime.channel.pair();
+
+    // Admin configures Xianyu store guide and enables enforced mode
+    const xySave = await admin.request('/api/admin/payments/xianyu', {
+      enabled: true,
+      storeUrl: 'https://m.tb.cn/h.xianyu-test',
+      copyText: '【闲鱼】ClawBot 点数充值口令 #ABC123#',
+      hint: '拍下后自动发兑换码，回助手发 /redeem 即可。',
+    });
+    assert.equal(xySave.status, 200);
+    assert.equal(xySave.data.xianyu.enabled, true);
+
+    await admin.request('/api/admin/payments/config', { billingMode: 'enforced', freeGrantCredits: 0 });
+    const bobUser = f.app.store.userByName('bobxy');
+    // Deduct initial 300 grant so Bob starts at 0 and is blocked
+    await admin.request(`/api/admin/payments/users/${bobUser.id}/adjust`, { delta: -300, note: '清零测试' });
+    assert.equal((await bob.request('/api/payments/summary')).data.wallet.blocked, true);
+
+    // Non-admin cannot batch-generate codes
+    assert.equal((await bob.request('/api/admin/payments/redeem-codes/batch', { planId: 'pack_lite', count: 2 })).status, 403);
+
+    // Admin generates 3 Xianyu codes (export text + safe delivery lines without banned words)
+    const batch = await admin.request('/api/admin/payments/redeem-codes/batch', {
+      planId: 'pack_lite',
+      count: 3,
+      channel: 'xianyu',
+      note: '闲鱼首批',
+    });
+    assert.equal(batch.status, 201);
+    assert.equal(batch.data.codes.length, 3);
+    assert.equal(batch.data.exportText.split('\n').length, 3);
+    assert.doesNotMatch(batch.data.exportDeliveryLines, /微信|V信|http/i);
+    const [code1, code2, code3] = batch.data.codes;
+
+    // Guest cannot redeem
+    const guest = f.client();
+    await guest.request('/api/guest', {});
+    assert.equal((await guest.request('/api/payments/redeem', { code: code1 })).status, 403);
+
+    // /pay shows Xianyu guide and /redeem hint even while blocked
+    const payCmd = await bob.request(`/api/assistants/${aid}/messages`, { text: '/pay' });
+    assert.equal(payCmd.status, 202);
+    assert.match(payCmd.data.reply.text, /闲鱼自助购码/);
+    assert.match(payCmd.data.reply.text, /\/redeem/);
+
+    // Bob is blocked on normal chat
+    assert.equal((await bob.request(`/api/assistants/${aid}/messages`, { text: '你好' })).status, 402);
+
+    // Bob pastes full Xianyu auto-delivery message into WeChat /redeem -> auto-extracts code1 and unlocks!
+    runtime.channel.input(`/redeem 您的点数兑换码：${code1}（体验加油包），回助手发送即可`, 'wx-redeem-1');
+    await until(() => customFake.sent.some(item => item.text.includes('兑换成功：体验加油包')));
+    assert.equal((await bob.request('/api/payments/summary')).data.wallet.balance, 1000);
+    assert.equal((await bob.request('/api/payments/summary')).data.wallet.blocked, false);
+
+    // Reusing code1 fails with 409 REDEEM_CODE_USED
+    const dup = await bob.request('/api/payments/redeem', { code: code1 });
+    assert.equal(dup.status, 409);
+    assert.equal(dup.data.code, 'REDEEM_CODE_USED');
+
+    // Admin revokes code2 -> Bob cannot redeem revoked code
+    const listRes = await admin.request('/api/admin/payments/redeem-codes?status=ACTIVE');
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.data.stats.active, 2);
+    assert.equal(listRes.data.stats.used, 1);
+    const code2Rec = listRes.data.codes.find(c => c.codePreview.endsWith(code2.slice(-4)));
+    assert.ok(code2Rec);
+    assert.equal((await admin.request(`/api/admin/payments/redeem-codes/${code2Rec.id}/revoke`, {})).status, 200);
+    const revRedeem = await bob.request('/api/payments/redeem', { code: code2 });
+    assert.equal(revRedeem.status, 410);
+    assert.equal(revRedeem.data.code, 'REDEEM_CODE_REVOKED');
+
+    // Scoped WeChat billing_token can also redeem code3 without logging in
+    const { token: bTok } = f.app.engine.payments.issueBillingToken(bobUser.id, aid);
+    const anon = f.client();
+    const tokRedeem = await anon.request('/api/payments/token-redeem', { token: bTok, code: code3.toLowerCase() });
+    assert.equal(tokRedeem.status, 200);
+    assert.equal(tokRedeem.data.wallet.balance, 2000);
+
+    // External dynamic fulfillment API (Bearer token auth + externalOrderId idempotency)
+    const unauth = await fetch(`${f.base}/api/payments/fulfill/issue-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer wrong-token' },
+      body: JSON.stringify({ externalOrderId: 'XY-ORDER-001', planId: 'pack_pro' }),
+    });
+    assert.equal(unauth.status, 401);
+
+    const issued = await fetch(`${f.base}/api/payments/fulfill/issue-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fulfillSecret}` },
+      body: JSON.stringify({ externalOrderId: 'XY-ORDER-001', planId: 'pack_pro', channel: 'xianyu' }),
+    });
+    assert.equal(issued.status, 201);
+    const issuedData = await issued.json();
+    assert.equal(issuedData.duplicate, false);
+    assert.equal(issuedData.credits, 3000);
+    assert.match(issuedData.code, /^WX-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$/);
+    assert.doesNotMatch(issuedData.deliveryText, /微信|V信|http/i);
+
+    // Retry with same externalOrderId does NOT issue a second code
+    const retryIssued = await fetch(`${f.base}/api/payments/fulfill/issue-code`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fulfillSecret}` },
+      body: JSON.stringify({ externalOrderId: 'XY-ORDER-001', planId: 'pack_pro', channel: 'xianyu' }),
+    });
+    assert.equal(retryIssued.status, 200);
+    const retryData = await retryIssued.json();
+    assert.equal(retryData.duplicate, true);
+    assert.equal(retryData.alreadyIssued, true);
+
+    // Redeem the dynamically issued code -> balance 2000 + 3000 = 5000
+    const apiRedeem = await bob.request('/api/payments/redeem', { code: issuedData.code });
+    assert.equal(apiRedeem.status, 200);
+    assert.equal(apiRedeem.data.wallet.balance, 5000);
   } finally {
     await f.close();
   }
