@@ -21,8 +21,8 @@ import {listWorkspace,previewWorkspaceFile,openWorkspaceFile,changeMemory} from 
 import { describeMedia } from '../media.js';
 import { Downloads, handleDownloads } from '../downloads.js';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
-const publicFiles={'/router.js':['router.js','text/javascript; charset=utf-8'],'/markdown.js':['markdown.js','text/javascript; charset=utf-8'],'/organizer.js':['organizer.js','text/javascript; charset=utf-8'],'/workspace-tools.js':['workspace-tools.js','text/javascript; charset=utf-8'],'/webhooks.js':['webhooks.js','text/javascript; charset=utf-8'],'/task-templates.js':['../../src/platform/task-templates.js','text/javascript; charset=utf-8'],'/':['index.html','text/html; charset=utf-8'],'/commands.js':['commands.js','text/javascript; charset=utf-8'],'/command-catalog.js':['../../src/platform/command-catalog.js','text/javascript; charset=utf-8'],'/app.js':['app.js','text/javascript; charset=utf-8'],'/dashboard.js':['dashboard.js','text/javascript; charset=utf-8'],'/ops.js':['ops.js','text/javascript; charset=utf-8'],'/uploads.js':['uploads.js','text/javascript; charset=utf-8'],'/files.js':['files.js','text/javascript; charset=utf-8'],'/schedules.js':['schedules.js','text/javascript; charset=utf-8'],'/style.css':['style.css','text/css; charset=utf-8'],'/favicon.svg':['../favicon.svg','image/svg+xml']};
-const appRoutePatterns=[/^\/$/,/^\/(?:login|register|dashboard|schedules|todos|collections|files|history|notifications|webhooks|pair|password|account)$/,/^\/admin\/ops$/,/^\/admin\/users$/,/^\/admin\/users\/[a-f0-9-]+(?:\/files)?$/i];
+const publicFiles={'/router.js':['router.js','text/javascript; charset=utf-8'],'/markdown.js':['markdown.js','text/javascript; charset=utf-8'],'/organizer.js':['organizer.js','text/javascript; charset=utf-8'],'/workspace-tools.js':['workspace-tools.js','text/javascript; charset=utf-8'],'/webhooks.js':['webhooks.js','text/javascript; charset=utf-8'],'/billing.js':['billing.js','text/javascript; charset=utf-8'],'/task-templates.js':['../../src/platform/task-templates.js','text/javascript; charset=utf-8'],'/':['index.html','text/html; charset=utf-8'],'/commands.js':['commands.js','text/javascript; charset=utf-8'],'/command-catalog.js':['../../src/platform/command-catalog.js','text/javascript; charset=utf-8'],'/app.js':['app.js','text/javascript; charset=utf-8'],'/dashboard.js':['dashboard.js','text/javascript; charset=utf-8'],'/ops.js':['ops.js','text/javascript; charset=utf-8'],'/uploads.js':['uploads.js','text/javascript; charset=utf-8'],'/files.js':['files.js','text/javascript; charset=utf-8'],'/schedules.js':['schedules.js','text/javascript; charset=utf-8'],'/style.css':['style.css','text/css; charset=utf-8'],'/favicon.svg':['../favicon.svg','image/svg+xml']};
+const appRoutePatterns=[/^\/$/,/^\/(?:login|register|dashboard|schedules|todos|collections|files|history|notifications|webhooks|billing|pair|password|account)$/,/^\/admin\/ops$/,/^\/admin\/users$/,/^\/admin\/users\/[a-f0-9-]+(?:\/files)?$/i];
 const isAppRoute=p=>{const c=p.length>1?p.replace(/\/+$/,''):p;return appRoutePatterns.some(r=>r.test(c));};
 async function readLimitedBody(req,maxBytes,overMsg='请求体过大'){
  const declared=Number(req.headers['content-length']);
@@ -125,6 +125,19 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     const result=await engine.webhooks.dispatch(engine,hook,input,{sourceIp:ip});
     return send(result.duplicate?200:202,result);
    }
+   // Alipay server-to-server async notification callback: authenticated by Alipay RSA2 signature.
+   if(url.pathname==='/api/payments/alipay/notify'){
+    if(req.method!=='POST')return send(405,'method not allowed','text/plain; charset=utf-8');
+    const ip=req.socket.remoteAddress||'unknown';
+    auth.rate(`alipay-notify:${ip}`,180,60000);
+    const rawBuf=await readLimitedBody(req,256*1024,'回调内容过大');
+    try{
+     const result=engine.payments.handleAlipayNotify(rawBuf.toString('utf8'));
+     return send(200,result.ack||'success','text/plain; charset=utf-8');
+    }catch(error){
+     return send(400,'failure','text/plain; charset=utf-8');
+    }
+   }
    // External links may load the public shell. Never exempt API requests or writes.
    const publicGet=req.method==='GET'&&(Object.hasOwn(publicFiles,url.pathname)||isAppRoute(url.pathname));
    if(!publicGet){
@@ -175,6 +188,35 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     const info=store.inspectGuestBindToken(url.searchParams.get('token')||'');
     if(!info)return send(200,{valid:false,reason:'该专属绑定链接已失效或已被使用，请在微信发送 /account 获取新链接。'});
     return send(200,{valid:true,assistantName:info.assistantName,messageCount:info.messageCount,expiresAt:info.expiresAt});
+   }
+   // Scoped checkout endpoints for WeChat billing links (no full-session privilege escalation).
+   if(path==='/api/payments/token-session'&&req.method==='GET'){
+    auth.rate(`billing-token:${ip}`,60,60000);
+    const info=engine.payments.inspectBillingToken(url.searchParams.get('token')||'');
+    if(!info)return send(200,{valid:false,reason:'该专属充值链接已过期，请在微信发送 /pay 获取新的充值链接。'});
+    return send(200,{valid:true,username:info.username,role:info.role,expiresAt:info.expiresAt,...(await engine.payments.userBillingOverview(info.userId))});
+   }
+   if(path==='/api/payments/token-orders'&&req.method==='POST'){
+    auth.rate(`billing-token-order:${ip}`,20,60000);
+    const info=engine.payments.inspectBillingToken(body.token||'');
+    if(!info)throw new AppError(401,'该专属充值链接已过期，请在微信发送 /pay 获取新链接','BILLING_TOKEN_INVALID');
+    const targetUser=store.user(info.userId);
+    const result=await engine.payments.createOrder(targetUser,{planId:body.planId,isMobile:Boolean(body.isMobile),assistantId:info.assistantId});
+    return send(201,result);
+   }
+   const tokenOrderMatch=path.match(/^\/api\/payments\/token-orders\/([A-Za-z0-9_-]+)(?:\/(cancel))?$/);
+   if(tokenOrderMatch){
+    auth.rate(`billing-token-poll:${ip}`,120,60000);
+    const rawTok=req.method==='GET'?(url.searchParams.get('token')||''):(body.token||'');
+    const info=engine.payments.inspectBillingToken(rawTok);
+    if(!info)throw new AppError(401,'该专属充值链接已过期，请在微信发送 /pay 获取新链接','BILLING_TOKEN_INVALID');
+    const[,orderId,op]=tokenOrderMatch;
+    if(op==='cancel'){
+     if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
+     return send(200,await engine.payments.cancelOrder(orderId,info.userId));
+    }
+    if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
+    return send(200,await engine.payments.syncOrder(orderId,{userId:info.userId,syncUpstream:url.searchParams.get('sync')!=='0'}));
    }
    if(path==='/api/register'&&req.method==='POST'){
     const bindToken=typeof body.bindToken==='string'&&body.bindToken.trim()?body.bindToken.trim():null;
@@ -254,6 +296,27 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     if(req.method==='GET'){const a=store.assistants(user.id)[0];if(a&&!engine.runtimes.has(a.id))await engine.activate(a.id,user);return send(200,{assistants:engine.list(user.id),activeLimit:1});}
     throw new AppError(409,'默认助手已创建，不支持新增助手','SINGLE_ASSISTANT');
    }
+   if(path==='/api/payments/summary'){
+    if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
+    return send(200,await engine.payments.userBillingOverview(user.id));
+   }
+   if(path==='/api/payments/orders'){
+    if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
+    auth.rate(`payment-create:${user.id}`,20,60000);
+    return send(201,await engine.payments.createOrder(user,{planId:body.planId,isMobile:Boolean(body.isMobile)}));
+   }
+   const orderMatch=path.match(/^\/api\/payments\/orders\/([A-Za-z0-9_-]+)(?:\/(cancel))?$/);
+   if(orderMatch){
+    const[,orderId,op]=orderMatch;
+    if(op==='cancel'){
+     if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
+     auth.rate(`payment-cancel:${user.id}`,30,60000);
+     return send(200,await engine.payments.cancelOrder(orderId,user.id));
+    }
+    if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
+    auth.rate(`payment-poll:${user.id}`,120,60000);
+    return send(200,await engine.payments.syncOrder(orderId,{userId:user.id,syncUpstream:url.searchParams.get('sync')!=='0'}));
+   }
    if(path.startsWith('/api/admin/')){
     if(user.role!=='admin')throw new AppError(403,'需要管理员权限');
     if(path==='/api/admin/notices'){
@@ -286,6 +349,24 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
      const allowedNow=canSwitchModel(store,targetUser);
      for(const a of store.assistants(targetUser.id)){const rt=engine.runtimes.get(a.id);if(!allowedNow&&rt?.harness){rt.harness.setModel?.(defaultModel(harnessKindFor(rt)));rt.harness.setReasoningEffort?.(defaultReasoningEffort());}engine.publish(a.id,'assistant',engine.snapshot(a.id));}
      return send(200,{ok:true,userId:targetUser.id,canSwitchModel:allowedNow});
+    }
+    if(path==='/api/admin/payments/overview'){
+     if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
+     const limit=url.searchParams.get('limit');
+     return send(200,engine.payments.adminOverview({limit:limit?Number(limit):30}));
+    }
+    if(path==='/api/admin/payments/config'){
+     if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
+     const overview=engine.payments.adminUpdateConfig(user,body);
+     for(const a of store.assistants())engine.publish(a.id,'assistant',engine.snapshot(a.id));
+     return send(200,overview);
+    }
+    const walletAdjMatch=path.match(/^\/api\/admin\/payments\/users\/([a-f0-9-]+)\/adjust$/);
+    if(walletAdjMatch){
+     if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
+     const result=engine.payments.adminAdjustWallet(user,walletAdjMatch[1],body);
+     for(const a of store.assistants(walletAdjMatch[1]))engine.publish(a.id,'assistant',engine.snapshot(a.id));
+     return send(200,result);
     }
     if(req.method!=='GET')throw new AppError(405,'管理员视图只读');
     if(path==='/api/admin/users')return send(200,{users:engine.adminUsers()});
@@ -384,7 +465,9 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
         currentModel,
         currentPricing:modelPricing(currentModel),
         usage:summarizeAssistantCredits(store.db,id),
-        plans:SUGGESTED_PLANS,
+        wallet:engine.payments.walletSummary(a.user_id),
+        plans:engine.payments.plans,
+        suggestedPlans:SUGGESTED_PLANS,
       });
     }
     if(action==='models'){

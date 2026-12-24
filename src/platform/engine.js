@@ -8,7 +8,8 @@ import { splitWechatText } from './wechat-split.js';
 import { parseCommand,submitCommand } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
 import {submitModelCommand,assistantModel,savedAssistantModel,assistantEffort,savedAssistantEffort,defaultReasoningEffort,defaultScheduleEffort,defaultScheduleModel,canAssistantSwitchModel} from './models.js';
-import {assistantCreditPreview,modelPricing,shanghaiBoundaries,summarizePlatformCredits} from './credits.js';
+import {assistantCreditPreview,calculateCredits,modelPricing,shanghaiBoundaries,summarizePlatformCredits} from './credits.js';
+import {Payments} from './payments.js';
 import {notificationPreferences,isQuiet,notificationKind,buildDigests,tickWindowReminders,windowReminderInvalid} from './notification-preferences.js';
 import {Organizer} from './organizer.js';
 import { Operations, latestActivityAt, isActiveUser } from './ops.js';
@@ -61,8 +62,9 @@ function buildMigratedHistory(messages,excludeIds,maxBytes=24576){
   return '以下是该助手切换到新执行器前的近期历史对话记录（仅作上下文衔接参考，以用户最新输入和 /workspace 记忆文件为准）：\n'+kept.join('\n')+'\n\n';
 }
 export class Engine extends EventEmitter {
-  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl,webhookOptions={}}={}){
+  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl,webhookOptions={},paymentOptions={}}={}){
     super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels,publicUrl:publicUrl||''});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);this.ops=new Operations(store,dir);this.webhooks=new Webhooks(store,dir,webhookOptions);
+    this.payments=new Payments(store,{publicUrl:this.publicUrl,...paymentOptions,onOrderCompleted:(order,wallet)=>this.notifyOrderCompleted(order,wallet)});
   }
   publish(id,type,data){this.emit('event',{assistantId:id,type,data});}
   async init(){await migrateSingleAssistant(this.store,this.dir);this.store.recover();this.schedules.settle();for(const a of this.store.assistants()){const r=await this.runtime(a);if(a.active){await r.channel.start();this.reconcile(a.id,r);this.wake(a.id);this.deliver(a.id);}}this.tickSchedules();this.scheduleTimer=setInterval(()=>this.tickSchedules(),10000);this.scheduleTimer.unref();}
@@ -70,9 +72,14 @@ export class Engine extends EventEmitter {
     if(this.closed)return;
     try{this.organizer.tick(this,now);}catch(error){for(const id of this.runtimes.keys())this.publish(id,'error',{message:`待办检查失败：${error.message}`});}
     tickWindowReminders(this,now);
+    void this.payments.reconcilePendingOrders(now).catch(()=>{});
     for(const id of this.runtimes.keys())this.deliver(id,now);
     for(const task of this.schedules.due(now)){
       if(!this.connected(task.assistant_id))continue;
+      if(task.mode!=='reminder'){
+        const a=this.store.assistant(task.assistant_id),owner=a&&this.store.user(a.user_id);
+        if(owner&&!this.payments.checkAccess(owner).allowed)continue;
+      }
       try{const result=this.schedules.enqueue(task.id,now);if(result){this.publish(result.assistantId,'message',result.message);this.wake(result.assistantId);}}
       catch(error){this.publish(task.assistant_id,'error',{message:`自动任务入队失败：${error.message}`});}
     }
@@ -155,7 +162,7 @@ export class Engine extends EventEmitter {
     r.connectionStop=stopping.finally(()=>{r.connectionStop=null;if(!this.closed&&this.connected(id))this.wake(id);});
     return r.connectionStop;
   }
-  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0,curModel=assistantModel(this.store,id,r);return {...a,model:curModel,effort:assistantEffort(this.store,id,r),defaultEffort:defaultReasoningEffort(),modelPricing:modelPricing(curModel),usageSummary:assistantCreditPreview(this.store.db,id),canSwitchModel:canAssistantSwitchModel(this.store,id),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
+  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0,curModel=assistantModel(this.store,id,r);return {...a,model:curModel,effort:assistantEffort(this.store,id,r),defaultEffort:defaultReasoningEffort(),modelPricing:modelPricing(curModel),usageSummary:assistantCreditPreview(this.store.db,id),wallet:owner?this.payments.walletSummary(owner.id):null,canSwitchModel:canAssistantSwitchModel(this.store,id),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
   list(userId){return this.store.assistants(userId).map(a=>{const s=this.snapshot(a.id);return {...s,connection:{...s.connection,qr:undefined}};});}
   adminUsers(){
     const assistants=new Map(this.store.assistants().map(a=>[a.user_id,a]));
@@ -179,8 +186,9 @@ export class Engine extends EventEmitter {
         costUsd:cu?Math.round(cu.totalCostUsd*100)/100:0,
         todayCostUsd:cu?Math.round(cu.todayCostUsd*100)/100:0,
       };
+      const wallet=this.payments.walletSummary(u.id);
       return {...u,assistantId:a?.id||null,assistantName:a?.name||null,
-        messageCount:stats.get(a?.id)?.messageCount||0,lastUsedAt,active24h,credits,
+        messageCount:stats.get(a?.id)?.messageCount||0,lastUsedAt,active24h,credits,wallet,
         running:Boolean(runtime?.active),wechat:{phase,connected,linked}};
     });
   }
@@ -231,6 +239,25 @@ export class Engine extends EventEmitter {
         if(!blocked.duplicate){this.publish(id,'message',blocked.message);this.publish(id,'message',blocked.reply);this.publish(id,'assistant',this.snapshot(id));this.deliver(id);}
         return blocked;
       }
+    }
+    const billingAccess=this.payments.checkAccess(owner);
+    if(!billingAccess.allowed){
+      if(source==='web')throw new AppError(402,'当前可用点数已用完，请通过支付宝充值后继续使用。','INSUFFICIENT_CREDITS',{balance:billingAccess.balance,billingUrl:'/billing'});
+      const link=this.payments.billingUrl(id)||'网页端「点数与充值」入口';
+      const notice=this.publicUrl
+        ?`当前可用点数已用完（余额 ${billingAccess.balance} 点），已暂停继续回复。\n请点开下方专属充值链接完成支付宝支付（30 分钟内有效），到账后即可立即恢复对话：\n${link}\n也可随时发送 /pay 获取新充值链接或 /usage 查看明细。`
+        :`当前可用点数已用完（余额 ${billingAccess.balance} 点），已暂停继续回复。\n请在${link}完成支付宝充值后继续使用（也可发送 /pay 查看充值方式）。`;
+      const sk=`${source}:${key}`;
+      const blocked=this.store.tx(()=>{
+        const existing=this.store.db.prepare('SELECT * FROM messages WHERE assistant_id=? AND source_key=?').get(id,sk);
+        if(existing)return {message:this.store.message(existing.id),duplicate:true,blocked:true};
+        const m=this.store.addMessage(id,{role:'user',kind:'chat',source,sourceKey:sk,text:text.trim(),attachments});
+        const reply=this.store.addMessage(id,{role:'system',kind:'status',source:'system',sourceKey:'billing-limit:'+sk,text:notice,state:'error'});
+        for(const d of this.textDeliveries(id,notice,`billing-limit:${reply.id}`))this.store.queueDelivery(d.id,id,d.payload);
+        return {message:m,reply,duplicate:false,blocked:true};
+      });
+      if(!blocked.duplicate){this.publish(id,'message',blocked.message);this.publish(id,'message',blocked.reply);this.publish(id,'assistant',this.snapshot(id));this.deliver(id);}
+      return blocked;
     }
     if(text.trimStart().startsWith('//'))text=text.trimStart().slice(1);
     const messageId=randomUUID();
@@ -416,7 +443,19 @@ export class Engine extends EventEmitter {
           recordScheduleBridge(this.store,id,{jobId:job.id,scheduleName,messageSeq:message.seq,text:job.reminder_text});
           this.publish(id,'message',message);this.deliver(id);continue;
         }
-        const a=this.store.assistant(id),targetHarness=r.harness.kind||a.harness,migrating=Boolean(r.harness.kind&&a.harness&&r.harness.kind!==a.harness);
+        const a=this.store.assistant(id),owner=a&&this.store.user(a.user_id);
+        const billingAccess=this.payments.checkAccess(owner);
+        if(!billingAccess.allowed){
+          const link=this.payments.billingUrl(id);
+          const msgText=link
+            ?`当前可用点数已用完（余额 ${billingAccess.balance} 点），已暂停执行。请通过支付宝充值后继续：\n${link}`
+            :`当前可用点数已用完（余额 ${billingAccess.balance} 点），已暂停执行。请前往网页端「点数与充值」完成支付宝充值后继续。`;
+          for(const j of selected)this.store.jobState(j.id,'failed','可用点数不足，已暂停执行');
+          const m=this.store.addMessage(id,{role:'system',kind:'status',text:msgText,state:'error',jobId:job.id});
+          this.publish(id,'message',m);this.enqueueText(id,m.text,`billing-blocked:${job.id}`,job.id);
+          continue;
+        }
+        const targetHarness=r.harness.kind||a.harness,migrating=Boolean(r.harness.kind&&a.harness&&r.harness.kind!==a.harness);
         const selectedMsgIds=new Set(selected.map(j=>j.message_id).filter(Boolean));
         const isScheduled=job.kind==='schedule';
         const isolatedSchedule=isScheduled&&scheduleIsolationEnabled();
@@ -496,7 +535,7 @@ export class Engine extends EventEmitter {
           this.publish(id,'message',message);sendMessage(item,event.type==='message');
         }});
         const runResult=await task;
-        if(runResult?.usage){try{this.store.recordTokenUsage(id,{jobId:job.id,harness:runResult.harness||r.harness.kind||a.harness||'agy',model:runResult.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r),...runResult.usage});}catch{}}
+        if(runResult?.usage){try{const usedHarness=runResult.harness||r.harness.kind||a.harness||'agy',usedModel=runResult.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r);const usageSeq=this.store.recordTokenUsage(id,{jobId:job.id,harness:usedHarness,model:usedModel,...runResult.usage});if(usageSeq){const spent=calculateCredits({model:usedModel,...runResult.usage});if(spent>0)this.payments.deductUsage(id,{usageSeq,credits:spent,model:usedModel,harness:usedHarness,jobId:job.id});}}catch{}}
         if(run.interrupted||!this.connected(id))throw Object.assign(new Error('微信连接已断开'),{code:'interrupted'});for(const item of run.items.values()){sendMessage(item,true);this.publish(id,'message',this.store.updateMessage(item.id,item.text,'complete'));}
         for(const j of selected)this.store.jobState(j.id,'done');
         if(isolatedSchedule){
@@ -512,7 +551,7 @@ export class Engine extends EventEmitter {
           this.maybeNudgeWechatGuest(id,a,selected);
         }
       }catch(error){
-        if(error?.usage){try{this.store.recordTokenUsage(id,{jobId:job.id,harness:error.harness||r.harness.kind||'agy',model:error.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r),...error.usage});}catch{}}
+        if(error?.usage){try{const usedHarness=error.harness||r.harness.kind||'agy',usedModel=error.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r);const usageSeq=this.store.recordTokenUsage(id,{jobId:job.id,harness:usedHarness,model:usedModel,...error.usage});if(usageSeq){const spent=calculateCredits({model:usedModel,...error.usage});if(spent>0)this.payments.deductUsage(id,{usageSeq,credits:spent,model:usedModel,harness:usedHarness,jobId:job.id});}}catch{}}
         const interrupted=run.interrupted||this.closed||error.code==='interrupted';
         for(const item of run.items.values()){sendMessage(item,true);this.publish(id,'message',this.store.updateMessage(item.id,item.text,interrupted?'interrupted':'error'));}
         const requeue=run.superseded&&!run.submitted&&!this.closed&&this.store.assistant(id)?.active;
@@ -550,6 +589,24 @@ export class Engine extends EventEmitter {
     this.publish(id,'message',message);
     this.publish(id,'assistant',this.snapshot(id));
     return {assistant:this.snapshot(id),message};
+  }
+  notifyOrderCompleted(order,wallet){
+    if(!order?.user_id)return;
+    const text=`✅ 支付宝充值已到账：${order.plan_name}（+${Number(order.credits||0).toLocaleString('zh-CN')} 点）\n当前可用余额：${Number(wallet?.balance??0).toLocaleString('zh-CN')} 点\n现在可以直接继续使用助手了。`;
+    for(const a of this.store.assistants(order.user_id)){
+      const sourceKey=`payment-completed:${order.id}`;
+      const existing=this.store.db.prepare('SELECT id FROM messages WHERE assistant_id=? AND source_key=?').get(a.id,sourceKey);
+      if(!existing){
+        const msg=this.store.tx(()=>{
+          const m=this.store.addMessage(a.id,{role:'system',kind:'notice',text,source:'payment',sourceKey});
+          for(const d of this.textDeliveries(a.id,text,`payment:${order.id}:${a.id}`))this.store.queueDelivery(d.id,a.id,{...d.payload,notice:'direct'});
+          return m;
+        });
+        this.publish(a.id,'message',msg);
+        this.deliver(a.id);
+      }
+      this.publish(a.id,'assistant',this.snapshot(a.id));
+    }
   }
   guestBindUrl(id){
     const base=(this.publicUrl||'').replace(/\/+$/,'');

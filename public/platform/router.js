@@ -1,5 +1,5 @@
 const UUID_RE = /^[a-f0-9-]+$/i;
-const WORKSPACE_DIALOGS = new Set(['schedules', 'todos', 'collections', 'files', 'history', 'notifications', 'webhooks', 'pair', 'password', 'account']);
+const WORKSPACE_DIALOGS = new Set(['schedules', 'todos', 'collections', 'files', 'history', 'notifications', 'webhooks', 'billing', 'pair', 'password', 'account']);
 const DASH_METRICS = new Set(['messages', 'dau', 'uv', 'tokens']);
 const DASH_WINDOWS = new Set(['total', '7d', 'today']);
 const ADMIN_FILTERS = new Set(['all', 'active', 'inactive', 'connected', 'disconnected', 'offline']);
@@ -13,6 +13,7 @@ const DIALOG_TITLES = {
   history: '搜索历史',
   notifications: '通知偏好',
   webhooks: '开放 Webhook',
+  billing: '点数与充值',
   pair: '连接微信',
   password: '账号设置',
   account: '账号设置',
@@ -77,6 +78,10 @@ export function parseRoute(pathname = '/', search = '') {
     if (dialogName === 'history') {
       return { view: 'workspace', dialog: 'history', q: params.get('q') || '' };
     }
+    if (dialogName === 'billing') {
+      const billingToken = params.get('billing_token') || '';
+      return billingToken ? { view: 'workspace', dialog: 'billing', billingToken } : { view: 'workspace', dialog: 'billing' };
+    }
     return { view: 'workspace', dialog: dialogName };
   }
   return { view: 'workspace', dialog: null, unknown: true };
@@ -93,6 +98,8 @@ export function buildRouteUrl(route) {
       if (route.file) params.set('file', route.file);
     } else if (dialog === 'history') {
       if (route.q) params.set('q', route.q);
+    } else if (dialog === 'billing') {
+      if (route.billingToken) params.set('billing_token', route.billingToken);
     }
     const qs = params.toString();
     return `/${dialog}${qs ? '?' + qs : ''}`;

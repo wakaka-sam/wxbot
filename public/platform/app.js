@@ -9,6 +9,7 @@ import {createFileBrowser} from './files.js';
 import {createAdminDashboard} from './dashboard.js';
 import {createAdminOps} from './ops.js';
 import {createWebhookManager} from './webhooks.js';
+import {createBillingManager} from './billing.js';
 const $=s=>document.querySelector(s);
 function newRequestId(){
  if(typeof crypto.randomUUID==='function')return crypto.randomUUID();
@@ -46,6 +47,7 @@ const adminDashboard=createAdminDashboard({container:$('#admin-dashboard-panel')
 const adminOps=createAdminOps({container:$('#admin-ops-panel'),api,toast,newRequestId,onOpenUser:openAdminUser});
 const scheduleManager=createScheduleManager({api,newRequestId});
 const webhookManager=createWebhookManager({api,toast});
+const billingManager=createBillingManager({api,toast,onPaid:()=>{if(user)void refreshList();}});
 const uploads=createUploads({getAssistant:()=>selected?.id,enabled:()=>canChat()&&!sending&&!pendingSend&&!readOnly&&mode==='workspace',onChange:()=>renderChat(),onError:message=>{$('#send-error').hidden=false;$('#send-error').textContent=message;}});
 const commandMenu=createCommandMenu({input:$('#chat-input'),menu:$('#command-menu'),toggle:$('#commands-open'),enabled:()=>Boolean((selected||!user)&&!readOnly&&mode==='workspace'&&!sending&&!pendingSend),canUseCommand:c=>c.restricted!=='model-switch'||Boolean(selected?.canSwitchModel),onChange:()=>renderChat()});
 async function withGuestAction(fn){
@@ -55,6 +57,9 @@ async function withGuestAction(fn){
 $('#history-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'history',q:''});});};
 $('#notifications-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'notifications'});});};
 $('#webhooks-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'webhooks'});});};
+$('#billing-open').onclick=()=>{setSidebar(false);if(!user){void navigate({view:'auth',tab:'login'});return;}void navigate({view:'workspace',dialog:'billing'});};
+$('#billing-limit-topup').onclick=()=>{void navigate({view:'workspace',dialog:'billing'});};
+$('#usage-open-billing').onclick=()=>{autoCloseDialogs.add($('#usage-dialog'));$('#usage-dialog').close();void navigate({view:'workspace',dialog:'billing'});};
 $('#todos-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'todos'});});};
 $('#collections-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'collections'});});};
 $('#guide-open').onclick=()=>{setSidebar(false);$('#chat-input').value='/guide';$('#chat-input').dispatchEvent(new Event('input'));$('#chat-form').requestSubmit();};
@@ -69,10 +74,11 @@ function closeAllDialogs(exceptId=null){
  if(exceptId!=='organizer-dialog')organizer.reset();
  if(exceptId!=='schedules-dialog')scheduleManager.reset();
  if(exceptId!=='webhooks-dialog')webhookManager.reset();
+ if(exceptId!=='billing-dialog')billingManager.reset();
  if(exceptId!=='files-dialog')fileBrowser.reset();
  for(const d of document.querySelectorAll('dialog[open]'))if(!exceptId||d.id!==exceptId)d.close();
 }
-function showAuth(){listVersion++;loadingList=false;markDialogsProgrammatic();workspaceTools.reset();organizer.reset();commandMenu.reset();uploads.reset();scheduleManager.reset();webhookManager.reset();fileBrowser.reset();adminDashboard.reset();adminOps.reset();setSidebar(false);stream?.close();stream=null;user=null;selected=null;mode='workspace';readOnly=false;assistants=[];adminUsers=[];adminScope=null;adminFingerprint='';modelOptions=[];modelLoadedFor=null;modelSwitching=false;resettingSession=false;$('#admin-users').replaceChildren();$('#admin-user-detail').replaceChildren();messages.clear();drafts.clear();hasMore=false;historyBusy=false;pendingSend=null;sending=false;$('#chat-input').value='';selectionVersion++;for(const d of document.querySelectorAll('dialog[open]'))d.close();$('#app-view').hidden=true;$('#auth-view').hidden=false;$('#boot').hidden=true;$('#password').value='';renderMessages();render();}
+function showAuth(){listVersion++;loadingList=false;markDialogsProgrammatic();workspaceTools.reset();organizer.reset();commandMenu.reset();uploads.reset();scheduleManager.reset();webhookManager.reset();billingManager.reset();fileBrowser.reset();adminDashboard.reset();adminOps.reset();setSidebar(false);stream?.close();stream=null;user=null;selected=null;mode='workspace';readOnly=false;assistants=[];adminUsers=[];adminScope=null;adminFingerprint='';modelOptions=[];modelLoadedFor=null;modelSwitching=false;resettingSession=false;$('#admin-users').replaceChildren();$('#admin-user-detail').replaceChildren();messages.clear();drafts.clear();hasMore=false;historyBusy=false;pendingSend=null;sending=false;$('#chat-input').value='';selectionVersion++;for(const d of document.querySelectorAll('dialog[open]'))d.close();$('#app-view').hidden=true;$('#auth-view').hidden=false;$('#boot').hidden=true;$('#password').value='';renderMessages();render();}
 function authTab(register){authMode=register?'register':'login';$('#login-tab').classList.toggle('selected',!register);$('#register-tab').classList.toggle('selected',register);const guest=user?.role==='guest',hasToken=Boolean(activeBindToken&&activeBindInfo);$('#auth-submit').textContent=register?(hasToken||guest?'绑定账号':'注册'):'登录';$('#register-tab').textContent=hasToken?'绑定微信空间':guest?'绑定新账号':'注册账号';$('#auth-note').textContent=hasToken?(register?`已识别你的微信游客空间（含 ${activeBindInfo.messageCount} 条记录）。设置用户名和密码后，将保留全部对话、文件、自动任务及微信连接。`:'你正通过微信专属绑定链接进入，切换到「绑定微信空间」即可保留原微信记录。'):guest?(register?'设置用户名和密码，保留当前对话、文件、任务及微信连接。':'登录已有账号会切回该账号的空间，不会合并游客资料；退出后可返回本浏览器的游客空间。'):'登录账号，继续使用你的助手。';$('#password').autocomplete=register?'new-password':'current-password';$('#auth-error').hidden=true;}
 $('#login-tab').onclick=()=>{authTab(false);if(!$('#auth-view').hidden)router.sync({view:'auth',tab:'login'},{replace:true,title:routeTitle({view:'auth',tab:'login'})});};
 $('#register-tab').onclick=()=>{authTab(true);if(!$('#auth-view').hidden)router.sync({view:'auth',tab:'register'},{replace:true,title:routeTitle({view:'auth',tab:'register'})});};
@@ -233,14 +239,14 @@ function render(){renderList();renderChat();}
 const canChat=()=>Boolean(selected?.active&&selected.connection?.phase==='connected'&&selected.connection?.account?.userId);
 function renderChat(){
  uploads.render();commandMenu.refresh();
- for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#todos-open','#collections-open','#guide-open'])$(s).hidden=!selected||readOnly||mode!=='workspace';
+ for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#billing-open','#todos-open','#collections-open','#guide-open'])$(s).hidden=!selected||readOnly||mode!=='workspace';
  renderAdminDetail();renderUsageCard();$('#files-open').hidden=!selected;const empty=!selected;$('#chat-empty').hidden=!empty;$('#chat-content').hidden=empty;
- if(mode==='dashboard'){$('#chat-title').textContent='数据看板';$('#chat-subtitle').textContent='仅管理员可见 · 运营与运行监控';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;updateGuestBanner(null);return;}
- if(mode==='ops'){$('#chat-title').textContent='运营平台';$('#chat-subtitle').textContent='仅管理员可见 · 微信站内信发送与投递追踪';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;updateGuestBanner(null);return;}
+ if(mode==='dashboard'){$('#chat-title').textContent='数据看板';$('#chat-subtitle').textContent='仅管理员可见 · 运营与运行监控';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;updateGuestBanner(null);return;}
+ if(mode==='ops'){$('#chat-title').textContent='运营平台';$('#chat-subtitle').textContent='仅管理员可见 · 微信站内信发送与投递追踪';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;updateGuestBanner(null);return;}
  if(!user&&mode==='workspace'){
-  for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#todos-open','#collections-open','#guide-open'])$(s).hidden=false;
+  for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#billing-open','#todos-open','#collections-open','#guide-open'])$(s).hidden=false;
   $('#files-open').hidden=false;$('#chat-empty').hidden=true;$('#chat-content').hidden=false;
-  $('#readonly-banner').hidden=true;$('#guest-limit-gate').hidden=true;$('#chat-controls').hidden=true;$('#rename-open').hidden=true;
+  $('#readonly-banner').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;$('#chat-controls').hidden=true;$('#rename-open').hidden=true;
   $('#chat-title').textContent='我的助手';$('#chat-subtitle').textContent='未连接微信';
   $('#pair-open').hidden=false;$('#pair-open').disabled=busy;$('#pair-open').textContent='连接微信';$('#pair-open').classList.remove('connected');
   $('#connection-gate').hidden=false;$('#gate-connect').disabled=busy;
@@ -253,17 +259,19 @@ function renderChat(){
   updateGuestBanner(null);
   return;
  }
- if(empty){$('#chat-title').textContent=mode==='admin'?'用户与会话':'我的助手';$('#chat-subtitle').textContent='';$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;updateGuestBanner(null);return;}
+ if(empty){$('#chat-title').textContent=mode==='admin'?'用户与会话':'我的助手';$('#chat-subtitle').textContent='';$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;updateGuestBanner(null);return;}
  const a=selected,disabled=readOnly||mode!=='workspace',connected=canChat();
  const gt=user?.role==='guest'?a.guestTurns:null,limitReached=Boolean(gt?.exceeded);
+ const billingBlocked=Boolean(a.wallet?.blocked);
  $('#chat-title').textContent=mode==='admin'?`${adminUsers.find(u=>u.id===adminScope)?.username||'用户'} · ${a.name}`:a.name;$('#chat-subtitle').textContent=phaseNames[a.connection.phase]||a.connection.phase;
  $('#readonly-banner').hidden=!disabled;$('#chat-controls').hidden=disabled;renderModelControls();$('#rename-open').hidden=disabled;$('#pair-open').hidden=disabled;$('#pair-open').disabled=busy;
  $('#pair-open').textContent=connected?'微信已连接':'连接微信';$('#pair-open').classList.toggle('connected',connected);
  $('#connection-gate').hidden=disabled||connected;$('#gate-connect').disabled=busy;
  $('#guest-limit-gate').hidden=disabled||!limitReached;
+ $('#billing-limit-gate').hidden=disabled||limitReached||!billingBlocked;
  updateGuestBanner(gt);
  const inputText=pendingSend?.text||$('#chat-input').value,isCmd=Boolean(parseCommand(inputText));
- $('#chat-input').disabled=disabled;$('#send').disabled=disabled||(limitReached&&!isCmd)||(!connected&&!isCmd)||sending||uploads.busy();$('#commands-open').disabled=disabled||sending||Boolean(pendingSend);
+ $('#chat-input').disabled=disabled;$('#send').disabled=disabled||((limitReached||billingBlocked)&&!isCmd)||(!connected&&!isCmd)||sending||uploads.busy();$('#commands-open').disabled=disabled||sending||Boolean(pendingSend);
  $('#send').textContent=sending?'…':pendingSend?'重试':'↑';
  $('#interrupt').hidden=disabled||!a.running;
  $('#chat-input').placeholder=limitReached?'游客 30 轮体验已用完，请绑定账号继续对话（仍可输入 /account）…':!connected?'可输入 /help 或 /status，连接微信后聊天…':a.running?'补充新的想法…':'给助手发消息…';
@@ -436,7 +444,7 @@ function renderMessages(){const scroll=$('#message-scroll'),follow=scroll.scroll
 async function selectAssistant(id){if(selected?.id===id)return;workspaceTools.reset();organizer.reset();const version=++selectionVersion;if(selected)drafts.set(selected.id,{text:$('#chat-input').value,pending:pendingSend});stream?.close();stream=null;selected=null;messages.clear();hasMore=false;pendingSend=null;renderMessages();renderChat();try{const data=await api(`/assistants/${id}`);if(version!==selectionVersion)return;selected=data.assistant;readOnly=data.readOnly||mode!=='workspace';const draft=drafts.get(id);$('#chat-input').value=draft?.text||'';pendingSend=draft?.pending||null;$('#send-error').hidden=true;render();const history=await api(`/assistants/${id}/messages`);if(version!==selectionVersion)return;hasMore=history.hasMore;mergeMessages(history.messages);connectStream(id,version);if(!readOnly&&mode==='workspace')void loadModels(id);}catch(error){if(version===selectionVersion)toast(error.message);}}
 function connectStream(id,version){const current=stream=new EventSource(`/api/assistants/${id}/events`);const valid=()=>stream===current&&version===selectionVersion;current.addEventListener('snapshot',e=>{if(!valid())return;const data=JSON.parse(e.data);selected=data.assistant;readOnly=data.readOnly||mode!=='workspace';mergeMessages(data.messages);renderChat();$('#connection-status').textContent='实时对话已连接';});current.addEventListener('update',e=>{if(!valid())return;const event=JSON.parse(e.data);if(event.type==='message')mergeMessages([event.data]);if(event.type==='assistant'){const wasAllowed=Boolean(selected?.canSwitchModel);selected=event.data;assistants=assistants.map(a=>a.id===id?selected:a);render();if(!wasAllowed&&selected?.canSwitchModel&&!readOnly&&mode==='workspace')void loadModels(id);}if(event.type==='webhooks'||event.type==='delivery')webhookManager.onLiveUpdate();if(event.type==='error')toast(event.data.message);if(event.type==='status')$('#chat-status').textContent=event.data.message;});current.onerror=()=>{if(valid())$('#connection-status').textContent='实时连接中断，正在重连';};}
 $('#load-history').onclick=async()=>{if(!selected||historyBusy)return;historyBusy=true;const id=selected.id;const oldest=Math.min(...[...messages.values()].map(m=>m.seq));const scroll=$('#message-scroll'),oldHeight=scroll.scrollHeight;try{const data=await api(`/assistants/${id}/messages?before=${oldest}`);if(selected?.id!==id)return;hasMore=data.hasMore;mergeMessages(data.messages);renderMessages();scroll.scrollTop+=scroll.scrollHeight-oldHeight;}catch(error){toast(error.message);}finally{historyBusy=false;}};
-$('#chat-form').onsubmit=async e=>{e.preventDefault();if(!user&&mode==='workspace'){const raw=$('#chat-input').value.trim();if(!raw||!parseCommand(raw))return;if(!(await ensureGuestSession()))return;}if(!selected||(!canChat()&&!parseCommand(pendingSend?.text||$('#chat-input').value))||sending||uploads.busy()||readOnly||mode!=='workspace')return;const id=selected.id,text=$('#chat-input').value.trim();if(!text&&!uploads.ids().length&&!pendingSend)return;pendingSend||={text,attachments:uploads.ids(),requestId:newRequestId()};const pending=pendingSend;sending=true;$('#send-error').hidden=true;renderChat();try{const data=await api(`/assistants/${id}/messages`,pending);if(selected?.id===id){mergeMessages([data.message,...(data.reply?[data.reply]:[])]);commandMenu.reset();uploads.clear(id,pending.attachments||[]);if($('#chat-input').value.trim()===pending.text)$('#chat-input').value='';pendingSend=null;if(user?.role==='guest')void refreshList();}else{uploads.clear(id,pending.attachments||[]);drafts.delete(id);}}catch(error){if(selected?.id===id){$('#send-error').hidden=false;$('#send-error').textContent=error.message;if(error.code==='GUEST_TURN_LIMIT')void refreshList();}if(selected?.id===id&&error.status&&error.status<500)pendingSend=null;}finally{if(selected?.id===id){sending=false;renderChat();}}};
+$('#chat-form').onsubmit=async e=>{e.preventDefault();if(!user&&mode==='workspace'){const raw=$('#chat-input').value.trim();if(!raw||!parseCommand(raw))return;if(!(await ensureGuestSession()))return;}if(!selected||(!canChat()&&!parseCommand(pendingSend?.text||$('#chat-input').value))||sending||uploads.busy()||readOnly||mode!=='workspace')return;const id=selected.id,text=$('#chat-input').value.trim();if(!text&&!uploads.ids().length&&!pendingSend)return;pendingSend||={text,attachments:uploads.ids(),requestId:newRequestId()};const pending=pendingSend;sending=true;$('#send-error').hidden=true;renderChat();try{const data=await api(`/assistants/${id}/messages`,pending);if(selected?.id===id){mergeMessages([data.message,...(data.reply?[data.reply]:[])]);commandMenu.reset();uploads.clear(id,pending.attachments||[]);if($('#chat-input').value.trim()===pending.text)$('#chat-input').value='';pendingSend=null;if(user?.role==='guest')void refreshList();}else{uploads.clear(id,pending.attachments||[]);drafts.delete(id);}}catch(error){if(selected?.id===id){$('#send-error').hidden=false;$('#send-error').textContent=error.message;if(error.code==='GUEST_TURN_LIMIT'||error.code==='INSUFFICIENT_CREDITS')void refreshList();}if(selected?.id===id&&error.status&&error.status<500)pendingSend=null;}finally{if(selected?.id===id){sending=false;renderChat();}}};
 $('#chat-input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('#chat-form').requestSubmit();}};
 $('#interrupt').onclick=async()=>{try{await api(`/assistants/${selected.id}/interrupt`,{});}catch(error){toast(error.message);}};
 $('#rename-open').onclick=()=>{setSidebar(false);$('#assistant-name').value=selected.name;$('#name-error').hidden=true;$('#name-dialog').showModal();};
@@ -652,7 +660,12 @@ async function applyRoute(route,{fromPopState=false}={}){
    $('#auth-view').hidden=true;$('#app-view').hidden=false;closeAllDialogs();mode='workspace';render();router.setTitle(routeTitle(route));return;
   }
   if(route.view==='workspace'&&route.dialog){
-   if(route.dialog==='password'||route.dialog==='account'){
+   if(route.dialog==='billing'&&route.billingToken){
+    $('#auth-view').hidden=true;$('#app-view').hidden=false;closeAllDialogs('billing-dialog');mode='workspace';render();
+    void billingManager.open({token:route.billingToken});
+    router.setTitle(routeTitle(route));return;
+   }
+   if(route.dialog==='password'||route.dialog==='account'||route.dialog==='billing'){
     pendingRoute=route;openAccount(false);router.sync({view:'auth',tab:'login'},{replace:true,title:routeTitle({view:'auth',tab:'login'})});return;
    }
    const ok=await ensureGuestSession();
@@ -764,9 +777,13 @@ async function applyRoute(route,{fromPopState=false}={}){
  }
 
  const dlg=route.dialog||null;
- const keepMap={schedules:'schedules-dialog',todos:'organizer-dialog',collections:'organizer-dialog',files:'files-dialog',history:'history-dialog',notifications:'notifications-dialog',webhooks:'webhooks-dialog',pair:'pair-dialog',password:'password-dialog',account:'password-dialog'};
+ const keepMap={schedules:'schedules-dialog',todos:'organizer-dialog',collections:'organizer-dialog',files:'files-dialog',history:'history-dialog',notifications:'notifications-dialog',webhooks:'webhooks-dialog',billing:'billing-dialog',pair:'pair-dialog',password:'password-dialog',account:'password-dialog'};
  closeAllDialogs(dlg?keepMap[dlg]:null);
  if(!dlg){router.setTitle(routeTitle(route,{assistantName:selected?.name}));return;}
+ if(dlg==='billing'){
+  void billingManager.open({token:route.billingToken||null});
+  router.setTitle(routeTitle(route));return;
+ }
  if(dlg==='password'||dlg==='account'){
   if(user.role==='guest'){router.sync({view:'workspace',dialog:null},{replace:true});router.setTitle(routeTitle({view:'workspace',dialog:null},{assistantName:selected?.name}));return;}
   openPasswordDialog();router.setTitle(routeTitle(route));return;
@@ -804,7 +821,7 @@ async function navigate(route,{replace=false}={}){
  await applyRoute(route,{fromPopState:false});
 }
 
-for(const [elId,expected] of [['files-dialog','files'],['schedules-dialog','schedules'],['organizer-dialog',null],['history-dialog','history'],['notifications-dialog','notifications'],['webhooks-dialog','webhooks'],['pair-dialog','pair'],['password-dialog',null]]){
+for(const [elId,expected] of [['files-dialog','files'],['schedules-dialog','schedules'],['organizer-dialog',null],['history-dialog','history'],['notifications-dialog','notifications'],['webhooks-dialog','webhooks'],['billing-dialog','billing'],['pair-dialog','pair'],['password-dialog',null]]){
  const dlg=document.getElementById(elId);
  dlg.addEventListener('close',()=>{
   if(dlg.open)return;

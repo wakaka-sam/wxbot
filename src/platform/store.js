@@ -184,9 +184,9 @@ export class PlatformStore {
     const n=v=>Math.max(0,Math.round(Number(v)||0));
     const input=n(inputTokens),output=n(outputTokens),cachedRead=n(cachedReadTokens),cachedWrite=n(cachedWriteTokens),thought=n(thoughtTokens);
     const total=n(totalTokens)||(input+output+cachedRead+cachedWrite);
-    if(!total&&!input&&!output&&!cachedRead&&!cachedWrite&&!thought)return false;
-    this.db.prepare('INSERT INTO token_usage(assistant_id,job_id,harness,model,input_tokens,output_tokens,cached_read_tokens,cached_write_tokens,thought_tokens,total_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(assistantId,jobId,String(harness||'agy'),String(model||'unknown'),input,output,cachedRead,cachedWrite,thought,total,createdAt);
-    return true;
+    if(!total&&!input&&!output&&!cachedRead&&!cachedWrite&&!thought)return 0;
+    const info=this.db.prepare('INSERT INTO token_usage(assistant_id,job_id,harness,model,input_tokens,output_tokens,cached_read_tokens,cached_write_tokens,thought_tokens,total_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(assistantId,jobId,String(harness||'agy'),String(model||'unknown'),input,output,cachedRead,cachedWrite,thought,total,createdAt);
+    return Number(info.lastInsertRowid)||0;
   }
   addFeedback({id=randomUUID(),userId,assistantId,username,role='user',source='web',content,model=null,effort=null,notifiedAdmin=0,createdAt=now()}){
     this.db.prepare('INSERT OR IGNORE INTO feedbacks(id,user_id,assistant_id,username,role,source,content,model,effort,notified_admin,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id,userId,assistantId,String(username||'unknown'),String(role||'user'),String(source||'web'),String(content||''),model,effort,notifiedAdmin?1:0,createdAt);
