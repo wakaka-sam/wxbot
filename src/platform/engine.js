@@ -192,9 +192,10 @@ export class Engine extends EventEmitter {
         costUsd:cu?Math.round(cu.totalCostUsd*100)/100:0,
         todayCostUsd:cu?Math.round(cu.todayCostUsd*100)/100:0,
       };
-      const wallet=this.payments.walletSummary(u.id);
+      const wallet=this.payments.walletSummary(u.id,nowMs);
+      const weeklyQuota=this.weeklyQuotaForUser(u,nowMs);
       return {...u,assistantId:a?.id||null,assistantName:a?.name||null,
-        messageCount:stats.get(a?.id)?.messageCount||0,lastUsedAt,active24h,credits,wallet,
+        messageCount:stats.get(a?.id)?.messageCount||0,lastUsedAt,active24h,credits,wallet,weeklyQuota,
         running:Boolean(runtime?.active),wechat:{phase,connected,linked}};
     });
   }

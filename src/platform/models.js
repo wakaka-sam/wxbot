@@ -434,7 +434,7 @@ function mdCell(value) {
   return String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|').trim();
 }
 
-export function formatModelList(models, { current, defaultModelId }) {
+export function formatModelList(models, { current, defaultModelId, canSwitch = true, isGuest = false } = {}) {
   const currentLower = String(current || '').toLowerCase();
   const defaultLower = String(defaultModelId || '').toLowerCase();
   const curPricing = modelPricing(current);
@@ -452,7 +452,12 @@ export function formatModelList(models, { current, defaultModelId }) {
     '| --- | --- | --- | --- | --- |',
     ...rows,
   ].join('\n');
-  const footer = '切换：/model 模型ID 或 /model 编号（如 /model 1）；/model default 恢复默认。\n倍率以 GPT-6 Luna 为 1x 基准（参考 OpenRouter 每 1M Token 美元单价，公测期暂不扣费），发送 /usage 查看点数用量。';
+  const switchLine = canSwitch
+    ? '切换：/model 模型ID 或 /model 编号（如 /model 1）；/model default 恢复默认。'
+    : (isGuest
+      ? '当前为游客账号，发送 /account 绑定正式账号后即可使用 /model 切换模型。'
+      : '当前账号暂未开通切换模型权限，如需切换请联系管理员。');
+  const footer = `${switchLine}\n倍率以 GPT-6 Luna 为 1x 基准（参考 OpenRouter 每 1M Token 美元单价），发送 /quota 查看本周额度与用量。`;
   return `${header}\n${table}\n${footer}`;
 }
 
@@ -466,15 +471,16 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
   return engine.lock(`model-command:${id}`, async () => {
     const store = engine.store;
     const sourceKey = `${source}:${key}`;
-    if (!canAssistantSwitchModel(store, id)) {
-      const assistant = store.assistant?.(id);
-      const owner = assistant && store.user?.(assistant.user_id);
+    const canSwitch = canAssistantSwitchModel(store, id);
+    const assistant = store.assistant?.(id);
+    const owner = assistant && store.user?.(assistant.user_id);
+    if (command.name !== 'modellist' && !canSwitch) {
       const grant = owner && store.get?.(`feature:model-switch:${owner.id}`);
       const explicitlyDenied = grant === false || (grant && typeof grant === 'object' && grant.enabled === false);
       if (modelSwitchPolicy() === 'registered' && owner?.role === 'guest' && !explicitlyDenied && !attachments.length) {
         const what = command.name === 'effort' ? '思考强度' : '模型';
         return submitCommand(engine, id, text, source, key, command, attachments, {
-          text: `游客账号暂不支持切换${what}。\n发送 /account 获取专属绑定链接，或在网页端绑定正式账号后，即可免费使用 /modellist、/model 和 /effort 自由切换模型与思考强度（保留原有对话、文件与微信连接）。`,
+          text: `游客账号暂不支持切换${what}。\n发送 /account 获取专属绑定链接，或在网页端绑定正式账号后，即可免费使用 /model 和 /effort 自由切换模型与思考强度（保留原有对话、文件与微信连接）。`,
         });
       }
       return submitCommand(engine, id, text, source, key, command, attachments);
@@ -527,7 +533,7 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
           throw new AppError(400, '用法：/modellist 或 /modellist refresh');
         }
         const models = await listHarnessModels(engine, id, { forceRefresh: Boolean(arg) });
-        outcome = { text: formatModelList(models, { current, defaultModelId: def }) };
+        outcome = { text: formatModelList(models, { current, defaultModelId: def, canSwitch, isGuest: owner?.role === 'guest' }) };
       } else {
         const arg = command.args.trim();
         if (!arg) {

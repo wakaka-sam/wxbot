@@ -156,7 +156,7 @@ test('/usage、/status、GET /usage 与管理员看板仅统计 2026-12-17 起 C
     assert.equal(aliceTop.creditsTotal, 447);
     assert.equal(aliceTop.creditsToday, 447);
 
-    // Admin user directory (/api/admin/users) reports per-user credits
+    // Admin user directory (/api/admin/users) reports per-user credits & weeklyQuota
     const adminUsersRes = await admin.request('/api/admin/users');
     assert.equal(adminUsersRes.status, 200);
     const aliceDir = adminUsersRes.data.users.find(u => u.username === 'alice');
@@ -164,6 +164,9 @@ test('/usage、/status、GET /usage 与管理员看板仅统计 2026-12-17 起 C
     assert.equal(aliceDir.credits.last7d, 447);
     assert.equal(aliceDir.credits.total, 447);
     assert.equal(aliceDir.credits.costUsd, 0.45);
+    assert.equal(aliceDir.weeklyQuota.used, 447);
+    assert.equal(aliceDir.weeklyQuota.limit, 20000);
+    assert.equal(aliceDir.weeklyQuota.member, false);
   } finally {
     await f.close();
   }

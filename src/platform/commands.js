@@ -168,18 +168,21 @@ function perform(engine,id,command,requestId,now,source){
    return {text:`游客账号暂不支持直接开通月卡，请先绑定正式账号以防权益丢失：\n${bindUrl}\n\n可选月卡套餐：\n${planLines}`};
   }
   const link=engine.payments.billingUrl(id);
-  const memberLine=w.exempt?'管理员 / 白名单（永久免月卡）':w.active?`已开通 · 剩余 ${w.remainingDays} 天（到期：${w.planExpiresLabel}）`:w.expired?`已到期（原到期：${w.planExpiresLabel}）`:'尚未开通';
-  const modeNote=w.enforced?(w.exempt?'免月卡白名单':'月卡制已启用，到期后需续费继续'):'当前公测免费期（可提前兑换月卡，有效期正常累计）';
+  const memberLine=w.exempt?'管理员 / 白名单（永久免限）':w.active?`月卡有效 · 剩余 ${w.remainingDays} 天（到期：${w.planExpiresLabel}）`:w.expired?`已到期（原到期：${w.planExpiresLabel}）`:'免费用户';
   const baseLimit=resolveWeeklyCreditLimit(),memberLimit=resolveMemberWeeklyCreditLimit();
   const multiplier=baseLimit>0&&memberLimit>baseLimit?Math.round((memberLimit/baseLimit)*10)/10:null;
-  const quotaBenefit=baseLimit>0&&memberLimit>baseLimit?`\n月卡权益：每周额度为普通用户的 ${multiplier} 倍（${formatCredits(memberLimit)}/周，普通用户 ${formatCredits(baseLimit)}/周）；目前仅支持闲鱼购买月卡，暂不支持季卡和年卡`:'\n说明：目前仅支持闲鱼购买月卡，暂不支持季卡和年卡';
+  const quotaLine=w.enforced
+   ?(w.exempt?'管理员 / 白名单不限额':'月卡制已启用，到期后需续费继续')
+   :(baseLimit>0&&memberLimit>baseLimit
+    ?`免费用户 ${formatCredits(baseLimit)}/周，月卡会员 ${formatCredits(memberLimit)}/周（${multiplier} 倍额度）；目前仅支持闲鱼购买月卡，暂不支持季卡和年卡`
+    :'目前仅支持闲鱼购买月卡，暂不支持季卡和年卡');
   const extra=[];
   if(xy.enabled){
    extra.push(`闲鱼自助购码：${xy.copyText||xy.storeUrl||xy.hint}`);
   }
   extra.push('已有兑换码直接发送：/redeem 兑换码');
   if(link)extra.push(`网页开通与兑换入口（30 分钟内有效）：\n${link}`);
-  return {text:`月卡会员与续费\n当前状态：${memberLine}\n计费状态：${modeNote}${quotaBenefit}\n\n可选套餐：\n${planLines}\n\n${extra.join('\n')}`};
+  return {text:`月卡会员与续费\n当前状态：${memberLine}\n额度策略：${quotaLine}\n\n可选套餐：\n${planLines}\n\n${extra.join('\n')}`};
  }
  if(name==='usage'){
   const u=engine.store.user(a.user_id),curModel=assistantModel(engine.store,id,runtime);

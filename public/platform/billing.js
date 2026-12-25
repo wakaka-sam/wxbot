@@ -137,7 +137,9 @@ export function createBillingManager({ api, toast, onPaid }) {
       }
     }
     if (modeBadge) {
-      modeBadge.textContent = w.enforced ? (w.exempt ? '白名单免月卡' : '月卡制已启用') : '公测免费期';
+      modeBadge.textContent = w.enforced
+        ? (w.exempt ? '白名单免月卡' : '月卡制已启用')
+        : (w.exempt ? '白名单不限额' : (w.active ? '月卡会员 · 20万/周' : '免费用户 · 2万/周'));
       modeBadge.classList.toggle('is-enforced', Boolean(w.enforced && !w.exempt));
     }
     if (accountHint) {
@@ -621,7 +623,7 @@ export function createBillingManager({ api, toast, onPaid }) {
       adminData = await api('/admin/payments/config', { billingMode: mode });
       renderAdminPanel();
       await refresh({ keepActive: true });
-      toast(mode === 'enforced' ? '已开启余额拦截计费模式' : '已切回公测免费期');
+      toast(mode === 'enforced' ? '已开启月卡到期拦截模式' : '已切换为分级额度模式（免费 2 万/周 · 月卡 20 万/周）');
     } catch (error) {
       setError(error.message || '切换计费模式失败');
     }

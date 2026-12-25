@@ -391,6 +391,11 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
           const info = el('span', 'ops-user-info');
           const nameLine = el('span', 'ops-user-name-line');
           nameLine.append(el('strong', '', u.username));
+          if (u.wallet?.active) {
+            const mb = el('small', 'member-badge', '月卡');
+            mb.title = u.wallet.planExpiresLabel ? `月卡有效，剩余 ${u.wallet.remainingDays} 天（到期：${u.wallet.planExpiresLabel}）` : `月卡有效，剩余 ${u.wallet.remainingDays} 天`;
+            nameLine.append(mb);
+          }
           if (u.role === 'admin') nameLine.append(el('small', 'dash-pill role', '管理员'));
           if (u.role === 'guest') nameLine.append(el('small', 'dash-pill harness-codex', '游客'));
           info.append(nameLine);

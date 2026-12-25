@@ -6,7 +6,7 @@ export const COMMANDS=[
  {name:'stop',summary:'停止当前回复并取消排队消息',usage:'/stop',example:'/stop'},
  {name:'usage',displayName:'quota',summary:'查看每周额度与点数用量',usage:'/quota 或 /usage',example:'/quota'},
  {name:'model',summary:'查看或切换当前对话模型',usage:'/model；/model <模型ID或编号>；/model default',example:'/model default',restricted:'model-switch'},
- {name:'modellist',summary:'查看可选模型与点数倍率',usage:'/modellist [refresh]',example:'/modellist',restricted:'model-switch'},
+ {name:'modellist',summary:'查看可选模型与点数倍率',usage:'/modellist [refresh]',example:'/modellist'},
  {name:'effort',summary:'切换思考强度（低/中/高/极高）',usage:'/effort；/effort <low|medium|high|xhigh|default>',example:'/effort low',restricted:'model-switch'},
  {name:'pay',summary:'查看月卡状态与闲鱼购码入口',usage:'/pay',example:'/pay'},
  {name:'redeem',summary:'输入月卡兑换码开通或续期',usage:'/redeem <兑换码>',example:'/redeem WX-A3K9-M7Q2-8N4P'},
