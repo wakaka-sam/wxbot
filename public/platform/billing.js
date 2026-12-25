@@ -13,6 +13,8 @@ export function createBillingManager({ api, toast, onPaid }) {
   const xianyuCard = $('#billing-xianyu-card');
   const plansBox = $('#billing-plans');
   const checkoutBox = $('#billing-checkout');
+  const ordersSection = $('#billing-orders-section');
+  const ordersTitle = $('#billing-orders-title');
   const ordersBox = $('#billing-orders');
   const ordersEmpty = $('#billing-orders-empty');
   const refreshBtn = $('#billing-refresh');
@@ -20,8 +22,8 @@ export function createBillingManager({ api, toast, onPaid }) {
 
   // Admin panel controls
   const adminPanel = $('#billing-admin-panel');
+  const modeSummary = $('#billing-mode-summary');
   const modeBetaBtn = $('#billing-mode-beta');
-  const modeEnforcedBtn = $('#billing-mode-enforced');
   const xyForm = $('#billing-xianyu-form');
   const xyUrlInput = $('#billing-xy-url');
   const xyCopyInput = $('#billing-xy-copy');
@@ -373,7 +375,36 @@ export function createBillingManager({ api, toast, onPaid }) {
 
   function renderOrders() {
     if (!ordersBox || !ordersEmpty) return;
+    const configured = Boolean(overview?.wallet?.alipayConfigured);
     const orders = overview?.orders || [];
+    const ledger = (overview?.ledger || []).filter(item => Number(item.delta || 0) !== 0);
+    if (!configured && !orders.length) {
+      if (ordersSection) ordersSection.hidden = !ledger.length;
+      if (ordersTitle) ordersTitle.textContent = '兑换与续期记录';
+      ordersEmpty.hidden = true;
+      ordersBox.replaceChildren(...ledger.map(item => {
+        const row = document.createElement('div');
+        row.className = 'billing-order-row';
+        const left = document.createElement('div');
+        const strong = document.createElement('strong');
+        const sign = Number(item.delta) > 0 ? '+' : '';
+        strong.textContent = `${item.kind === 'redeem' ? '月卡兑换' : item.kind === 'admin_adjust' ? '管理员调整' : '有效期变动'} · ${sign}${fmtNum(item.delta)} 天`;
+        const meta = document.createElement('small');
+        meta.textContent = `${fmtTime(item.created_at || item.createdAt)}${item.note ? ` · ${item.note}` : ''}`;
+        left.append(strong, meta);
+        const right = document.createElement('div');
+        right.className = 'billing-order-right';
+        const st = document.createElement('span');
+        st.className = 'billing-order-status is-completed';
+        st.textContent = '已生效';
+        right.append(st);
+        row.append(left, right);
+        return row;
+      }));
+      return;
+    }
+    if (ordersSection) ordersSection.hidden = false;
+    if (ordersTitle) ordersTitle.textContent = '最近订单';
     ordersEmpty.hidden = orders.length > 0;
     ordersBox.replaceChildren(...orders.map(o => {
       const row = document.createElement('div');
@@ -410,8 +441,12 @@ export function createBillingManager({ api, toast, onPaid }) {
     if (!isAdmin || !adminData) return;
 
     const enforced = adminData.billingMode === 'enforced';
-    if (modeBetaBtn) modeBetaBtn.classList.toggle('primary', !enforced);
-    if (modeEnforcedBtn) modeEnforcedBtn.classList.toggle('primary', enforced);
+    if (modeSummary) {
+      modeSummary.textContent = enforced
+        ? '月卡强拦截已开启（非月卡用户不可对话）'
+        : '免费用户 20,000 点/周 · 月卡会员 200,000 点/周';
+    }
+    if (modeBetaBtn) modeBetaBtn.hidden = !enforced;
 
     if (xyUrlInput && document.activeElement !== xyUrlInput) xyUrlInput.value = adminData.xianyu?.storeUrl || '';
     if (xyCopyInput && document.activeElement !== xyCopyInput) xyCopyInput.value = adminData.xianyu?.copyText || '';
@@ -686,7 +721,6 @@ export function createBillingManager({ api, toast, onPaid }) {
 
   if (redeemForm) redeemForm.onsubmit = e => void submitRedeem(e);
   if (modeBetaBtn) modeBetaBtn.onclick = () => void switchBillingMode('beta_free');
-  if (modeEnforcedBtn) modeEnforcedBtn.onclick = () => void switchBillingMode('enforced');
   if (xyForm) xyForm.onsubmit = e => void saveXianyuConfig(e);
   if (batchForm) batchForm.onsubmit = e => void generateBatch(e);
   if (copyCodesBtn) copyCodesBtn.onclick = async () => {

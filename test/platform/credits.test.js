@@ -135,7 +135,7 @@ test('/usage、/status、GET /usage 与管理员看板仅统计 2026-12-17 起 C
     assert.match((await post(alice, aid, '/quota')).data.reply.text, /\| 今日（\d{4}-\d{2}-\d{2}） \| 447 点 \| 2 轮 \|/);
 
     // /status summary
-    assert.match((await post(alice, aid, '/status')).data.reply.text, /\| 点数用量 \| 今日 447 点 · 本月 447 点（\/usage 查看明细） \|/);
+    assert.match((await post(alice, aid, '/status')).data.reply.text, /\| 点数用量 \| 今日 447 点 · 本月 447 点（\/quota 查看明细） \|/);
 
     // Admin dashboard credits exclude agy and pre-cutoff codex
     const dashRes = await admin.request('/api/admin/dashboard');
@@ -281,6 +281,7 @@ test('每周额度上限（默认 20,000 点）：/quota 查询、跨周边界�
       const resetQuota = await post(alice, aid, '/quota');
       assert.equal(resetQuota.status, 202);
       assert.match(resetQuota.data.reply.text, /每周额度：已用 0 点 \/ 20,000 点（剩余 20,000 点 · 0%，\d{2}-\d{2} \d{2}:\d{2} 起计，/);
+      assert.match(resetQuota.data.reply.text, /\| 本周（\d{2}-\d{2} \d{2}:\d{2} 起） \| 0 点 \| 0 轮 \|/);
       const unblockedChat = await post(alice, aid, '清零后恢复对话');
       assert.equal(unblockedChat.status, 202);
       await until(() => f.fake.runs.length === 3);

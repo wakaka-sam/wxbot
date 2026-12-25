@@ -358,6 +358,7 @@ export function buildWeeklyQuotaSummary(user, { used = 0, turns = 0, limit, exem
     exempt: isExempt,
     member: isMember,
     limit: resolvedLimit,
+    memberLimit: resolveMemberWeeklyCreditLimit(),
     used,
     turns,
     remaining,
@@ -411,9 +412,12 @@ export function summarizeUserWeeklyQuota(db, user, { now = Date.now(), limit, ex
   return buildWeeklyQuotaSummary(user, { used, turns, limit, exempt, member, window });
 }
 
-export function assistantCreditPreview(db, assistantId, { now = Date.now(), overrides, since, harness } = {}) {
+export function assistantCreditPreview(db, assistantId, { now = Date.now(), overrides, since, harness, quotaSince } = {}) {
   const { todayKey, monthKey, todayStart, monthStart, weekStart, weekRangeLabel, weekResetLabel } = shanghaiBoundaries(now);
   const scope = resolveCreditsScope({ since, harness });
+  const weeklySince = resolveWeeklyQuotaSince(quotaSince);
+  const weekEffectiveStart = weeklySince && weeklySince.sinceIso > weekStart ? weeklySince.sinceIso : weekStart;
+  const weekEffectiveSinceLabel = weeklySince && weeklySince.sinceIso > weekStart ? weeklySince.sinceLabel : null;
   const earliestWindow = weekStart < monthStart ? weekStart : monthStart;
   const floorStart = scope.sinceIso && scope.sinceIso > earliestWindow ? scope.sinceIso : earliestWindow;
   const rows = db.prepare(
@@ -427,7 +431,7 @@ export function assistantCreditPreview(db, assistantId, { now = Date.now(), over
       monthCredits += c;
       monthTurns += 1;
     }
-    if (row.created_at >= weekStart) {
+    if (row.created_at >= weekEffectiveStart) {
       weekCredits += c;
       weekTurns += 1;
     }
@@ -443,6 +447,7 @@ export function assistantCreditPreview(db, assistantId, { now = Date.now(), over
     todayKey,
     monthKey,
     weekRangeLabel,
+    weekEffectiveSinceLabel,
     weekResetLabel,
     todayCredits,
     weekCredits,
@@ -453,9 +458,12 @@ export function assistantCreditPreview(db, assistantId, { now = Date.now(), over
   };
 }
 
-export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), overrides, since, harness } = {}) {
+export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), overrides, since, harness, quotaSince } = {}) {
   const { todayKey, monthKey, todayStart, monthStart, weekStart, weekRangeLabel, weekResetLabel } = shanghaiBoundaries(now);
   const scope = resolveCreditsScope({ since, harness });
+  const weeklySince = resolveWeeklyQuotaSince(quotaSince);
+  const weekEffectiveStart = weeklySince && weeklySince.sinceIso > weekStart ? weeklySince.sinceIso : weekStart;
+  const weekEffectiveSinceLabel = weeklySince && weeklySince.sinceIso > weekStart ? weeklySince.sinceLabel : null;
   const rows = scope.sinceIso
     ? db.prepare(
       'SELECT harness, model, input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, total_tokens, created_at FROM token_usage WHERE assistant_id=? AND created_at>=?'
@@ -475,7 +483,7 @@ export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), o
     const costUsd = calculateCostUsd(row, { overrides });
     const credits = costUsd > 0 ? Math.max(1, Math.round(costUsd * CREDITS_PER_USD)) : 0;
     addToBucket(total, row, credits, costUsd);
-    if (row.created_at >= weekStart) {
+    if (row.created_at >= weekEffectiveStart) {
       addToBucket(week, row, credits, costUsd);
     }
     if (row.created_at >= monthStart) {
@@ -517,6 +525,7 @@ export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), o
     todayKey,
     monthKey,
     weekRangeLabel,
+    weekEffectiveSinceLabel,
     weekResetLabel,
     today,
     week,
@@ -627,7 +636,7 @@ export function formatUsageCommandText(summary, { currentModel, isGuest = false,
     '| 周期 | 已用点数 | 对话轮数 |',
     '| --- | --- | --- |',
     `| 今日（${mdCell(summary.todayKey)}） | ${mdCell(formatCredits(summary.today.credits))} | ${summary.today.turns} 轮 |`,
-    ...(summary.week ? [`| 本周（${mdCell(summary.weekRangeLabel)}） | ${mdCell(formatCredits(summary.week.credits))} | ${summary.week.turns} 轮 |`] : []),
+    ...(summary.week ? [`| 本周（${mdCell(summary.weekEffectiveSinceLabel ? `${summary.weekEffectiveSinceLabel} 起` : summary.weekRangeLabel)}） | ${mdCell(formatCredits(summary.week.credits))} | ${summary.week.turns} 轮 |`] : []),
     `| 本月（${mdCell(summary.monthKey)}） | ${mdCell(formatCredits(summary.month.credits))} | ${summary.month.turns} 轮 |`,
     `| 累计 | ${mdCell(formatCredits(summary.total.credits))} | ${summary.total.turns} 轮 |`,
   );

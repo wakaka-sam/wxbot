@@ -542,7 +542,7 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
           const label = info ? formatModelLabel(info) : current;
           const pricing = modelPricing(current);
           outcome = {
-            text: `当前模型：${label} [${pricing.tierLabel}·${pricing.rateLabel}]${isCustom ? `（自定义，默认：${def}）` : '（默认）'}\n用法：/model <模型ID或编号> 切换模型；/model default 恢复默认；/modellist 查看全部可选模型与倍率；/usage 查看点数用量。`,
+            text: `当前模型：${label} [${pricing.tierLabel}·${pricing.rateLabel}]${isCustom ? `（自定义，默认：${def}）` : '（默认）'}\n用法：/model <模型ID或编号> 切换模型；/model default 恢复默认；/modellist 查看全部可选模型与倍率；/quota 查看每周额度与用量。`,
           };
         } else if (/^(default|reset|默认)$/i.test(arg)) {
           const alreadyDefault = !isCustom && current.toLowerCase() === def.toLowerCase();

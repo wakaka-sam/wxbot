@@ -108,7 +108,6 @@ $('#quota-limit-view').onclick=()=>{void openUsageDialog();};
 $('#usage-open-billing').onclick=()=>{autoCloseDialogs.add($('#usage-dialog'));$('#usage-dialog').close();void navigate({view:'workspace',dialog:'billing'});};
 $('#todos-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'todos'});});};
 $('#collections-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'collections'});});};
-$('#guide-open').onclick=()=>{setSidebar(false);$('#chat-input').value='/guide';$('#chat-input').dispatchEvent(new Event('input'));$('#chat-form').requestSubmit();};
 $('#schedules-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'schedules'});});};
 $('#files-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(!selected)return;return navigate(mode==='admin'&&adminScope?{view:'admin',userId:adminScope,dialog:'files',memory:false,filePath:'',file:''}:{view:'workspace',dialog:'files',memory:false,filePath:'',file:''});});};
 function markDialogsProgrammatic(exceptId=null){
@@ -357,12 +356,12 @@ function render(){renderList();renderChat();}
 const canChat=()=>Boolean(selected?.active&&selected.connection?.phase==='connected'&&selected.connection?.account?.userId);
 function renderChat(){
  uploads.render();commandMenu.refresh();
- for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#billing-open','#todos-open','#collections-open','#guide-open'])$(s).hidden=!selected||readOnly||mode!=='workspace';
+ for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#billing-open','#todos-open','#collections-open'])$(s).hidden=!selected||readOnly||mode!=='workspace';
  renderAdminDetail();renderUsageCard();$('#files-open').hidden=!selected;const empty=!selected;$('#chat-empty').hidden=!empty;$('#chat-content').hidden=empty;
  if(mode==='dashboard'){$('#chat-title').textContent='数据看板';$('#chat-subtitle').textContent='仅管理员可见 · 运营与运行监控';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;$('#quota-limit-gate').hidden=true;updateGuestBanner(null);return;}
  if(mode==='ops'){$('#chat-title').textContent='运营平台';$('#chat-subtitle').textContent='仅管理员可见 · 微信站内信发送与投递追踪';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;$('#quota-limit-gate').hidden=true;updateGuestBanner(null);return;}
  if(!user&&mode==='workspace'){
-  for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#billing-open','#todos-open','#collections-open','#guide-open'])$(s).hidden=false;
+  for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#billing-open','#todos-open','#collections-open'])$(s).hidden=false;
   $('#files-open').hidden=false;$('#chat-empty').hidden=true;$('#chat-content').hidden=false;
   $('#readonly-banner').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;$('#quota-limit-gate').hidden=true;$('#chat-controls').hidden=true;$('#rename-open').hidden=true;
   $('#chat-title').textContent='我的助手';$('#chat-subtitle').textContent='未连接微信';
@@ -389,7 +388,7 @@ function renderChat(){
  $('#guest-limit-gate').hidden=disabled||!limitReached;
  $('#billing-limit-gate').hidden=disabled||limitReached||!billingBlocked;
  $('#quota-limit-gate').hidden=disabled||limitReached||billingBlocked||!quotaBlocked;
- if(quotaBlocked&&$('#quota-limit-detail'))$('#quota-limit-detail').textContent=`本周已用 ${Number(wq.used||0).toLocaleString('zh-CN')} / ${Number(wq.limit||0).toLocaleString('zh-CN')} 点，将于 ${wq.weekResetLabel}（北京时间）自动重置；${wq.member?'':'开通月卡可提升至 200,000 点/周；'}仍可发送 /quota 查看明细。`;
+ if(quotaBlocked&&$('#quota-limit-detail')){const upStr=!wq.member&&Number(wq.memberLimit||0)>Number(wq.limit||0)?`开通月卡可提升至 ${Number(wq.memberLimit).toLocaleString('zh-CN')} 点/周；`:'';$('#quota-limit-detail').textContent=`本周已用 ${Number(wq.used||0).toLocaleString('zh-CN')} / ${Number(wq.limit||0).toLocaleString('zh-CN')} 点，将于 ${wq.weekResetLabel}（北京时间）自动重置；${upStr}仍可发送 /quota 查看明细。`;}
  updateGuestBanner(gt);
  const inputText=pendingSend?.text||$('#chat-input').value,isCmd=Boolean(parseCommand(inputText));
  $('#chat-input').disabled=disabled;$('#send').disabled=disabled||((limitReached||billingBlocked||quotaBlocked)&&!isCmd)||(!connected&&!isCmd)||sending||uploads.busy();$('#commands-open').disabled=disabled||sending||Boolean(pendingSend);
@@ -430,7 +429,13 @@ function renderModelControls(){
  if(cur)sel.value=cur;
  sel.disabled=modelSwitching||!items.length;
  if(effSel){
-  const curEffort=selected.effort||selected.defaultEffort||'high';
+  const defEffort=selected.defaultEffort||'high';
+  const curEffort=selected.effort||defEffort;
+  const effortLabels={low:'低',medium:'中',high:'高',xhigh:'极高'};
+  for(const opt of effSel.options){
+   const base=effortLabels[opt.value]||opt.value;
+   opt.textContent=opt.value===defEffort?`${base}（默认）`:base;
+  }
   effSel.value=curEffort;
   effSel.disabled=effortSwitching;
  }
@@ -439,13 +444,32 @@ function renderUsageCard(){
  const card=$('#usage-card');
  if(!card)return;
  if(!selected||readOnly||mode!=='workspace'){card.hidden=true;return;}
- const u=selected.usageSummary,p=selected.modelPricing,wq=selected.weeklyQuota;
+ const u=selected.usageSummary,p=selected.modelPricing,wq=selected.weeklyQuota,wallet=selected.wallet;
  card.hidden=false;
- $('#usage-today').textContent=Number(u?.todayCredits||0).toLocaleString('zh-CN');
- $('#usage-month').textContent=Number(u?.monthCredits||0).toLocaleString('zh-CN');
+ card.classList.toggle('is-exceeded',Boolean(wq?.exceeded));
+ const mb=$('#usage-member-badge');
+ if(mb){
+  const active=Boolean(wallet?.active);
+  mb.hidden=!active;
+  if(active)mb.textContent=wallet.remainingDays>0?`月卡 · 剩${wallet.remainingDays}天`:'月卡';
+ }
+ const weekUsed=wq?.used??u?.weekCredits??0;
+ if($('#usage-week'))$('#usage-week').textContent=Number(weekUsed||0).toLocaleString('zh-CN');
+ const limitWrap=$('#usage-limit-wrap');
+ if(limitWrap){
+  if(wq?.enabled&&!wq.exempt){
+   limitWrap.hidden=false;
+   limitWrap.innerHTML=`上限 <strong id="usage-limit">${Number(wq.limit||0).toLocaleString('zh-CN')}</strong> 点`;
+  }else if(wq?.exempt){
+   limitWrap.hidden=false;
+   limitWrap.innerHTML='<strong>不限额</strong>';
+  }else{
+   limitWrap.hidden=true;
+  }
+ }
  const rate=p?`${p.tierLabel} ${p.rateLabel}`:'1x';
- const quotaHint=wq?.enabled?(wq.exempt?`本周 ${Number(wq.used||0).toLocaleString('zh-CN')} 点（不限额）`:`本周 ${Number(wq.used||0).toLocaleString('zh-CN')}/${Number(wq.limit||0).toLocaleString('zh-CN')} 点`):`当前模型 ${rate}`;
- $('#usage-rate').textContent=`${quotaHint} · 点击查看明细`;
+ const sub=wq?.enabled?(wq.exempt?`当前模型 ${rate}`:wq.exceeded?`已达上限 · ${wq.weekResetLabel} 重置`:`剩 ${Number(wq.remaining||0).toLocaleString('zh-CN')} 点 · ${rate}`):`当前模型 ${rate}`;
+ $('#usage-rate').textContent=`${sub} · 点击查看明细`;
 }
 async function openUsageDialog(){
  if(!selected)return;
@@ -460,9 +484,10 @@ async function openUsageDialog(){
   modelLine.textContent=`当前模型：${data.currentModel||'默认'}${cp?` [${cp.tierLabel}·${cp.rateLabel}${cp.priceLabel?` · ${cp.priceLabel}`:''}]`:''}`;
   const makeKpi=(label,val,sub)=>{const box=document.createElement('div');box.className='usage-kpi';const l=document.createElement('span');l.textContent=label;const s=document.createElement('strong');s.textContent=`${Number(val||0).toLocaleString('zh-CN')} 点`;const m=document.createElement('small');m.textContent=sub;box.append(l,s,m);return box;};
   const weekSub=wq?.enabled?(wq.exempt?`${u.week?.turns||0} 轮 · 不限额`:`上限 ${Number(wq.limit).toLocaleString('zh-CN')} · 剩 ${Number(wq.remaining).toLocaleString('zh-CN')}`):`${u.week?.turns||0} 轮`;
+  const weekLabel=u.weekEffectiveSinceLabel?`本周（${u.weekEffectiveSinceLabel} 起）`:`本周（${u.weekRangeLabel||'本周'}）`;
   kpis.replaceChildren(
+   makeKpi(weekLabel,wq?.used??u.week?.credits??0,weekSub),
    makeKpi('今日已用',u.today.credits,`${u.today.turns} 轮`),
-   makeKpi(`本周（${u.weekRangeLabel||'本周'}）`,wq?.used??u.week?.credits??0,weekSub),
    makeKpi(`本月（${u.monthKey}）`,u.month.credits,`${u.month.turns} 轮`),
    makeKpi('累计已用',u.total.credits,`${u.total.turns} 轮`)
   );
@@ -479,7 +504,8 @@ async function openUsageDialog(){
     row.append(left,right);return row;
    }));
   }
-  note.textContent=wq?.enabled?(wq.exempt?`管理员/白名单免周限额；每周一 00:00（北京时间）刷新统计。`:`${wq.member?'月卡专享每周额度上限':'每周额度上限'} ${Number(wq.limit).toLocaleString('zh-CN')} 点，将于 ${wq.weekResetLabel}（北京时间）自动重置；${wq.member?'':'开通月卡可提升至 200,000 点/周；'}发送 /quota 可随时查询。`):'发送 /modellist 查看全部模型倍率。';
+  const upNote=!wq?.member&&Number(wq?.memberLimit||0)>Number(wq?.limit||0)?`开通月卡可提升至 ${Number(wq.memberLimit).toLocaleString('zh-CN')} 点/周；`:'';
+  note.textContent=wq?.enabled?(wq.exempt?`管理员/白名单免周限额；每周一 00:00（北京时间）刷新统计。`:`${wq.member?'月卡专享每周额度上限':'每周额度上限'} ${Number(wq.limit).toLocaleString('zh-CN')} 点，将于 ${wq.weekResetLabel}（北京时间）自动重置；${upNote}发送 /quota 可随时查询。`):'发送 /modellist 查看全部模型倍率。';
  }catch(error){
   modelLine.textContent=error.message||'读取点数明细失败';
  }
