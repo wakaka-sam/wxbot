@@ -40,7 +40,7 @@ export class PlatformStore {
       const existing=new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map(c=>c.name));
       for(const [column,type] of Object.entries(columns))if(!existing.has(column))this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
     }
-    this.db.exec("CREATE INDEX IF NOT EXISTS outbox_job ON outbox(job_id); CREATE UNIQUE INDEX IF NOT EXISTS jobs_manual_request ON jobs(assistant_id,request_id); CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users(lower(email)) WHERE email IS NOT NULL AND email != '';");
+    this.db.exec("CREATE INDEX IF NOT EXISTS outbox_job ON outbox(job_id); CREATE INDEX IF NOT EXISTS outbox_assistant_state ON outbox(assistant_id,state,seq); CREATE INDEX IF NOT EXISTS messages_created_role ON messages(created_at,role,assistant_id); CREATE UNIQUE INDEX IF NOT EXISTS jobs_manual_request ON jobs(assistant_id,request_id); CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users(lower(email)) WHERE email IS NOT NULL AND email != '';");
   }
   tx(fn) {
     const depth=this.transactionDepth||0,savepoint=`nested_${depth}`;this.db.exec(depth?`SAVEPOINT ${savepoint}`:'BEGIN IMMEDIATE');this.transactionDepth=depth+1;
@@ -165,6 +165,7 @@ export class PlatformStore {
   thread(id,threadId){this.db.prepare('UPDATE assistants SET thread_id=?,updated_at=? WHERE id=?').run(threadId,now(),id);}
   setHarness(id,harness,threadId){this.db.prepare('UPDATE assistants SET harness=?,thread_id=?,updated_at=? WHERE id=?').run(harness,threadId,now(),id);}
   messages(id,{before=Number.MAX_SAFE_INTEGER,limit=100}={}){return this.db.prepare('SELECT * FROM messages WHERE assistant_id=? AND seq<? ORDER BY seq DESC LIMIT ?').all(id,before,limit).reverse().map(decodeMessage);}
+  messagesAfter(id,{after=0,limit=200}={}){return this.db.prepare('SELECT * FROM messages WHERE assistant_id=? AND seq>? ORDER BY seq ASC LIMIT ?').all(id,after,limit).map(decodeMessage);}
   lastWechatMessageSeq(id){return this.db.prepare("SELECT COALESCE(MAX(seq),0) seq FROM messages WHERE assistant_id=? AND role='user' AND source='wechat'").get(id).seq;}
   recent(id,limit=10){return this.db.prepare("SELECT * FROM messages WHERE assistant_id=? AND kind='chat' AND role IN ('user','assistant') AND (text<>'' OR attachments<>'[]') ORDER BY seq DESC LIMIT ?").all(id,limit).reverse().map(decodeMessage);}
   message(id){return decodeMessage(this.db.prepare('SELECT * FROM messages WHERE id=?').get(id));}

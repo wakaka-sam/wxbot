@@ -91,3 +91,42 @@ test('退出、改密使旧会话失效；历史分页和停止状态拒绝新�
   await c.request('/api/logout',{});assert.equal((await c.request('/api/assistants')).status,401);
  }finally{await f.close();}
 });
+
+test('静态资源支持 ETag/304 缓存验证；SSE 支持 ?after= 增量 snapshot 避免重复拉取历史',async()=>{
+ const f=await fixture();try{
+  const first=await fetch(f.base+'/app.js');
+  assert.equal(first.status,200);
+  const etag=first.headers.get('etag');
+  assert.ok(etag&&etag.startsWith('"'));
+  assert.equal(first.headers.get('cache-control'),'public, no-cache');
+  const cached=await fetch(f.base+'/app.js',{headers:{'If-None-Match':etag}});
+  assert.equal(cached.status,304);
+  const weakCached=await fetch(f.base+'/app.js',{headers:{'If-None-Match':'W/'+etag}});
+  assert.equal(weakCached.status,304);
+
+  const c=await register(f),id=await create(c);
+  const m1=f.app.store.addMessage(id,{role:'user',text:'旧消息 1'});
+  const m2=f.app.store.addMessage(id,{role:'assistant',text:'旧消息 2'});
+  const m3=f.app.store.addMessage(id,{role:'user',text:'新消息 3'});
+
+  const readSnapshot=async qs=>{
+   const ac=new AbortController();
+   const res=await fetch(f.base+`/api/assistants/${id}/events${qs}`,{headers:{Cookie:c.cookie},signal:ac.signal});
+   assert.equal(res.status,200);
+   assert.equal(res.headers.get('cache-control'),'no-store');
+   const reader=res.body.getReader(),dec=new TextDecoder();
+   let buf='';
+   while(!buf.includes('\n\n')){const {value,done}=await reader.read();if(done)break;buf+=dec.decode(value,{stream:true});}
+   ac.abort();
+   const dataLine=buf.split('\n').find(l=>l.startsWith('data: '));
+   return JSON.parse(dataLine.slice(6));
+  };
+  const full=await readSnapshot('');
+  assert.equal(full.messages.length,3);
+  const inc=await readSnapshot(`?after=${m2.seq}`);
+  assert.deepEqual(inc.messages.map(m=>m.id),[m3.id]);
+  const emptyInc=await readSnapshot(`?after=${m3.seq}`);
+  assert.deepEqual(emptyInc.messages,[]);
+  assert.ok(m1.seq<m2.seq&&m2.seq<m3.seq);
+ }finally{await f.close();}
+});

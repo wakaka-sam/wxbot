@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PlatformStore, AppError } from './store.js';
@@ -73,6 +73,26 @@ async function parseWebhookBody(req){
   return parsed;
  }
  throw new AppError(415,'不支持的 Content-Type，请使用 application/json、multipart/form-data 或 text/plain');
+}
+const staticCache=new Map();
+const etagMatches=(header,etag)=>{
+ if(!header||!etag)return false;
+ const target=etag.replace(/^W\//,'');
+ return String(header).split(',').some(part=>{
+  const item=part.trim();
+  return item==='*'||item===etag||item.replace(/^W\//,'')===target;
+ });
+};
+async function loadStaticAsset(relPath){
+ const fullPath=join(root,'public/platform',relPath);
+ const st=await stat(fullPath);
+ const cached=staticCache.get(fullPath);
+ if(cached&&cached.mtimeMs===st.mtimeMs&&cached.size===st.size)return cached;
+ const data=await readFile(fullPath);
+ const etag=`"${createHash('sha256').update(data).digest('hex').slice(0,16)}"`;
+ const entry={mtimeMs:st.mtimeMs,size:st.size,data,etag};
+ staticCache.set(fullPath,entry);
+ return entry;
 }
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY',
  'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"};
@@ -333,7 +353,11 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
    if(path==='/health')return send(200,{ok:true});
    if(!path.startsWith('/api/')){
     if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
-    const file=Object.hasOwn(publicFiles,path)?publicFiles[path]:isAppRoute(path)?publicFiles['/']:null;if(!file)throw new AppError(404,'页面不存在');return send(200,await readFile(join(root,'public/platform',file[0])),file[1]);
+    const file=Object.hasOwn(publicFiles,path)?publicFiles[path]:isAppRoute(path)?publicFiles['/']:null;if(!file)throw new AppError(404,'页面不存在');
+    const asset=await loadStaticAsset(file[0]);
+    const staticHeaders={...headers,'Cache-Control':'public, no-cache','ETag':asset.etag,'Content-Type':file[1]};
+    if(etagMatches(req.headers['if-none-match'],asset.etag)){res.writeHead(304,staticHeaders);res.end();return;}
+    res.writeHead(200,{...staticHeaders,'Content-Length':asset.data.length});res.end(asset.data);return;
    }
    if(!user)throw new AppError(401,'请先登录');
    if(path==='/api/password'&&req.method==='POST'){await auth.changePassword(user,body.oldPassword,body.newPassword);auth.issue(user,res);return send(200,{ok:true});}
@@ -626,8 +650,13 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     }
     if(action==='events'){
       if([...clients.values()].filter(c=>c.userId===user.id).length>=20)throw new AppError(429,'打开的实时页面过多');
+      const afterRaw=url.searchParams.get('after');
+      const afterSeq=afterRaw!==null&&afterRaw!==''?Number(afterRaw):null;
+      const useIncremental=afterSeq!==null&&Number.isSafeInteger(afterSeq)&&afterSeq>=0;
       res.writeHead(200,{...headers,'Content-Type':'text/event-stream',Connection:'keep-alive','X-Accel-Buffering':'no'});
-      clients.set(res,{req,userId:user.id,assistantId:id});req.on('close',()=>clients.delete(res));sendEvent(res,'snapshot',{assistant:engine.snapshot(id),messages:store.messages(id),readOnly});return;
+      clients.set(res,{req,userId:user.id,assistantId:id});req.on('close',()=>clients.delete(res));
+      const initialMessages=useIncremental?store.messagesAfter(id,{after:afterSeq}):store.messages(id);
+      sendEvent(res,'snapshot',{assistant:engine.snapshot(id),messages:initialMessages,readOnly});return;
     }
     throw new AppError(404,'接口不存在');
    }

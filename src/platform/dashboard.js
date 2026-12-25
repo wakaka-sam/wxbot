@@ -84,32 +84,39 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     if (u.created_at >= day7Start) new7d++;
   }
 
-  // 2. Active users (DAU / WAU / MAU)
-  const dau = db.prepare(
-    "SELECT COUNT(DISTINCT assistant_id) n FROM messages WHERE role='user' AND created_at>=?"
-  ).get(todayStart).n;
-  const wau = db.prepare(
-    "SELECT COUNT(DISTINCT assistant_id) n FROM messages WHERE role='user' AND created_at>=?"
-  ).get(day7Start).n;
-  const mau = db.prepare(
-    "SELECT COUNT(DISTINCT assistant_id) n FROM messages WHERE role='user' AND created_at>=?"
-  ).get(day30Start).n;
+  // 2 & 3. Active users (DAU / WAU / MAU) & Messages breakdown (consolidated scans)
+  const msgAgg = db.prepare(`
+    SELECT
+      COUNT(*) AS total,
+      COALESCE(SUM(CASE WHEN role='user' THEN 1 ELSE 0 END), 0) AS userTotal,
+      COALESCE(SUM(CASE WHEN role='assistant' THEN 1 ELSE 0 END), 0) AS assistantTotal,
+      COALESCE(SUM(CASE WHEN created_at>=? THEN 1 ELSE 0 END), 0) AS todayTotal,
+      COALESCE(SUM(CASE WHEN role='user' AND created_at>=? THEN 1 ELSE 0 END), 0) AS todayUser,
+      COALESCE(SUM(CASE WHEN role='user' AND created_at>=? THEN 1 ELSE 0 END), 0) AS last7dUser,
+      COUNT(DISTINCT CASE WHEN role='user' AND created_at>=? THEN assistant_id END) AS dau,
+      COUNT(DISTINCT CASE WHEN role='user' AND created_at>=? THEN assistant_id END) AS wau,
+      COUNT(DISTINCT CASE WHEN role='user' AND created_at>=? THEN assistant_id END) AS mau
+    FROM messages
+  `).get(todayStart, todayStart, day7Start, todayStart, day7Start, day30Start);
+  const dau = Number(msgAgg.dau) || 0;
+  const wau = Number(msgAgg.wau) || 0;
+  const mau = Number(msgAgg.mau) || 0;
+  const msgTotal = Number(msgAgg.total) || 0;
+  const msgUserTotal = Number(msgAgg.userTotal) || 0;
+  const msgAssistantTotal = Number(msgAgg.assistantTotal) || 0;
+  const msgTodayUser = Number(msgAgg.todayUser) || 0;
+  const msgTodayTotal = Number(msgAgg.todayTotal) || 0;
+  const msg7dUser = Number(msgAgg.last7dUser) || 0;
 
-  // 3. Messages breakdown
-  const msgTotal = db.prepare('SELECT COUNT(*) n FROM messages').get().n;
-  const msgUserTotal = db.prepare("SELECT COUNT(*) n FROM messages WHERE role='user'").get().n;
-  const msgAssistantTotal = db.prepare("SELECT COUNT(*) n FROM messages WHERE role='assistant'").get().n;
-  const msgTodayUser = db.prepare("SELECT COUNT(*) n FROM messages WHERE role='user' AND created_at>=?").get(todayStart).n;
-  const msgTodayTotal = db.prepare('SELECT COUNT(*) n FROM messages WHERE created_at>=?').get(todayStart).n;
-  const msg7dUser = db.prepare("SELECT COUNT(*) n FROM messages WHERE role='user' AND created_at>=?").get(day7Start).n;
-  const msgBySource = countMap(db.prepare(
-    "SELECT source k, COUNT(*) n FROM messages WHERE role='user' GROUP BY source"
-  ).all());
-  const msgByKind = countMap(db.prepare(
-    'SELECT kind k, COUNT(*) n FROM messages GROUP BY kind'
-  ).all());
+  const msgBySource = {};
+  const msgByKind = {};
+  for (const row of db.prepare('SELECT role, source, kind, COUNT(*) n FROM messages GROUP BY role, source, kind').all()) {
+    const n = Number(row.n) || 0;
+    msgByKind[row.kind] = (msgByKind[row.kind] || 0) + n;
+    if (row.role === 'user') msgBySource[row.source] = (msgBySource[row.source] || 0) + n;
+  }
 
-  // 4. Daily 14-day trend (Shanghai timezone)
+  // 4. Daily 14-day trend (Shanghai timezone) + 7-day per-assistant user message counts
   const dailyMap = new Map();
   for (let i = 13; i >= 0; i--) {
     const day = shanghaiDayKey(now - i * 86400000);
@@ -127,10 +134,14 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
       _activeSet: new Set(),
     });
   }
+  const msg7dByAssistant = {};
   const recentMsgs = db.prepare(
-    "SELECT assistant_id, role, created_at FROM messages WHERE role IN ('user','assistant') AND created_at>=?"
+    "SELECT assistant_id, role, created_at FROM messages WHERE created_at>=? AND role IN ('user','assistant')"
   ).all(day14Start);
   for (const row of recentMsgs) {
+    if (row.role === 'user' && row.created_at >= day7Start) {
+      msg7dByAssistant[row.assistant_id] = (msg7dByAssistant[row.assistant_id] || 0) + 1;
+    }
     const ms = Date.parse(row.created_at);
     if (!Number.isFinite(ms)) continue;
     const bucket = dailyMap.get(shanghaiDayKey(ms));
@@ -277,15 +288,18 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
   });
 
   // 5. Jobs & Outbox health
-  const jobsByState = countMap(db.prepare('SELECT state k, COUNT(*) n FROM jobs GROUP BY state').all());
+  const jobsAggRows = db.prepare(
+    'SELECT state k, COUNT(*) n, COALESCE(SUM(CASE WHEN created_at>=? THEN 1 ELSE 0 END), 0) todayN FROM jobs GROUP BY state'
+  ).all(todayStart);
+  const jobsByState = countMap(jobsAggRows);
   const jobsDone = jobsByState.done || 0;
   const jobsFailed = jobsByState.failed || 0;
   const jobsInterrupted = jobsByState.interrupted || 0;
   const jobsPending = (jobsByState.pending || 0) + (jobsByState.running || 0);
   const jobsFinished = jobsDone + jobsFailed;
   const jobsSuccessRate = jobsFinished ? Math.round((jobsDone / jobsFinished) * 1000) / 10 : 100;
-  const jobsToday = db.prepare('SELECT COUNT(*) n FROM jobs WHERE created_at>=?').get(todayStart).n;
-  const jobsTodayFailed = db.prepare("SELECT COUNT(*) n FROM jobs WHERE state='failed' AND created_at>=?").get(todayStart).n;
+  const jobsToday = jobsAggRows.reduce((acc, r) => acc + (Number(r.todayN) || 0), 0);
+  const jobsTodayFailed = Number(jobsAggRows.find(r => r.k === 'failed')?.todayN) || 0;
 
   const outboxByState = countMap(db.prepare('SELECT state k, COUNT(*) n FROM outbox GROUP BY state').all());
   const outboxSent = outboxByState.sent || 0;
@@ -322,9 +336,6 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
   const uploadsRow = db.prepare('SELECT COUNT(*) n, COALESCE(SUM(size), 0) bytes FROM uploads').get();
 
   // 8. Top 10 active users
-  const msg7dByAssistant = countMap(db.prepare(
-    "SELECT assistant_id k, COUNT(*) n FROM messages WHERE role='user' AND created_at>=? GROUP BY assistant_id"
-  ).all(day7Start));
   const harnessByAssistant = new Map(
     db.prepare('SELECT id, harness FROM assistants').all().map(r => [r.id, r.harness])
   );
