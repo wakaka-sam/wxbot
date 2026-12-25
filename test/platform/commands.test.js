@@ -2,13 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {fixture,register,create,until} from './helpers.js';
-import {parseCommand,COMMANDS} from '../../src/platform/command-catalog.js';
+import {parseCommand,COMMANDS,visibleCommands} from '../../src/platform/command-catalog.js';
 const post=(c,id,text,requestId=randomUUID())=>c.request(`/api/assistants/${id}/messages`,{text,requestId});
 
 test('命令边界明确，支持大小写和别名，不把普通文字、文件路径和双斜杠当命令',()=>{
  assert.equal(parseCommand(' /STATUS ').name,'status');assert.equal(parseCommand('/config').name,'settings');assert.equal(parseCommand('/?').name,'help');
  for(const text of ['请解释 /status','/workspace/a.txt','//status','https://x.test/a','```\n/stop\n```'])assert.equal(parseCommand(text),null);
  assert.equal(parseCommand('/task abcdefgh pause').args,'abcdefgh pause');assert.equal(parseCommand('/models').name,'modellist');assert.equal(parseCommand('/webhooks').name,'webhook');assert.equal(parseCommand('/credits').name,'usage');assert.equal(parseCommand('/quota').name,'usage');assert.equal(parseCommand('/recharge').name,'pay');assert.equal(parseCommand('/billing').name,'pay');assert.equal(parseCommand('/code WX-1111-2222-3333').name,'redeem');assert.equal(parseCommand('/cdk abc').name,'redeem');assert.equal(parseCommand('/think').name,'effort');assert.equal(parseCommand('/fb').name,'feedback');assert.equal(COMMANDS.length,28);
+ const shown=visibleCommands({canSwitchModel:true}).map(c=>c.displayName||c.name);
+ assert.deepEqual(shown,['new','stop','quota','model','modellist','effort','pay','redeem','remind','tasks','status','account','feedback','help']);
 });
 
 test('未绑定微信也可查帮助参数、账号和任务；无模型调用，不泄露部署凭据',async()=>{
