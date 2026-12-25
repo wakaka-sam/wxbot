@@ -8,7 +8,7 @@ import { splitWechatText } from './wechat-split.js';
 import { parseCommand,submitCommand } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
 import {submitModelCommand,assistantModel,savedAssistantModel,assistantEffort,savedAssistantEffort,defaultReasoningEffort,defaultScheduleEffort,defaultScheduleModel,canAssistantSwitchModel} from './models.js';
-import {assistantCreditPreview,calculateCredits,formatCredits,modelPricing,resolveMemberWeeklyCreditLimit,shanghaiBoundaries,summarizePlatformCredits,summarizeUserWeeklyQuota} from './credits.js';
+import {assistantCreditPreview,buildWeeklyQuotaSummary,calculateCredits,formatCredits,modelPricing,resolveMemberWeeklyCreditLimit,shanghaiBoundaries,summarizeAllUsersWeeklyCredits,summarizePlatformCredits,summarizeUserWeeklyQuota} from './credits.js';
 import {Payments} from './payments.js';
 import {notificationPreferences,isQuiet,notificationKind,buildDigests,tickWindowReminders,windowReminderInvalid} from './notification-preferences.js';
 import {Organizer} from './organizer.js';
@@ -178,6 +178,7 @@ export class Engine extends EventEmitter {
     const day7Start=new Date(nowMs-6*86400000).toISOString();
     const day30Start=new Date(nowMs-29*86400000).toISOString();
     const creditStats=summarizePlatformCredits(this.store.db,{todayStart,day7Start,day30Start});
+    const weeklyBatch=summarizeAllUsersWeeklyCredits(this.store.db,{now:nowMs});
     return this.store.users().map(u=>{
       const a=assistants.get(u.id),runtime=a&&this.runtimes.get(a.id),connection=runtime?.channel.snapshot();
       const linked=Boolean(connection?.account?.userId),connected=Boolean(a?.active&&linked&&connection.phase==='connected');
@@ -193,7 +194,9 @@ export class Engine extends EventEmitter {
         todayCostUsd:cu?Math.round(cu.todayCostUsd*100)/100:0,
       };
       const wallet=this.payments.walletSummary(u.id,nowMs);
-      const weeklyQuota=this.weeklyQuotaForUser(u,nowMs);
+      const access=this.payments.checkAccess(u,nowMs);
+      const wUsage=weeklyBatch.byUser.get(u.id);
+      const weeklyQuota=buildWeeklyQuotaSummary(u,{used:wUsage?.used||0,turns:wUsage?.turns||0,exempt:access.exempt,member:access.active,window:weeklyBatch.window});
       return {...u,assistantId:a?.id||null,assistantName:a?.name||null,
         messageCount:stats.get(a?.id)?.messageCount||0,lastUsedAt,active24h,credits,wallet,weeklyQuota,
         running:Boolean(runtime?.active),wechat:{phase,connected,linked}};

@@ -332,35 +332,24 @@ function addToBucket(bucket, row, credits, costUsd) {
   bucket.outputTokens += Number(row.output_tokens) || 0;
 }
 
-export function summarizeUserWeeklyQuota(db, user, { now = Date.now(), limit, exempt = false, member = false, overrides, since, harness, quotaSince } = {}) {
+function resolveWeeklyQuotaWindow({ now = Date.now(), since, harness, quotaSince } = {}) {
   const { weekStart, weekResetAt, weekRangeLabel, weekResetLabel } = shanghaiBoundaries(now);
-  const isMember = Boolean(member);
-  const resolvedLimit = limit !== undefined
-    ? Math.max(0, Math.floor(Number(limit) || 0))
-    : resolveUserWeeklyCreditLimit({ member: isMember });
-  const enabled = resolvedLimit > 0;
-  const isExempt = Boolean(exempt || user?.role === 'admin');
   const scope = resolveCreditsScope({ since, harness });
   const weeklySince = resolveWeeklyQuotaSince(quotaSince);
   let floorStart = weekStart;
   if (scope.sinceIso && scope.sinceIso > floorStart) floorStart = scope.sinceIso;
   const effectiveSinceLabel = weeklySince && weeklySince.sinceIso > floorStart ? weeklySince.sinceLabel : null;
   if (weeklySince && weeklySince.sinceIso > floorStart) floorStart = weeklySince.sinceIso;
-  let used = 0;
-  let turns = 0;
-  if (user?.id) {
-    const rows = db.prepare(`
-      SELECT tu.harness, tu.model, tu.input_tokens, tu.cached_read_tokens, tu.cached_write_tokens, tu.output_tokens, tu.total_tokens, tu.created_at
-      FROM token_usage tu
-      JOIN assistants a ON a.id = tu.assistant_id
-      WHERE a.user_id = ? AND tu.created_at >= ?
-    `).all(user.id, floorStart);
-    for (const row of rows) {
-      if (!matchesScope(row, scope)) continue;
-      used += calculateCredits(row, { overrides });
-      turns += 1;
-    }
-  }
+  return { weekStart, weekResetAt, weekRangeLabel, weekResetLabel, scope, floorStart, effectiveSinceLabel };
+}
+
+export function buildWeeklyQuotaSummary(user, { used = 0, turns = 0, limit, exempt = false, member = false, window }) {
+  const isMember = Boolean(member);
+  const resolvedLimit = limit !== undefined
+    ? Math.max(0, Math.floor(Number(limit) || 0))
+    : resolveUserWeeklyCreditLimit({ member: isMember });
+  const enabled = resolvedLimit > 0;
+  const isExempt = Boolean(exempt || user?.role === 'admin');
   const remaining = enabled ? Math.max(0, resolvedLimit - used) : null;
   const percent = enabled && resolvedLimit > 0 ? Math.min(100, Math.round((used / resolvedLimit) * 100)) : 0;
   const exceeded = Boolean(enabled && !isExempt && used >= resolvedLimit);
@@ -374,13 +363,52 @@ export function summarizeUserWeeklyQuota(db, user, { now = Date.now(), limit, ex
     remaining,
     percent,
     exceeded,
-    weekStart,
-    effectiveStart: floorStart,
-    effectiveSinceLabel,
-    weekResetAt,
-    weekRangeLabel,
-    weekResetLabel,
+    weekStart: window.weekStart,
+    effectiveStart: window.floorStart,
+    effectiveSinceLabel: window.effectiveSinceLabel,
+    weekResetAt: window.weekResetAt,
+    weekRangeLabel: window.weekRangeLabel,
+    weekResetLabel: window.weekResetLabel,
   };
+}
+
+export function summarizeAllUsersWeeklyCredits(db, { now = Date.now(), overrides, since, harness, quotaSince } = {}) {
+  const window = resolveWeeklyQuotaWindow({ now, since, harness, quotaSince });
+  const byUser = new Map();
+  const rows = db.prepare(`
+    SELECT a.user_id, tu.harness, tu.model, tu.input_tokens, tu.cached_read_tokens, tu.cached_write_tokens, tu.output_tokens, tu.total_tokens, tu.created_at
+    FROM token_usage tu
+    JOIN assistants a ON a.id = tu.assistant_id
+    WHERE tu.created_at >= ?
+  `).all(window.floorStart);
+  for (const row of rows) {
+    if (!matchesScope(row, window.scope)) continue;
+    let bucket = byUser.get(row.user_id);
+    if (!bucket) { bucket = { used: 0, turns: 0 }; byUser.set(row.user_id, bucket); }
+    bucket.used += calculateCredits(row, { overrides });
+    bucket.turns += 1;
+  }
+  return { window, byUser };
+}
+
+export function summarizeUserWeeklyQuota(db, user, { now = Date.now(), limit, exempt = false, member = false, overrides, since, harness, quotaSince } = {}) {
+  const window = resolveWeeklyQuotaWindow({ now, since, harness, quotaSince });
+  let used = 0;
+  let turns = 0;
+  if (user?.id) {
+    const rows = db.prepare(`
+      SELECT tu.harness, tu.model, tu.input_tokens, tu.cached_read_tokens, tu.cached_write_tokens, tu.output_tokens, tu.total_tokens, tu.created_at
+      FROM token_usage tu
+      JOIN assistants a ON a.id = tu.assistant_id
+      WHERE a.user_id = ? AND tu.created_at >= ?
+    `).all(user.id, window.floorStart);
+    for (const row of rows) {
+      if (!matchesScope(row, window.scope)) continue;
+      used += calculateCredits(row, { overrides });
+      turns += 1;
+    }
+  }
+  return buildWeeklyQuotaSummary(user, { used, turns, limit, exempt, member, window });
 }
 
 export function assistantCreditPreview(db, assistantId, { now = Date.now(), overrides, since, harness } = {}) {

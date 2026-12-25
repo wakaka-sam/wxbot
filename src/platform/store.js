@@ -169,7 +169,7 @@ export class PlatformStore {
   lastWechatMessageSeq(id){return this.db.prepare("SELECT COALESCE(MAX(seq),0) seq FROM messages WHERE assistant_id=? AND role='user' AND source='wechat'").get(id).seq;}
   recent(id,limit=10){return this.db.prepare("SELECT * FROM messages WHERE assistant_id=? AND kind='chat' AND role IN ('user','assistant') AND (text<>'' OR attachments<>'[]') ORDER BY seq DESC LIMIT ?").all(id,limit).reverse().map(decodeMessage);}
   message(id){return decodeMessage(this.db.prepare('SELECT * FROM messages WHERE id=?').get(id));}
-  attachment(assistantId,id){const row=this.db.prepare("SELECT j.value FROM messages m,json_each(m.attachments) j WHERE m.assistant_id=? AND json_extract(j.value,'$.id')=? LIMIT 1").get(assistantId,id);return row?JSON.parse(row.value):null;}
+  attachment(assistantId,id){const row=this.db.prepare("SELECT j.value FROM messages m,json_each(m.attachments) j WHERE m.assistant_id=? AND m.attachments!='[]' AND instr(m.attachments,?)>0 AND json_extract(j.value,'$.id')=? LIMIT 1").get(assistantId,id,id);return row?JSON.parse(row.value):null;}
   addMessage(a,{id=randomUUID(),role,kind='chat',text='',state='complete',source='system',sourceKey=null,jobId=null,attachments=[]}){
     const ts=now();this.db.prepare('INSERT INTO messages(id,assistant_id,role,kind,text,state,source,source_key,job_id,created_at,updated_at,attachments) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,a,role,kind,text,state,source,sourceKey,jobId,ts,ts,JSON.stringify(attachments));return this.message(id);
   }

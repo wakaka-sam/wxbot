@@ -527,10 +527,28 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     if(imageMatch){
      if(req.method!=='GET')throw new AppError(405,'图片资源只读');
      const meta=engine.ops.getImageMeta(imageMatch[1]);if(!meta)throw new AppError(404,'图片不存在');
-     const bytes=await engine.ops.readImage(meta.id);
-     res.setHeader('Content-Disposition',`inline; filename*=UTF-8''${encodeURIComponent(meta.name.toWellFormed())}`);
-     res.setHeader('Content-Length',bytes.length);
-     return send(200,bytes,meta.mime);
+     const wantPreview=url.searchParams.get('preview')==='1';
+     const imgEtag=`"ops-${meta.id}${wantPreview?'-p720':''}"`;
+     if(etagMatches(req.headers['if-none-match'],imgEtag)){
+      res.writeHead(304,{...headers,'Cache-Control':'private, max-age=86400, immutable','ETag':imgEtag});
+      res.end();return;
+     }
+     let outBytes,outMime=meta.mime;
+     if(wantPreview){
+      const previewDir=join(dir,'preview-cache');
+      const resObj=await getOrBuildPreview(previewDir,`ops_${meta.id}`,async()=>({bytes:await engine.ops.readImage(meta.id),mime:meta.mime}));
+      if(resObj){outBytes=resObj.bytes;outMime=resObj.mime;}
+     }
+     if(!outBytes)outBytes=await engine.ops.readImage(meta.id);
+     res.writeHead(200,{
+      ...headers,
+      'Cache-Control':'private, max-age=86400, immutable',
+      'ETag':imgEtag,
+      'Content-Disposition':`inline; filename*=UTF-8''${encodeURIComponent(meta.name.toWellFormed())}`,
+      'Content-Type':outMime,
+      'Content-Length':outBytes.length,
+     });
+     res.end(outBytes);return;
     }
     const noticeMatch=path.match(/^\/api\/admin\/notices\/([a-f0-9-]+)$/);
     if(noticeMatch){
@@ -662,6 +680,32 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     let contentType='application/octet-stream';
     if(action==='files/image'){
      try{if(stat.size>20*1024*1024)throw new AppError(413,'图片过大，请下载查看');const bytes=Buffer.alloc(32),part=await file.read(bytes,0,32,0);const description=describeMedia(bytes.subarray(0,part.bytesRead),name);if(description.kind!=='image')throw new AppError(400,'此文件不是可预览图片');contentType=description.mime;}catch(e){await file.close();throw e;}
+     const wantPreview=url.searchParams.get('preview')==='1';
+     const wsKey=createHash('sha256').update(`${id}:${filePath}:${stat.size}:${stat.mtimeMs}`).digest('hex').slice(0,24);
+     const wsEtag=`"ws-${wsKey}${wantPreview?'-p720':''}"`;
+     if(etagMatches(req.headers['if-none-match'],wsEtag)){
+      await file.close();
+      res.writeHead(304,{...headers,'Cache-Control':'private, no-cache','ETag':wsEtag});
+      res.end();return;
+     }
+     if(wantPreview&&stat.size>48*1024&&contentType!=='image/gif'){
+      const previewDir=join(dir,'preview-cache');
+      const resObj=await getOrBuildPreview(previewDir,`ws_${wsKey}`,async()=>{
+       const buf=Buffer.alloc(stat.size);
+       let off=0;
+       while(off<stat.size){const r=await file.read(buf,off,stat.size-off,off);if(!r.bytesRead)break;off+=r.bytesRead;}
+       return {bytes:off===stat.size?buf:buf.subarray(0,off),mime:contentType};
+      });
+      await file.close();
+      if(resObj){
+       res.writeHead(200,{...headers,'Cache-Control':'private, no-cache','ETag':wsEtag,'Content-Type':resObj.mime,'Content-Length':resObj.bytes.length,'Content-Disposition':`inline; filename*=UTF-8''${encodeURIComponent(name.toWellFormed()).replace(/['()*]/g,c=>'%'+c.charCodeAt(0).toString(16))}`});
+       res.end(resObj.bytes);return;
+      }
+      return send(404,{error:'图片不可预览'});
+     }
+     res.writeHead(200,{...headers,'Cache-Control':'private, no-cache','ETag':wsEtag,'Content-Type':contentType,'Content-Length':stat.size,'Content-Disposition':`inline; filename*=UTF-8''${encodeURIComponent(name.toWellFormed()).replace(/['()*]/g,c=>'%'+c.charCodeAt(0).toString(16))}`});
+     if(!stat.size){await file.close();res.end();return;}
+     const stream=file.createReadStream({start:0,end:stat.size-1});stream.on('error',()=>res.destroy());res.on('close',()=>stream.destroy());stream.pipe(res);return;
     }
     res.writeHead(200,{...headers,'Content-Type':contentType,'Content-Length':stat.size,'Content-Disposition':`${action==='files/image'?'inline':'attachment'}; filename*=UTF-8''${encodeURIComponent(name.toWellFormed()).replace(/['()*]/g,c=>'%'+c.charCodeAt(0).toString(16))}`});
     if(!stat.size){await file.close();res.end();return;}

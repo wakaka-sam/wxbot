@@ -37,7 +37,14 @@ export function createFileBrowser({api,toast,onStateChange}){
   const editable=data.editable&&!readonly;$('#memory-editor').hidden=!editable;$('#memory-editor').value=baseline;$('#memory-hint').hidden=!editable;$('#memory-actions').hidden=!editable;
   $('#file-text').hidden=editable||data.text===null;$('#file-text').textContent=data.text||'';
   const image=data.text===null&&/\.(png|jpe?g|gif|webp)$/i.test(data.path)&&data.size<=20*1024*1024;
-  $('#file-image').hidden=!image;if(image)$('#file-image').src='/api'+endpoint('files/image')+query(data.path);else $('#file-image').removeAttribute('src');
+  const imgEl=$('#file-image');
+  imgEl.hidden=!image;
+  if(image){
+   const fullUrl='/api'+endpoint('files/image')+query(data.path);
+   imgEl.decoding='async';imgEl.style.cursor='zoom-in';imgEl.title='点击查看原图';
+   imgEl.onclick=()=>window.open(fullUrl,'_blank','noopener');
+   imgEl.src=fullUrl+'&preview=1';
+  }else{imgEl.removeAttribute('src');imgEl.onclick=null;}
   $('#file-preview-note').textContent=data.truncated?'仅展示前 64 KB，请下载查看完整文件。':data.text===null&&!image?'此格式暂不支持在线预览，可以下载查看。':readonly?'管理员只读查看。':'';
   controls();
  }
