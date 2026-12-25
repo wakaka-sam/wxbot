@@ -1,15 +1,7 @@
 import {createRouter,routeTitle} from './router.js';
 import {renderMarkdown,copyText} from './markdown.js';
-import {createOrganizer} from './organizer.js';
-import {createWorkspaceTools} from './workspace-tools.js';
 import {createCommandMenu,parseCommand} from './commands.js';
 import {createUploads} from './uploads.js';
-import {createScheduleManager} from './schedules.js';
-import {createFileBrowser} from './files.js';
-import {createAdminDashboard} from './dashboard.js';
-import {createAdminOps} from './ops.js';
-import {createWebhookManager} from './webhooks.js';
-import {createBillingManager} from './billing.js';
 const $=s=>document.querySelector(s);
 function newRequestId(){
  if(typeof crypto.randomUUID==='function')return crypto.randomUUID();
@@ -34,20 +26,73 @@ const date=new Intl.DateTimeFormat('zh-CN',{month:'2-digit',day:'2-digit',hour:'
 function node(tag,cls,text){const el=document.createElement(tag);if(cls)el.className=cls;if(text!=null)el.textContent=text;return el;}
 function toast(text){$('#toast').textContent=text;$('#toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').hidden=true,3500);}
 async function api(path,body,{signal}={}){const timeoutSignal=AbortSignal.timeout(25000);const reqSignal=signal?(typeof AbortSignal.any==='function'?AbortSignal.any([timeoutSignal,signal]):signal):timeoutSignal;const res=await fetch('/api'+path,{method:body===undefined?'GET':'POST',headers:body===undefined?{}:{'Content-Type':'application/json','X-Wxbot-Platform':'1'},body:body===undefined?undefined:JSON.stringify(body),signal:reqSignal});const data=await res.json();if(!res.ok){if(res.status===401&&user&&path!=='/login'){const cur=router.current();if(cur.view!=='auth'&&!cur.unknown)pendingRoute=cur;showAuth();router.sync({view:'auth',tab:'login'},{replace:true,title:routeTitle({view:'auth',tab:'login'})});}throw Object.assign(new Error(data.error||'请求失败'),{status:res.status,code:data.code,details:data.details});}return data;}
-const organizer=createOrganizer({api,toast,newRequestId});
-const workspaceTools=createWorkspaceTools({api,toast,saveMessage:(id,seq,button)=>organizer.saveMessage(id,seq,button),onSearchChange:q=>{if(router.current().dialog==='history')router.sync({view:'workspace',dialog:'history',q},{replace:true});}});
-const fileBrowser=createFileBrowser({api,toast,onStateChange:({memory,filePath,file},{push=false}={})=>{const cur=router.current();if(cur.dialog!=='files')return;const next=cur.view==='admin'&&cur.userId?{view:'admin',userId:cur.userId,dialog:'files',memory,filePath,file}:{view:'workspace',dialog:'files',memory,filePath,file};router.sync(next,{replace:!push});}});
+function lazyModule(factory){
+ let instance=null,loading=null;
+ const ensure=()=>{
+  if(instance)return Promise.resolve(instance);
+  if(!loading)loading=Promise.resolve().then(factory).then(inst=>{instance=inst;return inst;},err=>{loading=null;throw err;});
+  return loading;
+ };
+ return {ensure,get:()=>instance};
+}
+const organizerLazy=lazyModule(async()=>(await import('./organizer.js')).createOrganizer({api,toast,newRequestId}));
+const organizer={
+ open:(...args)=>organizerLazy.ensure().then(m=>m.open(...args)),
+ saveMessage:(...args)=>organizerLazy.ensure().then(m=>m.saveMessage(...args)),
+ currentKind:()=>organizerLazy.get()?.currentKind()??null,
+ reset:()=>organizerLazy.get()?.reset(),
+};
+const workspaceToolsLazy=lazyModule(async()=>(await import('./workspace-tools.js')).createWorkspaceTools({api,toast,saveMessage:(id,seq,button)=>organizer.saveMessage(id,seq,button),onSearchChange:q=>{if(router.current().dialog==='history')router.sync({view:'workspace',dialog:'history',q},{replace:true});}}));
+const workspaceTools={
+ openSearch:(...args)=>workspaceToolsLazy.ensure().then(m=>m.openSearch(...args)),
+ syncSearch:(...args)=>workspaceToolsLazy.ensure().then(m=>m.syncSearch(...args)),
+ openNotifications:(...args)=>workspaceToolsLazy.ensure().then(m=>m.openNotifications(...args)),
+ currentQuery:()=>workspaceToolsLazy.get()?.currentQuery()??'',
+ reset:()=>workspaceToolsLazy.get()?.reset(),
+};
+const fileBrowserLazy=lazyModule(async()=>(await import('./files.js')).createFileBrowser({api,toast,onStateChange:({memory,filePath,file},{push=false}={})=>{const cur=router.current();if(cur.dialog!=='files')return;const next=cur.view==='admin'&&cur.userId?{view:'admin',userId:cur.userId,dialog:'files',memory,filePath,file}:{view:'workspace',dialog:'files',memory,filePath,file};router.sync(next,{replace:!push});}}));
+const fileBrowser={
+ open:(...args)=>fileBrowserLazy.ensure().then(m=>m.open(...args)),
+ syncState:(...args)=>fileBrowserLazy.ensure().then(m=>m.syncState(...args)),
+ isOpenFor:id=>Boolean(fileBrowserLazy.get()?.isOpenFor(id)),
+ reset:()=>fileBrowserLazy.get()?.reset(),
+};
 const openAdminUser=u=>{
  if(user?.role!=='admin')return;
  void navigate({view:'admin',userId:u.id,dialog:null});
 };
-const adminDashboard=createAdminDashboard({container:$('#admin-dashboard-panel'),api,onOpenUser:openAdminUser,onStateChange:({metric,tokenWindow})=>{
+const adminDashboardLazy=lazyModule(async()=>(await import('./dashboard.js')).createAdminDashboard({container:$('#admin-dashboard-panel'),api,onOpenUser:openAdminUser,onStateChange:({metric,tokenWindow})=>{
  if(mode==='dashboard')router.sync({view:'dashboard',metric,tokenWindow},{replace:true});
-}});
-const adminOps=createAdminOps({container:$('#admin-ops-panel'),api,toast,newRequestId,onOpenUser:openAdminUser});
-const scheduleManager=createScheduleManager({api,newRequestId});
-const webhookManager=createWebhookManager({api,toast});
-const billingManager=createBillingManager({api,toast,onPaid:()=>{if(user)void refreshList();}});
+}}));
+const adminDashboard={
+ getState:()=>adminDashboardLazy.get()?.getState()??{metric:'messages',tokenWindow:'total'},
+ setState:(...args)=>adminDashboardLazy.ensure().then(m=>m.setState(...args)),
+ hasData:()=>Boolean(adminDashboardLazy.get()?.hasData()),
+ refresh:(...args)=>adminDashboardLazy.ensure().then(m=>m.refresh(...args)),
+ reset:()=>adminDashboardLazy.get()?.reset(),
+};
+const adminOpsLazy=lazyModule(async()=>(await import('./ops.js')).createAdminOps({container:$('#admin-ops-panel'),api,toast,newRequestId,onOpenUser:openAdminUser}));
+const adminOps={
+ preselectUser:(...args)=>adminOpsLazy.ensure().then(m=>m.preselectUser(...args)),
+ refresh:(...args)=>adminOpsLazy.ensure().then(m=>m.refresh(...args)),
+ reset:()=>adminOpsLazy.get()?.reset(),
+};
+const scheduleManagerLazy=lazyModule(async()=>(await import('./schedules.js')).createScheduleManager({api,newRequestId}));
+const scheduleManager={
+ open:(...args)=>scheduleManagerLazy.ensure().then(m=>m.open(...args)),
+ reset:()=>scheduleManagerLazy.get()?.reset(),
+};
+const webhookManagerLazy=lazyModule(async()=>(await import('./webhooks.js')).createWebhookManager({api,toast}));
+const webhookManager={
+ open:(...args)=>webhookManagerLazy.ensure().then(m=>m.open(...args)),
+ onLiveUpdate:()=>webhookManagerLazy.get()?.onLiveUpdate(),
+ reset:()=>webhookManagerLazy.get()?.reset(),
+};
+const billingManagerLazy=lazyModule(async()=>(await import('./billing.js')).createBillingManager({api,toast,onPaid:()=>{if(user)void refreshList();}}));
+const billingManager={
+ open:(...args)=>billingManagerLazy.ensure().then(m=>m.open(...args)),
+ reset:()=>billingManagerLazy.get()?.reset(),
+};
 const uploads=createUploads({getAssistant:()=>selected?.id,enabled:()=>canChat()&&!sending&&!pendingSend&&!readOnly&&mode==='workspace',onChange:()=>renderChat(),onError:message=>{$('#send-error').hidden=false;$('#send-error').textContent=message;}});
 const commandMenu=createCommandMenu({input:$('#chat-input'),menu:$('#command-menu'),toggle:$('#commands-open'),enabled:()=>Boolean((selected||!user)&&!readOnly&&mode==='workspace'&&!sending&&!pendingSend),canUseCommand:c=>c.restricted!=='model-switch'||Boolean(selected?.canSwitchModel),onChange:()=>renderChat()});
 async function withGuestAction(fn){
@@ -845,7 +890,8 @@ async function applyRoute(route,{fromPopState=false}={}){
    return;
   }
   closeAllDialogs();
-  adminDashboard.setState({metric:route.metric,tokenWindow:route.tokenWindow});
+  await adminDashboard.setState({metric:route.metric,tokenWindow:route.tokenWindow});
+  if(rv!==routeVersion)return;
   const entering=mode!=='dashboard';
   if(entering){selectionVersion++;stream?.close();stream=null;selected=null;messages.clear();mode='dashboard';adminScope=null;assistants=[];render();}
   router.setTitle(routeTitle(route));
@@ -862,7 +908,7 @@ async function applyRoute(route,{fromPopState=false}={}){
    return;
   }
   closeAllDialogs();
-  if(route.userId)adminOps.preselectUser(route.userId);
+  if(route.userId){await adminOps.preselectUser(route.userId);if(rv!==routeVersion)return;}
   const entering=mode!=='ops';
   if(entering){selectionVersion++;stream?.close();stream=null;selected=null;messages.clear();mode='ops';adminScope=null;assistants=[];render();}
   router.setTitle(routeTitle(route));

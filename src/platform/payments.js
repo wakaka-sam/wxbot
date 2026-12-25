@@ -269,6 +269,8 @@ export class Payments {
   }
 
   ensureWallet(userId) {
+    const fast = this.db.prepare('SELECT * FROM wallets WHERE user_id=?').get(userId);
+    if (fast) return fast;
     return this.store.tx(() => {
       const existing = this.db.prepare('SELECT * FROM wallets WHERE user_id=?').get(userId);
       if (existing) return existing;
@@ -332,11 +334,7 @@ export class Payments {
     return { allowed, billingMode, enforced, exempt, active, remainingDays, planExpiresAt: expiresAt };
   }
 
-  walletSummary(userId, now = Date.now()) {
-    const user = this.store.user(userId);
-    const wallet = this.ensureWallet(userId);
-    const billingMode = this.billingMode();
-    const enforced = billingMode === 'enforced';
+  formatWalletSummary(user, wallet, now, { billingMode, enforced, alipayConfigured, alipaySandbox }) {
     const exempt = this.isExempt(user);
     const planExpiresAt = Number(wallet.plan_expires_at) || null;
     const active = Boolean(planExpiresAt && planExpiresAt > now);
@@ -360,9 +358,38 @@ export class Payments {
       // Kept for backwards compatibility with older UI fields
       balance: remainingDays,
       totalRecharged: Number(wallet.total_days_added) || 0,
+      alipayConfigured,
+      alipaySandbox,
+    };
+  }
+
+  walletSummary(userId, now = Date.now()) {
+    const user = this.store.user(userId);
+    const wallet = this.ensureWallet(userId);
+    const billingMode = this.billingMode();
+    return this.formatWalletSummary(user, wallet, now, {
+      billingMode,
+      enforced: billingMode === 'enforced',
+      alipayConfigured: this.alipay.configured,
+      alipaySandbox: this.alipay.publicConfig().sandbox,
+    });
+  }
+
+  walletSummariesByUser(users, now = Date.now()) {
+    const billingMode = this.billingMode();
+    const ctx = {
+      billingMode,
+      enforced: billingMode === 'enforced',
       alipayConfigured: this.alipay.configured,
       alipaySandbox: this.alipay.publicConfig().sandbox,
     };
+    const rows = new Map(this.db.prepare('SELECT * FROM wallets').all().map(w => [w.user_id, w]));
+    const out = new Map();
+    for (const u of users) {
+      const wallet = rows.get(u.id) || this.ensureWallet(u.id);
+      out.set(u.id, this.formatWalletSummary(u, wallet, now, ctx));
+    }
+    return out;
   }
 
   // Monthly pass mode does not block/deduct per token; token_usage stays metered in credits.js for admin observability.
