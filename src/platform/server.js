@@ -79,7 +79,7 @@ const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Re
 export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR||join(root,'platform-data')),publicUrl=process.env.PLATFORM_PUBLIC_URL,adminUsername=process.env.PLATFORM_ADMIN_USERNAME||'admin',adminPassword=process.env.PLATFORM_ADMIN_PASSWORD,engineOptions={},downloadTokenFile=process.env.WXBOT_DOWNLOAD_TOKEN_FILE,sendMail,emailRegisterRequired}={}){
  const downloads=new Downloads(join(dir,'downloads'),{publicUrl});
  const mailer=createMailer({sendMail});
- const store=new PlatformStore(dir),auth=new Auth(store,{secure:publicUrl?.startsWith('https://')}),engine=new Engine(store,dir,{publicUrl,publishDownload:(...args)=>downloads.publish(...args),...engineOptions});
+ const store=new PlatformStore(dir),auth=new Auth(store,{secure:publicUrl?.startsWith('https://')}),engine=new Engine(store,dir,{publicUrl,emailConfigured:mailer.configured,publishDownload:(...args)=>downloads.publish(...args),...engineOptions});
  const resolveEmailRegisterRequired=()=>{
   if(emailRegisterRequired!==undefined)return Boolean(emailRegisterRequired);
   const raw=String(process.env.PLATFORM_EMAIL_VERIFY_REGISTER??'auto').trim().toLowerCase();

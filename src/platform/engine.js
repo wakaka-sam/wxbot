@@ -62,8 +62,8 @@ function buildMigratedHistory(messages,excludeIds,maxBytes=24576){
   return '以下是该助手切换到新执行器前的近期历史对话记录（仅作上下文衔接参考，以用户最新输入和 /workspace 记忆文件为准）：\n'+kept.join('\n')+'\n\n';
 }
 export class Engine extends EventEmitter {
-  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl,webhookOptions={},paymentOptions={}}={}){
-    super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels,publicUrl:publicUrl||''});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);this.ops=new Operations(store,dir);this.webhooks=new Webhooks(store,dir,webhookOptions);
+  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl,emailConfigured=false,webhookOptions={},paymentOptions={}}={}){
+    super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels,publicUrl:publicUrl||'',emailConfigured:Boolean(emailConfigured)});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);this.ops=new Operations(store,dir);this.webhooks=new Webhooks(store,dir,webhookOptions);
     this.payments=new Payments(store,{publicUrl:this.publicUrl,...paymentOptions,onOrderCompleted:(order,wallet)=>this.notifyOrderCompleted(order,wallet),onRedeemCompleted:(record,userId,wallet,meta)=>this.notifyRedeemCompleted(record,userId,wallet,meta)});
   }
   publish(id,type,data){this.emit('event',{assistantId:id,type,data});}

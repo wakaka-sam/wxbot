@@ -288,6 +288,24 @@ test('Email + verification code + password registration, email login, guest bind
       if (prevWl === undefined) delete process.env.PLATFORM_REGISTRATION_EMAIL_SUFFIX_WHITELIST;
       else process.env.PLATFORM_REGISTRATION_EMAIL_SUFFIX_WHITELIST = prevWl;
     }
+
+    // Legacy user without email gets reminded on /quota, /model, /status; disappears once email is bound!
+    const admin = f.client();
+    await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' });
+    const adminAid = await create(admin, 'Admin助手');
+    for (const cmd of ['/quota', '/model', '/status']) {
+      const r = await admin.request(`/api/assistants/${adminAid}/messages`, { text: cmd, requestId: randomUUID() });
+      assert.equal(r.status, 202);
+      assert.match(r.data.reply.text, /当前账号尚未绑定邮箱/);
+      assert.match(r.data.reply.text, /https:\/\/wxbot\.example\.test\/account/);
+    }
+    // Registered user with verified email does NOT get reminded
+    const newUserAid = await create(loginEmail, 'Email助手');
+    for (const cmd of ['/quota', '/model', '/status']) {
+      const r = await loginEmail.request(`/api/assistants/${newUserAid}/messages`, { text: cmd, requestId: randomUUID() });
+      assert.equal(r.status, 202);
+      assert.doesNotMatch(r.data.reply.text, /当前账号尚未绑定邮箱/);
+    }
   } finally {
     await f.close();
   }

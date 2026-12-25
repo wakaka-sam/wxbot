@@ -257,6 +257,15 @@ function perform(engine,id,command,requestId,now,source){
  }
  invalid(`未知命令 /${command.original}。发送 /help 查看支持的命令；如果这是普通文本，请改用 /${'/'+command.original}${args?' '+short(args,80):''}。`);
 }
+const EMAIL_REMIND_COMMANDS=new Set(['usage','status','model','modellist','effort','settings','account','whoami','pay','tasks']);
+function maybeAppendEmailReminder(engine,owner,command,outcome){
+ if(outcome.error||!engine.emailConfigured||!owner||owner.role==='guest'||owner.email||!EMAIL_REMIND_COMMANDS.has(command.name))return outcome;
+ const base=(engine.publicUrl||'').replace(/\/+$/,'');
+ const hint=base
+  ?`💡 温馨提示：当前账号尚未绑定邮箱，请前往「账号设置」完成绑定（${base}/account），便于账号安全与后续找回。`
+  :'💡 温馨提示：当前账号尚未绑定邮箱，请前往网页端「账号设置」完成绑定，便于账号安全与后续找回。';
+ return {...outcome,text:`${outcome.text}\n${hint}`};
+}
 // Input, command mutation, receipt and optional WeChat outbox commit together.
 // Savepoints in store.tx let schedule operations participate in this transaction.
 export function submitCommand(engine,id,text,source,key,command,attachments=[],preparedOutcome=null){
@@ -269,6 +278,8 @@ export function submitCommand(engine,id,text,source,key,command,attachments=[],p
   let outcome;
   try{if(attachments.length)invalid('快捷命令请单独发送，不要携带附件。附件已保留在本条消息；如要分析附件，请用普通文字重新发送。');outcome=preparedOutcome||perform(engine,id,command,requestId,Date.now(),source);if(!outcome.error)outcome.mutate?.();}
   catch(error){if(!(error instanceof AppError))throw error;outcome={text:`命令未执行：${error.message}`,error:true};}
+  const owner=store.user(store.assistant(id).user_id);
+  outcome=maybeAppendEmailReminder(engine,owner,command,outcome);
   // WeChat folds soft line breaks; separate command rows as paragraphs while preserving Markdown tables.
   const reply=store.addMessage(id,{role:'system',kind:'command',source:'command',sourceKey:'command-reply:'+sourceKey,text:formatCommandReplyText(outcome.text),state:outcome.error?'error':'complete'});
   if(source==='wechat')for(const d of engine.textDeliveries(id,reply.text,`command:${reply.id}`))store.queueDelivery(d.id,id,d.payload);
