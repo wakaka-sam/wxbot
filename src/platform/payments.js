@@ -19,27 +19,7 @@ export const DEFAULT_RECHARGE_PLANS = Object.freeze([
     durationDays: 30,
     credits: 30,
     badge: '推荐',
-    note: '¥6 / 月，开通或续费 30 天使用时长，多张卡密自动顺延叠加',
-  },
-  {
-    id: 'month_3',
-    name: '季卡（90 天）',
-    priceFen: 1600,
-    priceYuan: '16.00',
-    durationDays: 90,
-    credits: 90,
-    badge: '约 8.9 折',
-    note: '连续 90 天使用时长，省心免频繁续费',
-  },
-  {
-    id: 'year_1',
-    name: '年卡（365 天）',
-    priceFen: 5800,
-    priceYuan: '58.00',
-    durationDays: 365,
-    credits: 365,
-    badge: '约 8 折',
-    note: '全年 365 天不间断使用，性价比最高',
+    note: '¥6 / 月，闲鱼可购码兑换；月卡周额度为普通用户的 10 倍（200,000 点/周），多张可顺延叠加（暂不支持季卡和年卡）',
   },
 ]);
 
@@ -526,7 +506,7 @@ export class Payments {
       enabled: merged.enabled || hasAnyGuide,
       storeUrl: merged.storeUrl,
       copyText: merged.copyText.slice(0, 400),
-      hint: merged.hint.slice(0, 500) || '在闲鱼拍下 ¥6 月卡（或季卡/年卡），自动发货收到兑换码后，粘贴到上方兑换或在微信发送 /redeem 兑换码即可立即续期。',
+      hint: merged.hint.slice(0, 500) || '在闲鱼拍下 ¥6 月卡（周额度为普通用户的 10 倍，暂不支持季卡和年卡），自动发货收到兑换码后，粘贴到上方兑换或在微信发送 /redeem 兑换码即可立即生效。',
       planLinks: cleanPlanLinks,
     };
   }

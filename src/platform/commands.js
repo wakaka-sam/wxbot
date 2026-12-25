@@ -171,7 +171,8 @@ function perform(engine,id,command,requestId,now,source){
   const memberLine=w.exempt?'管理员 / 白名单（永久免月卡）':w.active?`已开通 · 剩余 ${w.remainingDays} 天（到期：${w.planExpiresLabel}）`:w.expired?`已到期（原到期：${w.planExpiresLabel}）`:'尚未开通';
   const modeNote=w.enforced?(w.exempt?'免月卡白名单':'月卡制已启用，到期后需续费继续'):'当前公测免费期（可提前兑换月卡，有效期正常累计）';
   const baseLimit=resolveWeeklyCreditLimit(),memberLimit=resolveMemberWeeklyCreditLimit();
-  const quotaBenefit=baseLimit>0&&memberLimit>baseLimit?`\n月卡权益：每周额度提升至 ${formatCredits(memberLimit)}/周（普通用户 ${formatCredits(baseLimit)}/周）`:'';
+  const multiplier=baseLimit>0&&memberLimit>baseLimit?Math.round((memberLimit/baseLimit)*10)/10:null;
+  const quotaBenefit=baseLimit>0&&memberLimit>baseLimit?`\n月卡权益：每周额度为普通用户的 ${multiplier} 倍（${formatCredits(memberLimit)}/周，普通用户 ${formatCredits(baseLimit)}/周）；目前仅支持闲鱼购买月卡，暂不支持季卡和年卡`:'\n说明：目前仅支持闲鱼购买月卡，暂不支持季卡和年卡';
   const extra=[];
   if(xy.enabled){
    extra.push(`闲鱼自助购码：${xy.copyText||xy.storeUrl||xy.hint}`);

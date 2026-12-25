@@ -56,9 +56,8 @@ export const TIER_SUMMARY = Object.freeze([
 ]);
 
 export const SUGGESTED_PLANS = Object.freeze([
-  { id: 'free', name: '免费版', monthlyPriceCny: 0, monthlyCredits: 300, note: '注册即享，主力 GPT-6 Luna 约 30–50 轮/月' },
-  { id: 'pro', name: '标准版 Pro', monthlyPriceCny: 29, monthlyCredits: 3000, note: '日常 Luna 300–400 轮，可按需切 Sol / Astra 解难题' },
-  { id: 'max', name: '进阶版 Max', monthlyPriceCny: 99, monthlyCredits: 12000, note: '高频使用 Sol / Astra 重度 Agent 用户，约 8.2 折' },
+  { id: 'free', name: '普通用户', monthlyPriceCny: 0, weeklyCredits: DEFAULT_WEEKLY_CREDIT_LIMIT, note: '默认享 20,000 点/周额度，每周一 00:00 自动重置' },
+  { id: 'month_1', name: '月卡会员（30 天）', monthlyPriceCny: 6, weeklyCredits: DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT, note: '闲鱼可购买月卡，周额度为普通用户的 10 倍（200,000 点/周）；暂不支持季卡和年卡' },
 ]);
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;

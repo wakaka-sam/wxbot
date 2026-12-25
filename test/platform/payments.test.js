@@ -401,25 +401,31 @@ test('闲鱼月卡兑换码全流程：批量生码导出、微信/免登链接�
     assert.equal(r3.status, 200);
     assert.equal(r3.data.wallet.remainingDays, 60);
 
-    // Dynamic fulfill API issues 90-day quarterly card idempotently -> stacks to 150 days!
+    // Only monthly pass (month_1) is offered; quarter/year plans are not supported
+    const summaryData = (await bob.request('/api/payments/summary')).data;
+    assert.deepEqual(summaryData.plans.map(p => p.id), ['month_1']);
+    assert.equal((await admin.request('/api/admin/payments/redeem-codes/batch', { planId: 'month_3', count: 1 })).status, 400);
+    assert.equal((await admin.request('/api/admin/payments/redeem-codes/batch', { planId: 'year_1', count: 1 })).status, 400);
+
+    // Dynamic fulfill API issues 30-day monthly card idempotently -> stacks to 90 days!
     const issued = await fetch(`${f.base}/api/payments/fulfill/issue-code`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fulfillSecret}` },
-      body: JSON.stringify({ externalOrderId: 'XY-MONTH-001', planId: 'month_3', channel: 'xianyu' }),
+      body: JSON.stringify({ externalOrderId: 'XY-MONTH-001', planId: 'month_1', channel: 'xianyu' }),
     });
     assert.equal(issued.status, 201);
     const issuedData = await issued.json();
-    assert.equal(issuedData.durationDays, 90);
+    assert.equal(issuedData.durationDays, 30);
     const retry = await fetch(`${f.base}/api/payments/fulfill/issue-code`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fulfillSecret}` },
-      body: JSON.stringify({ externalOrderId: 'XY-MONTH-001', planId: 'month_3', channel: 'xianyu' }),
+      body: JSON.stringify({ externalOrderId: 'XY-MONTH-001', planId: 'month_1', channel: 'xianyu' }),
     });
     assert.equal((await retry.json()).duplicate, true);
 
     const r4 = await bob.request('/api/payments/redeem', { code: issuedData.code });
     assert.equal(r4.status, 200);
-    assert.equal(r4.data.wallet.remainingDays, 150);
+    assert.equal(r4.data.wallet.remainingDays, 90);
   } finally {
     await f.close();
   }
