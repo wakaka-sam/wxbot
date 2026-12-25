@@ -59,6 +59,7 @@ $('#notifications-open').onclick=()=>{setSidebar(false);void withGuestAction(()=
 $('#webhooks-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'webhooks'});});};
 $('#billing-open').onclick=()=>{setSidebar(false);if(!user){void navigate({view:'auth',tab:'login'});return;}void navigate({view:'workspace',dialog:'billing'});};
 $('#billing-limit-topup').onclick=()=>{void navigate({view:'workspace',dialog:'billing'});};
+$('#quota-limit-view').onclick=()=>{void openUsageDialog();};
 $('#usage-open-billing').onclick=()=>{autoCloseDialogs.add($('#usage-dialog'));$('#usage-dialog').close();void navigate({view:'workspace',dialog:'billing'});};
 $('#todos-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'todos'});});};
 $('#collections-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'collections'});});};
@@ -241,12 +242,12 @@ function renderChat(){
  uploads.render();commandMenu.refresh();
  for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#billing-open','#todos-open','#collections-open','#guide-open'])$(s).hidden=!selected||readOnly||mode!=='workspace';
  renderAdminDetail();renderUsageCard();$('#files-open').hidden=!selected;const empty=!selected;$('#chat-empty').hidden=!empty;$('#chat-content').hidden=empty;
- if(mode==='dashboard'){$('#chat-title').textContent='数据看板';$('#chat-subtitle').textContent='仅管理员可见 · 运营与运行监控';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;updateGuestBanner(null);return;}
- if(mode==='ops'){$('#chat-title').textContent='运营平台';$('#chat-subtitle').textContent='仅管理员可见 · 微信站内信发送与投递追踪';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;updateGuestBanner(null);return;}
+ if(mode==='dashboard'){$('#chat-title').textContent='数据看板';$('#chat-subtitle').textContent='仅管理员可见 · 运营与运行监控';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;$('#quota-limit-gate').hidden=true;updateGuestBanner(null);return;}
+ if(mode==='ops'){$('#chat-title').textContent='运营平台';$('#chat-subtitle').textContent='仅管理员可见 · 微信站内信发送与投递追踪';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;$('#quota-limit-gate').hidden=true;updateGuestBanner(null);return;}
  if(!user&&mode==='workspace'){
   for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#billing-open','#todos-open','#collections-open','#guide-open'])$(s).hidden=false;
   $('#files-open').hidden=false;$('#chat-empty').hidden=true;$('#chat-content').hidden=false;
-  $('#readonly-banner').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;$('#chat-controls').hidden=true;$('#rename-open').hidden=true;
+  $('#readonly-banner').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;$('#quota-limit-gate').hidden=true;$('#chat-controls').hidden=true;$('#rename-open').hidden=true;
   $('#chat-title').textContent='我的助手';$('#chat-subtitle').textContent='未连接微信';
   $('#pair-open').hidden=false;$('#pair-open').disabled=busy;$('#pair-open').textContent='连接微信';$('#pair-open').classList.remove('connected');
   $('#connection-gate').hidden=false;$('#gate-connect').disabled=busy;
@@ -259,19 +260,22 @@ function renderChat(){
   updateGuestBanner(null);
   return;
  }
- if(empty){$('#chat-title').textContent=mode==='admin'?'用户与会话':'我的助手';$('#chat-subtitle').textContent='';$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;updateGuestBanner(null);return;}
+ if(empty){$('#chat-title').textContent=mode==='admin'?'用户与会话':'我的助手';$('#chat-subtitle').textContent='';$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;$('#quota-limit-gate').hidden=true;updateGuestBanner(null);return;}
  const a=selected,disabled=readOnly||mode!=='workspace',connected=canChat();
  const gt=user?.role==='guest'?a.guestTurns:null,limitReached=Boolean(gt?.exceeded);
  const billingBlocked=Boolean(a.wallet?.blocked);
+ const wq=a.weeklyQuota,quotaBlocked=Boolean(wq?.exceeded);
  $('#chat-title').textContent=mode==='admin'?`${adminUsers.find(u=>u.id===adminScope)?.username||'用户'} · ${a.name}`:a.name;$('#chat-subtitle').textContent=phaseNames[a.connection.phase]||a.connection.phase;
  $('#readonly-banner').hidden=!disabled;$('#chat-controls').hidden=disabled;renderModelControls();$('#rename-open').hidden=disabled;$('#pair-open').hidden=disabled;$('#pair-open').disabled=busy;
  $('#pair-open').textContent=connected?'微信已连接':'连接微信';$('#pair-open').classList.toggle('connected',connected);
  $('#connection-gate').hidden=disabled||connected;$('#gate-connect').disabled=busy;
  $('#guest-limit-gate').hidden=disabled||!limitReached;
  $('#billing-limit-gate').hidden=disabled||limitReached||!billingBlocked;
+ $('#quota-limit-gate').hidden=disabled||limitReached||billingBlocked||!quotaBlocked;
+ if(quotaBlocked&&$('#quota-limit-detail'))$('#quota-limit-detail').textContent=`本周已用 ${Number(wq.used||0).toLocaleString('zh-CN')} / ${Number(wq.limit||0).toLocaleString('zh-CN')} 点，将于 ${wq.weekResetLabel}（北京时间）自动重置；仍可发送 /quota 查看明细。`;
  updateGuestBanner(gt);
  const inputText=pendingSend?.text||$('#chat-input').value,isCmd=Boolean(parseCommand(inputText));
- $('#chat-input').disabled=disabled;$('#send').disabled=disabled||((limitReached||billingBlocked)&&!isCmd)||(!connected&&!isCmd)||sending||uploads.busy();$('#commands-open').disabled=disabled||sending||Boolean(pendingSend);
+ $('#chat-input').disabled=disabled;$('#send').disabled=disabled||((limitReached||billingBlocked||quotaBlocked)&&!isCmd)||(!connected&&!isCmd)||sending||uploads.busy();$('#commands-open').disabled=disabled||sending||Boolean(pendingSend);
  $('#send').textContent=sending?'…':pendingSend?'重试':'↑';
  $('#interrupt').hidden=disabled||!a.running;
  $('#chat-input').placeholder=limitReached?'游客 30 轮体验已用完，请绑定账号继续对话（仍可输入 /account）…':!connected?'可输入 /help 或 /status，连接微信后聊天…':a.running?'补充新的想法…':'给助手发消息…';
@@ -318,12 +322,13 @@ function renderUsageCard(){
  const card=$('#usage-card');
  if(!card)return;
  if(!selected||readOnly||mode!=='workspace'){card.hidden=true;return;}
- const u=selected.usageSummary,p=selected.modelPricing;
+ const u=selected.usageSummary,p=selected.modelPricing,wq=selected.weeklyQuota;
  card.hidden=false;
  $('#usage-today').textContent=Number(u?.todayCredits||0).toLocaleString('zh-CN');
  $('#usage-month').textContent=Number(u?.monthCredits||0).toLocaleString('zh-CN');
  const rate=p?`${p.tierLabel} ${p.rateLabel}`:'1x';
- $('#usage-rate').textContent=`当前模型 ${rate} · 点击查看明细`;
+ const quotaHint=wq?.enabled?(wq.exempt?`本周 ${Number(wq.used||0).toLocaleString('zh-CN')} 点（不限额）`:`本周 ${Number(wq.used||0).toLocaleString('zh-CN')}/${Number(wq.limit||0).toLocaleString('zh-CN')} 点`):`当前模型 ${rate}`;
+ $('#usage-rate').textContent=`${quotaHint} · 点击查看明细`;
 }
 async function openUsageDialog(){
  if(!selected)return;
@@ -334,11 +339,13 @@ async function openUsageDialog(){
  if(!dlg.open)dlg.showModal();
  try{
   const data=await api(`/assistants/${selected.id}/usage`);
-  const u=data.usage,cp=data.currentPricing;
+  const u=data.usage,cp=data.currentPricing,wq=data.weeklyQuota;
   modelLine.textContent=`当前模型：${data.currentModel||'默认'}${cp?` [${cp.tierLabel}·${cp.rateLabel}${cp.priceLabel?` · ${cp.priceLabel}`:''}]`:''}`;
   const makeKpi=(label,val,sub)=>{const box=document.createElement('div');box.className='usage-kpi';const l=document.createElement('span');l.textContent=label;const s=document.createElement('strong');s.textContent=`${Number(val||0).toLocaleString('zh-CN')} 点`;const m=document.createElement('small');m.textContent=sub;box.append(l,s,m);return box;};
+  const weekSub=wq?.enabled?(wq.exempt?`${u.week?.turns||0} 轮 · 不限额`:`上限 ${Number(wq.limit).toLocaleString('zh-CN')} · 剩 ${Number(wq.remaining).toLocaleString('zh-CN')}`):`${u.week?.turns||0} 轮`;
   kpis.replaceChildren(
    makeKpi('今日已用',u.today.credits,`${u.today.turns} 轮`),
+   makeKpi(`本周（${u.weekRangeLabel||'本周'}）`,wq?.used??u.week?.credits??0,weekSub),
    makeKpi(`本月（${u.monthKey}）`,u.month.credits,`${u.month.turns} 轮`),
    makeKpi('累计已用',u.total.credits,`${u.total.turns} 轮`)
   );
@@ -355,7 +362,7 @@ async function openUsageDialog(){
     row.append(left,right);return row;
    }));
   }
-  note.textContent='发送 /modellist 查看全部模型倍率。';
+  note.textContent=wq?.enabled?(wq.exempt?`管理员/白名单免周限额；每周一 00:00（北京时间）刷新统计。`:`每周额度上限 ${Number(wq.limit).toLocaleString('zh-CN')} 点，将于 ${wq.weekResetLabel}（北京时间）自动重置；发送 /quota 可随时查询。`):'发送 /modellist 查看全部模型倍率。';
  }catch(error){
   modelLine.textContent=error.message||'读取点数明细失败';
  }
@@ -444,7 +451,7 @@ function renderMessages(){const scroll=$('#message-scroll'),follow=scroll.scroll
 async function selectAssistant(id){if(selected?.id===id)return;workspaceTools.reset();organizer.reset();const version=++selectionVersion;if(selected)drafts.set(selected.id,{text:$('#chat-input').value,pending:pendingSend});stream?.close();stream=null;selected=null;messages.clear();hasMore=false;pendingSend=null;renderMessages();renderChat();try{const data=await api(`/assistants/${id}`);if(version!==selectionVersion)return;selected=data.assistant;readOnly=data.readOnly||mode!=='workspace';const draft=drafts.get(id);$('#chat-input').value=draft?.text||'';pendingSend=draft?.pending||null;$('#send-error').hidden=true;render();const history=await api(`/assistants/${id}/messages`);if(version!==selectionVersion)return;hasMore=history.hasMore;mergeMessages(history.messages);connectStream(id,version);if(!readOnly&&mode==='workspace')void loadModels(id);}catch(error){if(version===selectionVersion)toast(error.message);}}
 function connectStream(id,version){const current=stream=new EventSource(`/api/assistants/${id}/events`);const valid=()=>stream===current&&version===selectionVersion;current.addEventListener('snapshot',e=>{if(!valid())return;const data=JSON.parse(e.data);selected=data.assistant;readOnly=data.readOnly||mode!=='workspace';mergeMessages(data.messages);renderChat();$('#connection-status').textContent='实时对话已连接';});current.addEventListener('update',e=>{if(!valid())return;const event=JSON.parse(e.data);if(event.type==='message')mergeMessages([event.data]);if(event.type==='assistant'){const wasAllowed=Boolean(selected?.canSwitchModel);selected=event.data;assistants=assistants.map(a=>a.id===id?selected:a);render();if(!wasAllowed&&selected?.canSwitchModel&&!readOnly&&mode==='workspace')void loadModels(id);}if(event.type==='webhooks'||event.type==='delivery')webhookManager.onLiveUpdate();if(event.type==='error')toast(event.data.message);if(event.type==='status')$('#chat-status').textContent=event.data.message;});current.onerror=()=>{if(valid())$('#connection-status').textContent='实时连接中断，正在重连';};}
 $('#load-history').onclick=async()=>{if(!selected||historyBusy)return;historyBusy=true;const id=selected.id;const oldest=Math.min(...[...messages.values()].map(m=>m.seq));const scroll=$('#message-scroll'),oldHeight=scroll.scrollHeight;try{const data=await api(`/assistants/${id}/messages?before=${oldest}`);if(selected?.id!==id)return;hasMore=data.hasMore;mergeMessages(data.messages);renderMessages();scroll.scrollTop+=scroll.scrollHeight-oldHeight;}catch(error){toast(error.message);}finally{historyBusy=false;}};
-$('#chat-form').onsubmit=async e=>{e.preventDefault();if(!user&&mode==='workspace'){const raw=$('#chat-input').value.trim();if(!raw||!parseCommand(raw))return;if(!(await ensureGuestSession()))return;}if(!selected||(!canChat()&&!parseCommand(pendingSend?.text||$('#chat-input').value))||sending||uploads.busy()||readOnly||mode!=='workspace')return;const id=selected.id,text=$('#chat-input').value.trim();if(!text&&!uploads.ids().length&&!pendingSend)return;pendingSend||={text,attachments:uploads.ids(),requestId:newRequestId()};const pending=pendingSend;sending=true;$('#send-error').hidden=true;renderChat();try{const data=await api(`/assistants/${id}/messages`,pending);if(selected?.id===id){mergeMessages([data.message,...(data.reply?[data.reply]:[])]);commandMenu.reset();uploads.clear(id,pending.attachments||[]);if($('#chat-input').value.trim()===pending.text)$('#chat-input').value='';pendingSend=null;if(user?.role==='guest')void refreshList();}else{uploads.clear(id,pending.attachments||[]);drafts.delete(id);}}catch(error){if(selected?.id===id){$('#send-error').hidden=false;$('#send-error').textContent=error.message;if(error.code==='GUEST_TURN_LIMIT'||error.code==='INSUFFICIENT_CREDITS'||error.code==='MEMBERSHIP_REQUIRED')void refreshList();}if(selected?.id===id&&error.status&&error.status<500)pendingSend=null;}finally{if(selected?.id===id){sending=false;renderChat();}}};
+$('#chat-form').onsubmit=async e=>{e.preventDefault();if(!user&&mode==='workspace'){const raw=$('#chat-input').value.trim();if(!raw||!parseCommand(raw))return;if(!(await ensureGuestSession()))return;}if(!selected||(!canChat()&&!parseCommand(pendingSend?.text||$('#chat-input').value))||sending||uploads.busy()||readOnly||mode!=='workspace')return;const id=selected.id,text=$('#chat-input').value.trim();if(!text&&!uploads.ids().length&&!pendingSend)return;pendingSend||={text,attachments:uploads.ids(),requestId:newRequestId()};const pending=pendingSend;sending=true;$('#send-error').hidden=true;renderChat();try{const data=await api(`/assistants/${id}/messages`,pending);if(selected?.id===id){mergeMessages([data.message,...(data.reply?[data.reply]:[])]);commandMenu.reset();uploads.clear(id,pending.attachments||[]);if($('#chat-input').value.trim()===pending.text)$('#chat-input').value='';pendingSend=null;if(user?.role==='guest')void refreshList();}else{uploads.clear(id,pending.attachments||[]);drafts.delete(id);}}catch(error){if(selected?.id===id){$('#send-error').hidden=false;$('#send-error').textContent=error.message;if(error.code==='GUEST_TURN_LIMIT'||error.code==='INSUFFICIENT_CREDITS'||error.code==='MEMBERSHIP_REQUIRED'||error.code==='WEEKLY_QUOTA_EXCEEDED')void refreshList();}if(selected?.id===id&&error.status&&error.status<500)pendingSend=null;}finally{if(selected?.id===id){sending=false;renderChat();}}};
 $('#chat-input').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('#chat-form').requestSubmit();}};
 $('#interrupt').onclick=async()=>{try{await api(`/assistants/${selected.id}/interrupt`,{});}catch(error){toast(error.message);}};
 $('#rename-open').onclick=()=>{setSidebar(false);$('#assistant-name').value=selected.name;$('#name-error').hidden=true;$('#name-dialog').showModal();};

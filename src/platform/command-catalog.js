@@ -6,7 +6,7 @@ export const COMMANDS=[
  {name:'collection',summary:'查询收藏、标签和稍后读',usage:'/collection [list|unread]；/collection show|read|unread|delete ID；/collection tags ID 标签1,标签2；/collection search 关键词；/collection tag 标签；/collection export',example:'/collection unread'},
  {name:'help',summary:'查看全部命令和用法',usage:'/help [命令名]',example:'/help task'},
  {name:'status',summary:'查看连接、执行、队列、点数和微信额度',usage:'/status',example:'/status'},
- {name:'usage',summary:'查看个人点数用量',usage:'/usage',example:'/usage'},
+ {name:'usage',summary:'查看每周额度上限与点数用量（别名 /quota）',usage:'/quota 或 /usage',example:'/quota'},
  {name:'pay',summary:'查看月卡有效期与开通续费入口',usage:'/pay',example:'/pay'},
  {name:'redeem',summary:'使用月卡兑换码（如闲鱼卡密）开通或续期',usage:'/redeem <兑换码>',example:'/redeem WX-A3K9-M7Q2-8N4P'},
  {name:'settings',summary:'查看模型、时区和功能限制',usage:'/settings',example:'/settings'},

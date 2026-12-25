@@ -526,10 +526,12 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     if(action==='usage'){
       const runtime=engine.runtimes.get(id);
       const currentModel=assistantModel(store,id,runtime);
+      const owner=store.user(a.user_id);
       return send(200,{
         currentModel,
         currentPricing:modelPricing(currentModel),
         usage:summarizeAssistantCredits(store.db,id),
+        weeklyQuota:engine.weeklyQuotaForUser(owner),
         wallet:engine.payments.walletSummary(a.user_id),
         plans:engine.payments.plans,
         suggestedPlans:SUGGESTED_PLANS,

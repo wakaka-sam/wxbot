@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fixture, register, create } from './helpers.js';
-import { modelPricing, calculateCredits, calculateCostUsd, resolveCreditsScope } from '../../src/platform/credits.js';
+import { fixture, register, create, until } from './helpers.js';
+import { modelPricing, calculateCredits, calculateCostUsd, resolveCreditsScope, shanghaiBoundaries, DEFAULT_WEEKLY_CREDIT_LIMIT } from '../../src/platform/credits.js';
 
 const post = (client, id, text) => client.request(`/api/assistants/${id}/messages`, { text });
 
@@ -164,6 +164,112 @@ test('/usage、/status、GET /usage 与管理员看板仅统计 2026-12-17 起 C
     assert.equal(aliceDir.credits.last7d, 447);
     assert.equal(aliceDir.credits.total, 447);
     assert.equal(aliceDir.credits.costUsd, 0.45);
+  } finally {
+    await f.close();
+  }
+});
+
+test('每周额度上限（默认 20,000 点）：/quota 查询、跨周边界、双端拦截、智能任务暂停与管理员豁免', async () => {
+  assert.equal(DEFAULT_WEEKLY_CREDIT_LIMIT, 20000);
+  // Check Monday 00:00 CST boundary including cross-month week (2027-01-01 Friday -> week starts Monday 2026-12-28)
+  const crossMonth = shanghaiBoundaries(Date.parse('2027-01-01T10:00:00+08:00'));
+  assert.equal(crossMonth.weekStart, '2026-12-27T16:00:00.000Z');
+  assert.equal(crossMonth.weekRangeLabel, '12-28 ~ 01-03');
+  assert.equal(crossMonth.weekResetLabel, '2027-01-04 00:00');
+  // Sunday 23:30 CST belongs to current week, Monday 00:05 CST starts new week
+  const sunNight = shanghaiBoundaries(Date.parse('2026-12-27T23:30:00+08:00'));
+  const monMorning = shanghaiBoundaries(Date.parse('2026-12-28T00:05:00+08:00'));
+  assert.equal(sunNight.weekStart, '2026-12-20T16:00:00.000Z');
+  assert.equal(monMorning.weekStart, '2026-12-27T16:00:00.000Z');
+
+  const f = await fixture();
+  try {
+    const alice = await register(f, 'alice');
+    const aid = await create(alice, 'Alice助手');
+    const rt = f.app.engine.runtimes.get(aid);
+    await rt.channel.pair();
+
+    const admin = f.client();
+    await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' });
+    const adminAid = await create(admin, 'Admin助手');
+    await f.app.engine.runtimes.get(adminAid).channel.pair();
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const { weekStart } = shanghaiBoundaries(nowMs);
+    const lastWeekIso = new Date(Date.parse(weekStart) - 3600_000).toISOString();
+
+    // Record 25,000 credits in LAST week (before Monday 00:00 CST) -> must NOT count toward this week!
+    // gpt-6.3-astra: 1M input ($8) + 425K output ($17) = $25 -> 25,000 credits
+    f.app.store.recordTokenUsage(aid, {
+      harness: 'codex', model: 'gpt-6.3-astra',
+      inputTokens: 1_000_000, cachedReadTokens: 0, outputTokens: 425_000, totalTokens: 1_425_000, createdAt: lastWeekIso,
+    });
+
+    // Under weekly cap: /quota shows 0 / 20,000, chat still allowed
+    const beforeQuota = await post(alice, aid, '/quota');
+    assert.equal(beforeQuota.status, 202);
+    assert.match(beforeQuota.data.reply.text, /每周额度：已用 0 点 \/ 20,000 点（剩余 20,000 点 · 0%/);
+    const okChat = await post(alice, aid, '正常对话');
+    assert.equal(okChat.status, 202);
+    await until(() => f.fake.runs.length === 1 && !rt.draining);
+
+    // Push alice over 20,000 credits THIS week (20,500 credits)
+    // gpt-6.3-astra: 1M input ($8) + 312.5K output ($12.5) = $20.5 -> 20,500 credits
+    f.app.store.recordTokenUsage(aid, {
+      harness: 'codex', model: 'gpt-6.3-astra',
+      inputTokens: 1_000_000, cachedReadTokens: 0, outputTokens: 312_500, totalTokens: 1_312_500, createdAt: nowIso,
+    });
+
+    // Snapshot & GET /usage report exceeded weeklyQuota
+    const snap = (await alice.request(`/api/assistants/${aid}`)).data.assistant;
+    assert.equal(snap.weeklyQuota.limit, 20000);
+    assert.equal(snap.weeklyQuota.used, 20500);
+    assert.equal(snap.weeklyQuota.remaining, 0);
+    assert.equal(snap.weeklyQuota.exceeded, true);
+
+    const usageApi = await alice.request(`/api/assistants/${aid}/usage`);
+    assert.equal(usageApi.status, 200);
+    assert.equal(usageApi.data.weeklyQuota.exceeded, true);
+    assert.equal(usageApi.data.weeklyQuota.used, 20500);
+
+    // Web chat blocked with 429 WEEKLY_QUOTA_EXCEEDED
+    const webBlocked = await post(alice, aid, '超限后网页发消息');
+    assert.equal(webBlocked.status, 429);
+    assert.equal(webBlocked.data.code, 'WEEKLY_QUOTA_EXCEEDED');
+    assert.match(webBlocked.data.error, /20,000 点/);
+
+    // /quota still works while blocked!
+    const quotaWhileBlocked = await post(alice, aid, '/quota');
+    assert.equal(quotaWhileBlocked.status, 202);
+    assert.match(quotaWhileBlocked.data.reply.text, /每周额度：已用 20,500 点 \/ 20,000 点（已达上限/);
+
+    // WeChat chat blocked with quota notice, model NOT called
+    const sentBefore = f.fake.sent.length;
+    rt.channel.input('超限后微信发消息', 'wx-quota-1');
+    await until(() => f.fake.sent.length > sentBefore && !rt.delivering);
+    assert.equal(f.fake.runs.length, 1); // still 1, no new run!
+    assert.match(f.fake.sent.at(-1).text, /本周额度已达上限/);
+    assert.match(f.fake.sent.at(-1).text, /\/quota/);
+
+    // Scheduled agent task is skipped while reminder still runs
+    const dueAt = new Date(nowMs + 5000).toISOString();
+    f.app.engine.schedules.request(aid, { action: 'add', requestId: 'quota-test-agent-1', name: '智能任务', mode: 'agent', prompt: '查天气', spec: { type: 'once', at: dueAt } }, nowMs);
+    f.app.engine.schedules.request(aid, { action: 'add', requestId: 'quota-test-rem-1', name: '喝水提醒', mode: 'reminder', prompt: '喝水', spec: { type: 'once', at: dueAt } }, nowMs);
+    f.app.engine.tickSchedules(nowMs + 10_000);
+    await until(() => f.fake.sent.some(s => s.text.includes('喝水')) && !rt.delivering);
+    assert.equal(f.fake.runs.length, 1); // agent task did not invoke model
+
+    // Admin is exempt even with > 20,000 credits this week
+    f.app.store.recordTokenUsage(adminAid, {
+      harness: 'codex', model: 'gpt-6.3-astra',
+      inputTokens: 1_000_000, cachedReadTokens: 0, outputTokens: 425_000, totalTokens: 1_425_000, createdAt: nowIso,
+    });
+    const adminQuota = await post(admin, adminAid, '/quota');
+    assert.match(adminQuota.data.reply.text, /管理员 \/ 白名单不限额/);
+    const adminChat = await post(admin, adminAid, '管理员照常对话');
+    assert.equal(adminChat.status, 202);
+    await until(() => f.fake.runs.length === 2);
   } finally {
     await f.close();
   }

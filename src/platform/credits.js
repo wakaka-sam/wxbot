@@ -9,6 +9,7 @@ export const BASE_INPUT_USD_PER_M = 0.10; // gpt-6-luna = 1x baseline
 
 export const DEFAULT_CREDITS_SINCE = '2026-12-17'; // Asia/Shanghai 00:00:00
 export const DEFAULT_CREDITS_HARNESS = 'codex';
+export const DEFAULT_WEEKLY_CREDIT_LIMIT = 20000;
 
 export const TIER_LABELS = Object.freeze({
   light: '经济',
@@ -252,13 +253,33 @@ function matchesScope(row, scope) {
   return true;
 }
 
+export function resolveWeeklyCreditLimit(raw = process.env.PLATFORM_WEEKLY_CREDIT_LIMIT) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_WEEKLY_CREDIT_LIMIT;
+  const s = String(raw).trim().toLowerCase();
+  if (['0', 'off', 'none', 'false', 'unlimited'].includes(s)) return 0;
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_WEEKLY_CREDIT_LIMIT;
+  return Math.floor(n);
+}
+
 export function shanghaiBoundaries(now = Date.now()) {
   const shifted = new Date(now + SHANGHAI_OFFSET_MS);
   const todayKey = shifted.toISOString().slice(0, 10);
   const monthKey = todayKey.slice(0, 7);
-  const todayStart = new Date(Date.parse(`${todayKey}T00:00:00.000Z`) - SHANGHAI_OFFSET_MS).toISOString();
+  const todayStartMs = Date.parse(`${todayKey}T00:00:00.000Z`) - SHANGHAI_OFFSET_MS;
+  const todayStart = new Date(todayStartMs).toISOString();
   const monthStart = new Date(Date.parse(`${monthKey}-01T00:00:00.000Z`) - SHANGHAI_OFFSET_MS).toISOString();
-  return { todayKey, monthKey, todayStart, monthStart };
+  // Monday 00:00:00 Asia/Shanghai
+  const daysSinceMonday = (shifted.getUTCDay() + 6) % 7;
+  const weekStartMs = todayStartMs - daysSinceMonday * 86_400_000;
+  const weekResetAt = weekStartMs + 7 * 86_400_000;
+  const weekStart = new Date(weekStartMs).toISOString();
+  const weekStartShifted = new Date(weekStartMs + SHANGHAI_OFFSET_MS);
+  const weekEndShifted = new Date(weekResetAt - 1 + SHANGHAI_OFFSET_MS);
+  const weekResetShifted = new Date(weekResetAt + SHANGHAI_OFFSET_MS);
+  const weekRangeLabel = `${weekStartShifted.toISOString().slice(5, 10)} ~ ${weekEndShifted.toISOString().slice(5, 10)}`;
+  const weekResetLabel = `${weekResetShifted.toISOString().slice(0, 10)} 00:00`;
+  return { todayKey, monthKey, todayStart, monthStart, weekStart, weekResetAt, weekRangeLabel, weekResetLabel };
 }
 
 function emptyBucket() {
@@ -275,19 +296,67 @@ function addToBucket(bucket, row, credits, costUsd) {
   bucket.outputTokens += Number(row.output_tokens) || 0;
 }
 
-export function assistantCreditPreview(db, assistantId, { now = Date.now(), overrides, since, harness } = {}) {
-  const { todayKey, monthKey, todayStart, monthStart } = shanghaiBoundaries(now);
+export function summarizeUserWeeklyQuota(db, user, { now = Date.now(), limit, exempt = false, overrides, since, harness } = {}) {
+  const { weekStart, weekResetAt, weekRangeLabel, weekResetLabel } = shanghaiBoundaries(now);
+  const resolvedLimit = limit !== undefined ? Math.max(0, Math.floor(Number(limit) || 0)) : resolveWeeklyCreditLimit();
+  const enabled = resolvedLimit > 0;
+  const isExempt = Boolean(exempt || user?.role === 'admin');
   const scope = resolveCreditsScope({ since, harness });
-  const floorStart = scope.sinceIso && scope.sinceIso > monthStart ? scope.sinceIso : monthStart;
+  const floorStart = scope.sinceIso && scope.sinceIso > weekStart ? scope.sinceIso : weekStart;
+  let used = 0;
+  let turns = 0;
+  if (user?.id) {
+    const rows = db.prepare(`
+      SELECT tu.harness, tu.model, tu.input_tokens, tu.cached_read_tokens, tu.cached_write_tokens, tu.output_tokens, tu.total_tokens, tu.created_at
+      FROM token_usage tu
+      JOIN assistants a ON a.id = tu.assistant_id
+      WHERE a.user_id = ? AND tu.created_at >= ?
+    `).all(user.id, floorStart);
+    for (const row of rows) {
+      if (!matchesScope(row, scope)) continue;
+      used += calculateCredits(row, { overrides });
+      turns += 1;
+    }
+  }
+  const remaining = enabled ? Math.max(0, resolvedLimit - used) : null;
+  const percent = enabled && resolvedLimit > 0 ? Math.min(100, Math.round((used / resolvedLimit) * 100)) : 0;
+  const exceeded = Boolean(enabled && !isExempt && used >= resolvedLimit);
+  return {
+    enabled,
+    exempt: isExempt,
+    limit: resolvedLimit,
+    used,
+    turns,
+    remaining,
+    percent,
+    exceeded,
+    weekStart,
+    weekResetAt,
+    weekRangeLabel,
+    weekResetLabel,
+  };
+}
+
+export function assistantCreditPreview(db, assistantId, { now = Date.now(), overrides, since, harness } = {}) {
+  const { todayKey, monthKey, todayStart, monthStart, weekStart, weekRangeLabel, weekResetLabel } = shanghaiBoundaries(now);
+  const scope = resolveCreditsScope({ since, harness });
+  const earliestWindow = weekStart < monthStart ? weekStart : monthStart;
+  const floorStart = scope.sinceIso && scope.sinceIso > earliestWindow ? scope.sinceIso : earliestWindow;
   const rows = db.prepare(
     'SELECT harness, model, input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, total_tokens, created_at FROM token_usage WHERE assistant_id=? AND created_at>=?'
   ).all(assistantId, floorStart);
-  let todayCredits = 0, monthCredits = 0, todayTurns = 0, monthTurns = 0;
+  let todayCredits = 0, weekCredits = 0, monthCredits = 0, todayTurns = 0, weekTurns = 0, monthTurns = 0;
   for (const row of rows) {
     if (!matchesScope(row, scope)) continue;
     const c = calculateCredits(row, { overrides });
-    monthCredits += c;
-    monthTurns += 1;
+    if (row.created_at >= monthStart) {
+      monthCredits += c;
+      monthTurns += 1;
+    }
+    if (row.created_at >= weekStart) {
+      weekCredits += c;
+      weekTurns += 1;
+    }
     if (row.created_at >= todayStart) {
       todayCredits += c;
       todayTurns += 1;
@@ -299,15 +368,19 @@ export function assistantCreditPreview(db, assistantId, { now = Date.now(), over
     harness: scope.harnessLabel,
     todayKey,
     monthKey,
+    weekRangeLabel,
+    weekResetLabel,
     todayCredits,
+    weekCredits,
     monthCredits,
     todayTurns,
+    weekTurns,
     monthTurns,
   };
 }
 
 export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), overrides, since, harness } = {}) {
-  const { todayKey, monthKey, todayStart, monthStart } = shanghaiBoundaries(now);
+  const { todayKey, monthKey, todayStart, monthStart, weekStart, weekRangeLabel, weekResetLabel } = shanghaiBoundaries(now);
   const scope = resolveCreditsScope({ since, harness });
   const rows = scope.sinceIso
     ? db.prepare(
@@ -318,6 +391,7 @@ export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), o
     ).all(assistantId);
 
   const today = emptyBucket();
+  const week = emptyBucket();
   const month = emptyBucket();
   const total = emptyBucket();
   const monthModelMap = new Map();
@@ -327,6 +401,9 @@ export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), o
     const costUsd = calculateCostUsd(row, { overrides });
     const credits = costUsd > 0 ? Math.max(1, Math.round(costUsd * CREDITS_PER_USD)) : 0;
     addToBucket(total, row, credits, costUsd);
+    if (row.created_at >= weekStart) {
+      addToBucket(week, row, credits, costUsd);
+    }
     if (row.created_at >= monthStart) {
       addToBucket(month, row, credits, costUsd);
       const modelId = String(row.model || 'unknown');
@@ -365,7 +442,10 @@ export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), o
     scope: { since: scope.sinceLabel, harness: scope.harnessLabel },
     todayKey,
     monthKey,
+    weekRangeLabel,
+    weekResetLabel,
     today,
+    week,
     month,
     total,
     monthByModel,
@@ -452,17 +532,29 @@ function mdCell(value) {
   return String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|').trim();
 }
 
-export function formatUsageCommandText(summary, { currentModel, isGuest = false, guestTurns = null, membershipLine = '' } = {}) {
+export function formatUsageCommandText(summary, { currentModel, isGuest = false, guestTurns = null, membershipLine = '', weeklyQuota = null } = {}) {
   const curPricing = modelPricing(currentModel);
   const lines = [
     '点数用量统计',
     `当前模型：${currentModel || '默认'} [${curPricing.tierLabel}·${curPricing.rateLabel} · ${curPricing.priceLabel}]`,
+  ];
+  if (weeklyQuota?.enabled) {
+    if (weeklyQuota.exempt) {
+      lines.push(`每周额度：本周已用 ${formatCredits(weeklyQuota.used)}（管理员 / 白名单不限额，重置时间：${weeklyQuota.weekResetLabel} 北京时间）`);
+    } else if (weeklyQuota.exceeded) {
+      lines.push(`每周额度：已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}（已达上限，将于 ${weeklyQuota.weekResetLabel} 北京时间自动重置）`);
+    } else {
+      lines.push(`每周额度：已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}（剩余 ${formatCredits(weeklyQuota.remaining)} · ${weeklyQuota.percent}%，${weeklyQuota.weekResetLabel} 北京时间重置）`);
+    }
+  }
+  lines.push(
     '| 周期 | 已用点数 | 对话轮数 |',
     '| --- | --- | --- |',
     `| 今日（${mdCell(summary.todayKey)}） | ${mdCell(formatCredits(summary.today.credits))} | ${summary.today.turns} 轮 |`,
+    ...(summary.week ? [`| 本周（${mdCell(summary.weekRangeLabel)}） | ${mdCell(formatCredits(summary.week.credits))} | ${summary.week.turns} 轮 |`] : []),
     `| 本月（${mdCell(summary.monthKey)}） | ${mdCell(formatCredits(summary.month.credits))} | ${summary.month.turns} 轮 |`,
     `| 累计 | ${mdCell(formatCredits(summary.total.credits))} | ${summary.total.turns} 轮 |`,
-  ];
+  );
   if (isGuest && guestTurns) {
     lines.push(`游客体验额度：已用 ${guestTurns.used}/${guestTurns.limit} 轮（剩余 ${guestTurns.remaining} 轮），绑定正式账号后解锁全模型切换。`);
   }

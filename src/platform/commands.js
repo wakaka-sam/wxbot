@@ -9,7 +9,7 @@ import {normalizeSchedule,nextSchedule} from './schedule-time.js';
 import {organizerCommand} from './organizer-commands.js';
 import {guideCommand} from './guide.js';
 import {assistantModel,assistantEffort,formatEffortLabel,canAssistantSwitchModel} from './models.js';
-import {assistantCreditPreview,formatCredits,formatUsageCommandText,modelPricing,summarizeAssistantCredits} from './credits.js';
+import {assistantCreditPreview,formatCredits,formatUsageCommandText,modelPricing,resolveWeeklyCreditLimit,summarizeAssistantCredits} from './credits.js';
 import { MAX_MEDIA_SIZE } from '../media.js';
 export {parseCommand};
 const states={active:'启用',paused:'暂停',queued:'等待执行',completed:'结束',cancelled:'取消',pending:'排队',running:'执行中',done:'完成',failed:'失败',interrupted:'中断'};
@@ -34,7 +34,7 @@ const invalid=message=>{throw new AppError(400,message);};
 function help(name='',{canSwitchModel=false}={}){
  const available=visibleCommands({canSwitchModel});
  name=name.replace(/^\//,'').toLowerCase();name=COMMAND_ALIASES[name]||name;
- if(name){const c=available.find(c=>c.name===name);if(!c)invalid('没有这个命令。发送 /help 查看全部命令。');return `${c.summary}\n用法：${c.usage}\n示例：${c.example}`+(name==='task'?'\nID 支持至少 8 位的唯一前缀，先用 /tasks 查询。run 会真实执行并发送结果，不改变原计划；cancel 取消整个规则，pause 暂停后可恢复。history 返回最近 3 次执行，带游标可翻页。':name==='stop'?'\n保留会话和文件；周期规则仍启用，暂停周期请用 /task ID pause。已经产生的外部操作不会撤销。':name==='remind'?'\n默认北京时间。m=分钟，h=小时，d=天。workdays 仅周一至周五，不判断法定节假日。正文原样发送，不调用模型。':name==='settings'?(canSwitchModel?'\n参数只读，不能通过 /settings 修改；切换模型请用 /model 与 /modellist。':'\n参数只读，不能通过 /settings 修改。'):name==='model'?'\n支持输入模型 ID、显示名或 /modellist 中的编号；/model default 恢复默认模型。切换不打断当前回复，从下一轮对话生效并保留上下文。':name==='modellist'?'\n默认缓存 5 分钟；加 refresh（/modellist refresh）可立即重新拉取，并显示各模型点数倍率。':name==='effort'?'\n可选 low（低）、medium（中）、high（高，默认）、xhigh（极高）或 default；别名 /think。切换不打断当前回复，从下一轮生效。':name==='feedback'?'\n直接将建议、Bug 或体验问题提交给管理员；别名 /fb。':name==='usage'?'\n查看今日、本月及累计点数与模型消耗明细。别名：/credits、/quota。':name==='pay'?'\n查看当前月卡状态、可选套餐、闲鱼购码与开通链接。别名：/recharge、/billing、/topup。':name==='redeem'?'\n输入月卡兑换码开通或续期（多张自动顺延）；支持直接粘贴整段发货文本自动识别兑换码。别名：/code、/cdk。':'');}
+ if(name){const c=available.find(c=>c.name===name);if(!c)invalid('没有这个命令。发送 /help 查看全部命令。');return `${c.summary}\n用法：${c.usage}\n示例：${c.example}`+(name==='task'?'\nID 支持至少 8 位的唯一前缀，先用 /tasks 查询。run 会真实执行并发送结果，不改变原计划；cancel 取消整个规则，pause 暂停后可恢复。history 返回最近 3 次执行，带游标可翻页。':name==='stop'?'\n保留会话和文件；周期规则仍启用，暂停周期请用 /task ID pause。已经产生的外部操作不会撤销。':name==='remind'?'\n默认北京时间。m=分钟，h=小时，d=天。workdays 仅周一至周五，不判断法定节假日。正文原样发送，不调用模型。':name==='settings'?(canSwitchModel?'\n参数只读，不能通过 /settings 修改；切换模型请用 /model 与 /modellist。':'\n参数只读，不能通过 /settings 修改。'):name==='model'?'\n支持输入模型 ID、显示名或 /modellist 中的编号；/model default 恢复默认模型。切换不打断当前回复，从下一轮对话生效并保留上下文。':name==='modellist'?'\n默认缓存 5 分钟；加 refresh（/modellist refresh）可立即重新拉取，并显示各模型点数倍率。':name==='effort'?'\n可选 low（低）、medium（中）、high（高，默认）、xhigh（极高）或 default；别名 /think。切换不打断当前回复，从下一轮生效。':name==='feedback'?'\n直接将建议、Bug 或体验问题提交给管理员；别名 /fb。':name==='usage'?'\n查看每周额度上限（默认 20,000 点/周，每周一 00:00 重置）、今日、本月及累计点数与模型消耗明细。别名：/quota、/credits。':name==='pay'?'\n查看当前月卡状态、可选套餐、闲鱼购码与开通链接。别名：/recharge、/billing、/topup。':name==='redeem'?'\n输入月卡兑换码开通或续期（多张自动顺延）；支持直接粘贴整段发货文本自动识别兑换码。别名：/code、/cdk。':'');}
  return '快捷命令\n'+available.map(c=>`/${c.name} — ${c.summary}`).join('\n')+'\n\n/help 命令名 查看示例；例如 /help remind。\n命令请单独发送，不携带附件。查询不会打断当前回复。\n如需把 / 开头的内容当普通聊天，使用双斜杠，例如 //status。';
 }
 function resolveTask(engine,id,ref){
@@ -181,8 +181,9 @@ function perform(engine,id,command,requestId,now,source){
   const summary=summarizeAssistantCredits(engine.store.db,id,{now});
   const limit=RUNTIME_LIMITS.guestTurnLimit||30,used=u?.role==='guest'?engine.store.guestTurnsUsed(id):0;
   const w=engine.payments.walletSummary(u.id);
+  const weeklyQuota=engine.weeklyQuotaForUser(u,now);
   const membershipLine=(w.enforced||w.active)?`月卡状态：${w.exempt?'白名单免计费':w.active?`剩余 ${w.remainingDays} 天（到期 ${w.planExpiresLabel}）`:'未开通或已到期'}（发送 /pay 续费）`:'';
-  const text=formatUsageCommandText(summary,{currentModel:curModel,isGuest:u?.role==='guest',guestTurns:u?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used)}:null,membershipLine});
+  const text=formatUsageCommandText(summary,{currentModel:curModel,isGuest:u?.role==='guest',guestTurns:u?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used)}:null,membershipLine,weeklyQuota});
   return {text};
  }
  if(name==='whoami')return {text:`账号：${engine.store.user(a.user_id).role==='guest'?'游客（尚未绑定账号）':engine.store.user(a.user_id).username}\n助手：${a.name}\n角色：${engine.store.user(a.user_id).role==='admin'?'管理员':engine.store.user(a.user_id).role==='guest'?'游客':'普通用户'}\n仅操作当前账号自己的任务、会话和文件。`};
@@ -202,12 +203,12 @@ function perform(engine,id,command,requestId,now,source){
   engine.store.thread(id,null);
   return {text:`已开启新对话：后续消息将从全新上下文开始，历史记录与工作区记忆文件仍保留。${cancelled?`（已取消 ${cancelled} 条排队消息）`:''}`,stop:runtime?.active||null,afterCommit:()=>{void runtime?.harness?.close?.().catch(()=>{});}};
  }
- if(name==='settings'){const curModel=assistantModel(engine.store,id,runtime),pricing=modelPricing(curModel),curEffort=assistantEffort(engine.store,id,runtime);return {text:`当前参数（只读）\n模型：${curModel} [${pricing.tierLabel}·${pricing.rateLabel}]${canSwitch?'（/modellist 查看列表，/model 切换）':''}\n思考强度：${formatEffortLabel(curEffort)}${canSwitch?'（/effort 切换）':''}\n默认时区：Asia/Shanghai（北京时间）\n自动任务：最多 20 个未结束，间隔最短 1 分钟\n待办与收藏：各最多 1000 条，待办截止时间在未来一年内\n附件：每条最多 10 个，网页总量 ${MAX_MEDIA_SIZE/1024/1024} MB\n智能执行：单轮最多 ${RUNTIME_LIMITS.turnTimeout/60000} 分钟，无活动 ${RUNTIME_LIMITS.stallTimeout/60000} 分钟停止\n工具错误：连续 ${RUNTIME_LIMITS.maxToolFailures} 次失败或任务工具同错 ${RUNTIME_LIMITS.sameScheduleErrors} 次停止\n微信：每次新微信输入后最多 ${connection?.replyBudget?.limit||10} 条回复，网页输入不刷新额度\n轻量提醒到点不调用模型；/status 查看实时状态，/usage 查看点数用量。`};}
+ if(name==='settings'){const curModel=assistantModel(engine.store,id,runtime),pricing=modelPricing(curModel),curEffort=assistantEffort(engine.store,id,runtime),weeklyLimit=resolveWeeklyCreditLimit();return {text:`当前参数（只读）\n模型：${curModel} [${pricing.tierLabel}·${pricing.rateLabel}]${canSwitch?'（/modellist 查看列表，/model 切换）':''}\n思考强度：${formatEffortLabel(curEffort)}${canSwitch?'（/effort 切换）':''}${weeklyLimit>0?`\n每周额度上限：${formatCredits(weeklyLimit)}（每周一 00:00 北京时间重置，/quota 查看）`:''}\n默认时区：Asia/Shanghai（北京时间）\n自动任务：最多 20 个未结束，间隔最短 1 分钟\n待办与收藏：各最多 1000 条，待办截止时间在未来一年内\n附件：每条最多 10 个，网页总量 ${MAX_MEDIA_SIZE/1024/1024} MB\n智能执行：单轮最多 ${RUNTIME_LIMITS.turnTimeout/60000} 分钟，无活动 ${RUNTIME_LIMITS.stallTimeout/60000} 分钟停止\n工具错误：连续 ${RUNTIME_LIMITS.maxToolFailures} 次失败或任务工具同错 ${RUNTIME_LIMITS.sameScheduleErrors} 次停止\n微信：每次新微信输入后最多 ${connection?.replyBudget?.limit||10} 条回复，网页输入不刷新额度\n轻量提醒到点不调用模型；/status 查看实时状态，/quota 查看每周额度与用量。`};}
  if(name==='status'){
   const u=engine.store.user(a.user_id);
   const userLabel=u?.role==='guest'?'游客（尚未绑定账号）':(u?.username||'未知');
   const counts=engine.store.db.prepare('SELECT state,COUNT(*) n FROM outbox WHERE assistant_id=? GROUP BY state').all(id),count=state=>counts.find(r=>r.state===state)?.n||0;
-  const budget=connection?.replyBudget,active=runtime?.active,creditPreview=assistantCreditPreview(engine.store.db,id,{now});
+  const budget=connection?.replyBudget,active=runtime?.active,creditPreview=assistantCreditPreview(engine.store.db,id,{now}),weeklyQuota=engine.weeklyQuotaForUser(u,now);
   const rows=[
    ['用户名',userLabel],
    ['助手',a.name],
@@ -215,6 +216,7 @@ function perform(engine,id,command,requestId,now,source){
    ['执行',active?active.interrupted?'正在停止':active.scheduled?'自动任务执行中':'正在回复':'空闲'],
    ['等待作业',String(engine.store.pending(id).length)],
    ['点数用量',`今日 ${formatCredits(creditPreview.todayCredits)} · 本月 ${formatCredits(creditPreview.monthCredits)}（/usage 查看明细）`],
+   ...(weeklyQuota?.enabled?[['每周额度',weeklyQuota.exempt?`本周 ${formatCredits(weeklyQuota.used)}（不限额，/quota 查看）`:`${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}（剩余 ${formatCredits(weeklyQuota.remaining)}，/quota 查看）`]]:[]),
    ['微信投递',`待发送 ${count('pending')}，发送中 ${count('sending')}；历史失败 ${count('failed')}，结果未确认 ${count('unknown')}`],
    ['微信剩余额度',budget?`${budget.remaining}/${budget.limit}（本条回复发送前）`:'暂无'],
    ['当前时间',`${time(now)}（北京时间）`],

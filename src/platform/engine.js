@@ -8,7 +8,7 @@ import { splitWechatText } from './wechat-split.js';
 import { parseCommand,submitCommand } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
 import {submitModelCommand,assistantModel,savedAssistantModel,assistantEffort,savedAssistantEffort,defaultReasoningEffort,defaultScheduleEffort,defaultScheduleModel,canAssistantSwitchModel} from './models.js';
-import {assistantCreditPreview,calculateCredits,modelPricing,shanghaiBoundaries,summarizePlatformCredits} from './credits.js';
+import {assistantCreditPreview,calculateCredits,formatCredits,modelPricing,shanghaiBoundaries,summarizePlatformCredits,summarizeUserWeeklyQuota} from './credits.js';
 import {Payments} from './payments.js';
 import {notificationPreferences,isQuiet,notificationKind,buildDigests,tickWindowReminders,windowReminderInvalid} from './notification-preferences.js';
 import {Organizer} from './organizer.js';
@@ -79,6 +79,7 @@ export class Engine extends EventEmitter {
       if(task.mode!=='reminder'){
         const a=this.store.assistant(task.assistant_id),owner=a&&this.store.user(a.user_id);
         if(owner&&!this.payments.checkAccess(owner).allowed)continue;
+        if(owner&&this.weeklyQuotaForUser(owner,now)?.exceeded)continue;
       }
       try{const result=this.schedules.enqueue(task.id,now);if(result){this.publish(result.assistantId,'message',result.message);this.wake(result.assistantId);}}
       catch(error){this.publish(task.assistant_id,'error',{message:`自动任务入队失败：${error.message}`});}
@@ -162,7 +163,11 @@ export class Engine extends EventEmitter {
     r.connectionStop=stopping.finally(()=>{r.connectionStop=null;if(!this.closed&&this.connected(id))this.wake(id);});
     return r.connectionStop;
   }
-  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0,curModel=assistantModel(this.store,id,r);return {...a,model:curModel,effort:assistantEffort(this.store,id,r),defaultEffort:defaultReasoningEffort(),modelPricing:modelPricing(curModel),usageSummary:assistantCreditPreview(this.store.db,id),wallet:owner?this.payments.walletSummary(owner.id):null,canSwitchModel:canAssistantSwitchModel(this.store,id),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
+  weeklyQuotaForUser(user,now=Date.now()){
+    if(!user)return null;
+    return summarizeUserWeeklyQuota(this.store.db,user,{now,exempt:this.payments.isExempt(user)});
+  }
+  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0,curModel=assistantModel(this.store,id,r);return {...a,model:curModel,effort:assistantEffort(this.store,id,r),defaultEffort:defaultReasoningEffort(),modelPricing:modelPricing(curModel),usageSummary:assistantCreditPreview(this.store.db,id),weeklyQuota:owner?this.weeklyQuotaForUser(owner):null,wallet:owner?this.payments.walletSummary(owner.id):null,canSwitchModel:canAssistantSwitchModel(this.store,id),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
   list(userId){return this.store.assistants(userId).map(a=>{const s=this.snapshot(a.id);return {...s,connection:{...s.connection,qr:undefined}};});}
   adminUsers(){
     const assistants=new Map(this.store.assistants().map(a=>[a.user_id,a]));
@@ -254,6 +259,22 @@ export class Engine extends EventEmitter {
         const m=this.store.addMessage(id,{role:'user',kind:'chat',source,sourceKey:sk,text:text.trim(),attachments});
         const reply=this.store.addMessage(id,{role:'system',kind:'status',source:'system',sourceKey:'billing-limit:'+sk,text:notice,state:'error'});
         for(const d of this.textDeliveries(id,notice,`billing-limit:${reply.id}`))this.store.queueDelivery(d.id,id,d.payload);
+        return {message:m,reply,duplicate:false,blocked:true};
+      });
+      if(!blocked.duplicate){this.publish(id,'message',blocked.message);this.publish(id,'message',blocked.reply);this.publish(id,'assistant',this.snapshot(id));this.deliver(id);}
+      return blocked;
+    }
+    const weeklyQuota=this.weeklyQuotaForUser(owner);
+    if(weeklyQuota?.exceeded){
+      if(source==='web')throw new AppError(429,`本周额度已达上限（已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}），将于 ${weeklyQuota.weekResetLabel}（北京时间）自动重置。发送 /quota 查看明细。`,'WEEKLY_QUOTA_EXCEEDED',{used:weeklyQuota.used,limit:weeklyQuota.limit,remaining:0,resetAt:weeklyQuota.weekResetAt,resetLabel:weeklyQuota.weekResetLabel});
+      const notice=`本周额度已达上限（已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}），已暂停继续回复。\n额度将于 ${weeklyQuota.weekResetLabel}（北京时间）自动重置。\n发送 /quota 可随时查看本周用量与模型明细。`;
+      const sk=`${source}:${key}`;
+      const blocked=this.store.tx(()=>{
+        const existing=this.store.db.prepare('SELECT * FROM messages WHERE assistant_id=? AND source_key=?').get(id,sk);
+        if(existing)return {message:this.store.message(existing.id),duplicate:true,blocked:true};
+        const m=this.store.addMessage(id,{role:'user',kind:'chat',source,sourceKey:sk,text:text.trim(),attachments});
+        const reply=this.store.addMessage(id,{role:'system',kind:'status',source:'system',sourceKey:'quota-limit:'+sk,text:notice,state:'error'});
+        for(const d of this.textDeliveries(id,notice,`quota-limit:${reply.id}`))this.store.queueDelivery(d.id,id,d.payload);
         return {message:m,reply,duplicate:false,blocked:true};
       });
       if(!blocked.duplicate){this.publish(id,'message',blocked.message);this.publish(id,'message',blocked.reply);this.publish(id,'assistant',this.snapshot(id));this.deliver(id);}

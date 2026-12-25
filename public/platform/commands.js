@@ -1,4 +1,4 @@
-import {COMMANDS,parseCommand} from './command-catalog.js';
+import {COMMANDS,COMMAND_ALIASES,parseCommand} from './command-catalog.js';
 export {parseCommand};
 export function createCommandMenu({input,menu,toggle,enabled,canUseCommand,onChange}){
  let selected=0,explicit=false,dismissed=false,lastQuery='',matches=[];
@@ -9,7 +9,8 @@ export function createCommandMenu({input,menu,toggle,enabled,canUseCommand,onCha
   const query=input.value.trim(),isPrefix=/^\/[a-z?_-]*$/i.test(query);
   if((!isPrefix&&!explicit)||dismissed){hide();return;}
   if(query!==lastQuery){selected=0;lastQuery=query;}
-  matches=COMMANDS.filter(c=>(!c.restricted||Boolean(canUseCommand?.(c)))&&(explicit||c.name.startsWith(query.slice(1).toLowerCase())));
+  const needle=query.slice(1).toLowerCase();
+  matches=COMMANDS.filter(c=>(!c.restricted||Boolean(canUseCommand?.(c)))&&(explicit||c.name.startsWith(needle)||Object.entries(COMMAND_ALIASES).some(([alias,target])=>target===c.name&&alias.startsWith(needle))));
   if(!matches.length){hide();return;}
   selected=Math.min(selected,matches.length-1);
   menu.replaceChildren(...matches.map((c,i)=>{
