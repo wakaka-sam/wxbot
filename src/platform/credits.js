@@ -10,6 +10,7 @@ export const BASE_INPUT_USD_PER_M = 0.10; // gpt-6-luna = 1x baseline
 export const DEFAULT_CREDITS_SINCE = '2026-12-17'; // Asia/Shanghai 00:00:00
 export const DEFAULT_CREDITS_HARNESS = 'codex';
 export const DEFAULT_WEEKLY_CREDIT_LIMIT = 20000;
+export const DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT = 200000;
 
 export const TIER_LABELS = Object.freeze({
   light: '经济',
@@ -262,6 +263,24 @@ export function resolveWeeklyCreditLimit(raw = process.env.PLATFORM_WEEKLY_CREDI
   return Math.floor(n);
 }
 
+export function resolveMemberWeeklyCreditLimit(raw = process.env.PLATFORM_MEMBER_WEEKLY_CREDIT_LIMIT) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT;
+  const s = String(raw).trim().toLowerCase();
+  if (['0', 'off', 'none', 'false', 'unlimited'].includes(s)) return 0;
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT;
+  return Math.floor(n);
+}
+
+export function resolveUserWeeklyCreditLimit({ member = false, baseLimit, memberLimit } = {}) {
+  const base = baseLimit !== undefined ? resolveWeeklyCreditLimit(baseLimit) : resolveWeeklyCreditLimit();
+  if (base <= 0) return 0;
+  if (!member) return base;
+  const m = memberLimit !== undefined ? resolveMemberWeeklyCreditLimit(memberLimit) : resolveMemberWeeklyCreditLimit();
+  if (m <= 0) return 0;
+  return Math.max(base, m);
+}
+
 export function resolveWeeklyQuotaSince(raw = process.env.PLATFORM_WEEKLY_QUOTA_SINCE) {
   if (raw === undefined || raw === null) return null;
   const s = String(raw).trim();
@@ -314,9 +333,12 @@ function addToBucket(bucket, row, credits, costUsd) {
   bucket.outputTokens += Number(row.output_tokens) || 0;
 }
 
-export function summarizeUserWeeklyQuota(db, user, { now = Date.now(), limit, exempt = false, overrides, since, harness, quotaSince } = {}) {
+export function summarizeUserWeeklyQuota(db, user, { now = Date.now(), limit, exempt = false, member = false, overrides, since, harness, quotaSince } = {}) {
   const { weekStart, weekResetAt, weekRangeLabel, weekResetLabel } = shanghaiBoundaries(now);
-  const resolvedLimit = limit !== undefined ? Math.max(0, Math.floor(Number(limit) || 0)) : resolveWeeklyCreditLimit();
+  const isMember = Boolean(member);
+  const resolvedLimit = limit !== undefined
+    ? Math.max(0, Math.floor(Number(limit) || 0))
+    : resolveUserWeeklyCreditLimit({ member: isMember });
   const enabled = resolvedLimit > 0;
   const isExempt = Boolean(exempt || user?.role === 'admin');
   const scope = resolveCreditsScope({ since, harness });
@@ -346,6 +368,7 @@ export function summarizeUserWeeklyQuota(db, user, { now = Date.now(), limit, ex
   return {
     enabled,
     exempt: isExempt,
+    member: isMember,
     limit: resolvedLimit,
     used,
     turns,
@@ -564,12 +587,13 @@ export function formatUsageCommandText(summary, { currentModel, isGuest = false,
   ];
   if (weeklyQuota?.enabled) {
     const sincePart = weeklyQuota.effectiveSinceLabel ? `${weeklyQuota.effectiveSinceLabel} 起计，` : '';
+    const memberPart = weeklyQuota.member ? '月卡专享，' : '';
     if (weeklyQuota.exempt) {
       lines.push(`每周额度：本周已用 ${formatCredits(weeklyQuota.used)}（管理员 / 白名单不限额，${sincePart}重置时间：${weeklyQuota.weekResetLabel} 北京时间）`);
     } else if (weeklyQuota.exceeded) {
-      lines.push(`每周额度：已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}（已达上限，${sincePart}将于 ${weeklyQuota.weekResetLabel} 北京时间自动重置）`);
+      lines.push(`每周额度：已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}（${memberPart}已达上限，${sincePart}将于 ${weeklyQuota.weekResetLabel} 北京时间自动重置）`);
     } else {
-      lines.push(`每周额度：已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}（剩余 ${formatCredits(weeklyQuota.remaining)} · ${weeklyQuota.percent}%，${sincePart}${weeklyQuota.weekResetLabel} 北京时间重置）`);
+      lines.push(`每周额度：已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}（${memberPart}剩余 ${formatCredits(weeklyQuota.remaining)} · ${weeklyQuota.percent}%，${sincePart}${weeklyQuota.weekResetLabel} 北京时间重置）`);
     }
   }
   lines.push(

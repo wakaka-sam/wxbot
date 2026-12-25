@@ -344,7 +344,7 @@ function renderChat(){
  $('#guest-limit-gate').hidden=disabled||!limitReached;
  $('#billing-limit-gate').hidden=disabled||limitReached||!billingBlocked;
  $('#quota-limit-gate').hidden=disabled||limitReached||billingBlocked||!quotaBlocked;
- if(quotaBlocked&&$('#quota-limit-detail'))$('#quota-limit-detail').textContent=`本周已用 ${Number(wq.used||0).toLocaleString('zh-CN')} / ${Number(wq.limit||0).toLocaleString('zh-CN')} 点，将于 ${wq.weekResetLabel}（北京时间）自动重置；仍可发送 /quota 查看明细。`;
+ if(quotaBlocked&&$('#quota-limit-detail'))$('#quota-limit-detail').textContent=`本周已用 ${Number(wq.used||0).toLocaleString('zh-CN')} / ${Number(wq.limit||0).toLocaleString('zh-CN')} 点，将于 ${wq.weekResetLabel}（北京时间）自动重置；${wq.member?'':'开通月卡可提升至 200,000 点/周；'}仍可发送 /quota 查看明细。`;
  updateGuestBanner(gt);
  const inputText=pendingSend?.text||$('#chat-input').value,isCmd=Boolean(parseCommand(inputText));
  $('#chat-input').disabled=disabled;$('#send').disabled=disabled||((limitReached||billingBlocked||quotaBlocked)&&!isCmd)||(!connected&&!isCmd)||sending||uploads.busy();$('#commands-open').disabled=disabled||sending||Boolean(pendingSend);
@@ -434,7 +434,7 @@ async function openUsageDialog(){
     row.append(left,right);return row;
    }));
   }
-  note.textContent=wq?.enabled?(wq.exempt?`管理员/白名单免周限额；每周一 00:00（北京时间）刷新统计。`:`每周额度上限 ${Number(wq.limit).toLocaleString('zh-CN')} 点，将于 ${wq.weekResetLabel}（北京时间）自动重置；发送 /quota 可随时查询。`):'发送 /modellist 查看全部模型倍率。';
+  note.textContent=wq?.enabled?(wq.exempt?`管理员/白名单免周限额；每周一 00:00（北京时间）刷新统计。`:`${wq.member?'月卡专享每周额度上限':'每周额度上限'} ${Number(wq.limit).toLocaleString('zh-CN')} 点，将于 ${wq.weekResetLabel}（北京时间）自动重置；${wq.member?'':'开通月卡可提升至 200,000 点/周；'}发送 /quota 可随时查询。`):'发送 /modellist 查看全部模型倍率。';
  }catch(error){
   modelLine.textContent=error.message||'读取点数明细失败';
  }

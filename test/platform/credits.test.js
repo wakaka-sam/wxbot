@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture, register, create, until } from './helpers.js';
-import { modelPricing, calculateCredits, calculateCostUsd, resolveCreditsScope, shanghaiBoundaries, DEFAULT_WEEKLY_CREDIT_LIMIT } from '../../src/platform/credits.js';
+import { modelPricing, calculateCredits, calculateCostUsd, resolveCreditsScope, shanghaiBoundaries, DEFAULT_WEEKLY_CREDIT_LIMIT, DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT } from '../../src/platform/credits.js';
 
 const post = (client, id, text) => client.request(`/api/assistants/${id}/messages`, { text });
 
@@ -285,6 +285,81 @@ test('每周额度上限（默认 20,000 点）：/quota 查询、跨周边界�
       if (prevQuotaSince === undefined) delete process.env.PLATFORM_WEEKLY_QUOTA_SINCE;
       else process.env.PLATFORM_WEEKLY_QUOTA_SINCE = prevQuotaSince;
     }
+  } finally {
+    await f.close();
+  }
+});
+
+test('月卡会员周额度自动提升至 200,000 点（兑换即生效，到期回落 20,000 点）', async () => {
+  assert.equal(DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT, 200000);
+  const f = await fixture();
+  try {
+    const bob = await register(f, 'bob');
+    const aid = await create(bob, 'Bob助手');
+    const rt = f.app.engine.runtimes.get(aid);
+    await rt.channel.pair();
+
+    const admin = f.client();
+    await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' });
+
+    const nowIso = new Date().toISOString();
+
+    // Record 25,000 credits this week -> ordinary user is blocked (> 20,000)
+    f.app.store.recordTokenUsage(aid, {
+      harness: 'codex', model: 'gpt-6.3-astra',
+      inputTokens: 1_000_000, cachedReadTokens: 0, outputTokens: 425_000, totalTokens: 1_425_000, createdAt: nowIso,
+    });
+    const blockedBefore = await post(bob, aid, '未开月卡超限');
+    assert.equal(blockedBefore.status, 429);
+    assert.equal(blockedBefore.data.code, 'WEEKLY_QUOTA_EXCEEDED');
+    assert.match(blockedBefore.data.error, /200,000 点/);
+
+    // Admin issues a monthly-pass redeem code and bob redeems via /redeem
+    const batch = await admin.request('/api/admin/payments/redeem-codes/batch', { planId: 'month_1', quantity: 1 });
+    assert.equal(batch.status, 201);
+    const code = batch.data.codes[0];
+
+    const redeemReply = await post(bob, aid, `/redeem ${code}`);
+    assert.equal(redeemReply.status, 202);
+    assert.match(redeemReply.data.reply.text, /月卡专享每周额度：200,000 点\/周/);
+
+    // Immediately lifted to 200,000 weekly quota!
+    const snap = (await bob.request(`/api/assistants/${aid}`)).data.assistant;
+    assert.equal(snap.weeklyQuota.member, true);
+    assert.equal(snap.weeklyQuota.limit, 200000);
+    assert.equal(snap.weeklyQuota.used, 25000);
+    assert.equal(snap.weeklyQuota.remaining, 175000);
+    assert.equal(snap.weeklyQuota.exceeded, false);
+
+    const quotaReply = await post(bob, aid, '/quota');
+    assert.match(quotaReply.data.reply.text, /每周额度：已用 25,000 点 \/ 200,000 点（月卡专享，剩余 175,000 点/);
+
+    const settingsReply = await post(bob, aid, '/settings');
+    assert.match(settingsReply.data.reply.text, /每周额度上限：200,000 点（月卡专享/);
+
+    // Chat is immediately unblocked!
+    const okChat = await post(bob, aid, '开月卡后恢复对话');
+    assert.equal(okChat.status, 202);
+    await until(() => f.fake.runs.length === 1 && !rt.draining);
+
+    // Push bob to 205,000 credits (+180,000 -> 205,000 > 200,000) -> blocked at 200,000!
+    // gpt-6.3-astra: 10M input ($80) + 2.5M output ($100) = $180 -> 180,000 credits
+    f.app.store.recordTokenUsage(aid, {
+      harness: 'codex', model: 'gpt-6.3-astra',
+      inputTokens: 10_000_000, cachedReadTokens: 0, outputTokens: 2_500_000, totalTokens: 12_500_000, createdAt: nowIso,
+    });
+    const blockedMember = await post(bob, aid, '月卡也超 20 万');
+    assert.equal(blockedMember.status, 429);
+    assert.equal(blockedMember.data.code, 'WEEKLY_QUOTA_EXCEEDED');
+    assert.match(blockedMember.data.error, /200,000 点/);
+    assert.doesNotMatch(blockedMember.data.error, /开通月卡可将周额度提升/);
+
+    // If monthly pass expires, weekly quota falls back to 20,000
+    const bobUser = f.app.store.db.prepare('SELECT id FROM users WHERE username=?').get('bob');
+    f.app.store.db.prepare('UPDATE wallets SET plan_expires_at=? WHERE user_id=?').run(Date.now() - 60_000, bobUser.id);
+    const expiredSnap = (await bob.request(`/api/assistants/${aid}`)).data.assistant;
+    assert.equal(expiredSnap.weeklyQuota.member, false);
+    assert.equal(expiredSnap.weeklyQuota.limit, 20000);
   } finally {
     await f.close();
   }
