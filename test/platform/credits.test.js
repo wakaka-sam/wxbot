@@ -270,6 +270,21 @@ test('每周额度上限（默认 20,000 点）：/quota 查询、跨周边界�
     const adminChat = await post(admin, adminAid, '管理员照常对话');
     assert.equal(adminChat.status, 202);
     await until(() => f.fake.runs.length === 2);
+
+    // Setting PLATFORM_WEEKLY_QUOTA_SINCE to a timestamp after earlier usage resets everyone's weekly quota cleanly to 0
+    const prevQuotaSince = process.env.PLATFORM_WEEKLY_QUOTA_SINCE;
+    try {
+      process.env.PLATFORM_WEEKLY_QUOTA_SINCE = new Date(nowMs + 60_000).toISOString();
+      const resetQuota = await post(alice, aid, '/quota');
+      assert.equal(resetQuota.status, 202);
+      assert.match(resetQuota.data.reply.text, /每周额度：已用 0 点 \/ 20,000 点（剩余 20,000 点 · 0%，\d{2}-\d{2} \d{2}:\d{2} 起计，/);
+      const unblockedChat = await post(alice, aid, '清零后恢复对话');
+      assert.equal(unblockedChat.status, 202);
+      await until(() => f.fake.runs.length === 3);
+    } finally {
+      if (prevQuotaSince === undefined) delete process.env.PLATFORM_WEEKLY_QUOTA_SINCE;
+      else process.env.PLATFORM_WEEKLY_QUOTA_SINCE = prevQuotaSince;
+    }
   } finally {
     await f.close();
   }

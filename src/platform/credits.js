@@ -262,6 +262,24 @@ export function resolveWeeklyCreditLimit(raw = process.env.PLATFORM_WEEKLY_CREDI
   return Math.floor(n);
 }
 
+export function resolveWeeklyQuotaSince(raw = process.env.PLATFORM_WEEKLY_QUOTA_SINCE) {
+  if (raw === undefined || raw === null) return null;
+  const s = String(raw).trim();
+  if (!s || ['all', 'none', 'off', '0'].includes(s.toLowerCase())) return null;
+  let ms = NaN;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const utcMidnight = Date.parse(`${s}T00:00:00.000Z`);
+    if (Number.isFinite(utcMidnight)) ms = utcMidnight - SHANGHAI_OFFSET_MS;
+  } else {
+    ms = Date.parse(s);
+  }
+  if (!Number.isFinite(ms)) return null;
+  const sinceIso = new Date(ms).toISOString();
+  const sh = new Date(ms + SHANGHAI_OFFSET_MS).toISOString();
+  const sinceLabel = `${sh.slice(5, 10)} ${sh.slice(11, 16)}`;
+  return { sinceIso, sinceLabel };
+}
+
 export function shanghaiBoundaries(now = Date.now()) {
   const shifted = new Date(now + SHANGHAI_OFFSET_MS);
   const todayKey = shifted.toISOString().slice(0, 10);
@@ -296,13 +314,17 @@ function addToBucket(bucket, row, credits, costUsd) {
   bucket.outputTokens += Number(row.output_tokens) || 0;
 }
 
-export function summarizeUserWeeklyQuota(db, user, { now = Date.now(), limit, exempt = false, overrides, since, harness } = {}) {
+export function summarizeUserWeeklyQuota(db, user, { now = Date.now(), limit, exempt = false, overrides, since, harness, quotaSince } = {}) {
   const { weekStart, weekResetAt, weekRangeLabel, weekResetLabel } = shanghaiBoundaries(now);
   const resolvedLimit = limit !== undefined ? Math.max(0, Math.floor(Number(limit) || 0)) : resolveWeeklyCreditLimit();
   const enabled = resolvedLimit > 0;
   const isExempt = Boolean(exempt || user?.role === 'admin');
   const scope = resolveCreditsScope({ since, harness });
-  const floorStart = scope.sinceIso && scope.sinceIso > weekStart ? scope.sinceIso : weekStart;
+  const weeklySince = resolveWeeklyQuotaSince(quotaSince);
+  let floorStart = weekStart;
+  if (scope.sinceIso && scope.sinceIso > floorStart) floorStart = scope.sinceIso;
+  const effectiveSinceLabel = weeklySince && weeklySince.sinceIso > floorStart ? weeklySince.sinceLabel : null;
+  if (weeklySince && weeklySince.sinceIso > floorStart) floorStart = weeklySince.sinceIso;
   let used = 0;
   let turns = 0;
   if (user?.id) {
@@ -331,6 +353,8 @@ export function summarizeUserWeeklyQuota(db, user, { now = Date.now(), limit, ex
     percent,
     exceeded,
     weekStart,
+    effectiveStart: floorStart,
+    effectiveSinceLabel,
     weekResetAt,
     weekRangeLabel,
     weekResetLabel,
@@ -539,12 +563,13 @@ export function formatUsageCommandText(summary, { currentModel, isGuest = false,
     `当前模型：${currentModel || '默认'} [${curPricing.tierLabel}·${curPricing.rateLabel} · ${curPricing.priceLabel}]`,
   ];
   if (weeklyQuota?.enabled) {
+    const sincePart = weeklyQuota.effectiveSinceLabel ? `${weeklyQuota.effectiveSinceLabel} 起计，` : '';
     if (weeklyQuota.exempt) {
-      lines.push(`每周额度：本周已用 ${formatCredits(weeklyQuota.used)}（管理员 / 白名单不限额，重置时间：${weeklyQuota.weekResetLabel} 北京时间）`);
+      lines.push(`每周额度：本周已用 ${formatCredits(weeklyQuota.used)}（管理员 / 白名单不限额，${sincePart}重置时间：${weeklyQuota.weekResetLabel} 北京时间）`);
     } else if (weeklyQuota.exceeded) {
-      lines.push(`每周额度：已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}（已达上限，将于 ${weeklyQuota.weekResetLabel} 北京时间自动重置）`);
+      lines.push(`每周额度：已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}（已达上限，${sincePart}将于 ${weeklyQuota.weekResetLabel} 北京时间自动重置）`);
     } else {
-      lines.push(`每周额度：已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}（剩余 ${formatCredits(weeklyQuota.remaining)} · ${weeklyQuota.percent}%，${weeklyQuota.weekResetLabel} 北京时间重置）`);
+      lines.push(`每周额度：已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}（剩余 ${formatCredits(weeklyQuota.remaining)} · ${weeklyQuota.percent}%，${sincePart}${weeklyQuota.weekResetLabel} 北京时间重置）`);
     }
   }
   lines.push(
