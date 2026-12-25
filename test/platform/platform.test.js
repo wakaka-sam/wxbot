@@ -130,3 +130,44 @@ test('静态资源支持 ETag/304 缓存验证；SSE 支持 ?after= 增量 snaps
   assert.ok(m1.seq<m2.seq&&m2.seq<m3.seq);
  }finally{await f.close();}
 });
+
+test('图片附件支持 ?preview=1 压缩缩略图、私有缓存与 304 协商，原图与下载不变',async()=>{
+ const f=await fixture();try{
+  const c=await register(f),id=await create(c);
+  const r=f.app.engine.runtimes.get(id);
+  const { execFileSync } = await import('node:child_process');
+  const { writeFile, mkdir } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const bigPng=execFileSync('python3',['-c',`
+import io, os, sys
+from PIL import Image
+im = Image.frombytes('RGB', (1200, 900), os.urandom(1200 * 900 * 3))
+buf = io.BytesIO()
+im.save(buf, format='PNG', compress_level=1)
+sys.stdout.buffer.write(buf.getvalue())
+`],{maxBuffer:10*1024*1024});
+  assert.ok(bigPng.length>100*1024);
+  const mediaId=randomUUID();
+  const mediaDir=join(r.channel.options.dir,'media');
+  await mkdir(mediaDir,{recursive:true});
+  await writeFile(join(mediaDir,mediaId),bigPng);
+  f.app.store.addMessage(id,{role:'assistant',text:'大图',attachments:[{id:mediaId,kind:'image',name:'poster.png',mime:'image/png',size:bigPng.length}]});
+  r.channel.readAttachment=async att=>bigPng;
+
+  const preview=await fetch(`${f.base}/api/assistants/${id}/attachments/${mediaId}?preview=1`,{headers:{Cookie:c.cookie}});
+  assert.equal(preview.status,200);
+  assert.match(preview.headers.get('cache-control'),/private, max-age=86400, immutable/);
+  const etag=preview.headers.get('etag');
+  assert.ok(etag);
+  const thumbBuf=Buffer.from(await preview.arrayBuffer());
+  assert.ok(thumbBuf.length<bigPng.length*0.25,`expected thumb < 25% of original (${thumbBuf.length} vs ${bigPng.length})`);
+
+  const notMod=await fetch(`${f.base}/api/assistants/${id}/attachments/${mediaId}?preview=1`,{headers:{Cookie:c.cookie,'If-None-Match':etag}});
+  assert.equal(notMod.status,304);
+
+  const orig=await fetch(`${f.base}/api/assistants/${id}/attachments/${mediaId}`,{headers:{Cookie:c.cookie}});
+  assert.equal(orig.status,200);
+  assert.equal(orig.headers.get('content-type'),'image/png');
+  assert.equal((await orig.arrayBuffer()).byteLength,bigPng.length);
+ }finally{await f.close();}
+});

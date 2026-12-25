@@ -1,5 +1,6 @@
 import http from 'node:http';
-import { readFile, stat } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PlatformStore, AppError } from './store.js';
@@ -75,6 +76,77 @@ async function parseWebhookBody(req){
  throw new AppError(415,'不支持的 Content-Type，请使用 application/json、multipart/form-data 或 text/plain');
 }
 const staticCache=new Map();
+const previewInFlight=new Map();
+let previewActive=0;
+const previewQueue=[];
+const withPreviewSlot=fn=>new Promise((resolveSlot,rejectSlot)=>{
+ const run=()=>{previewActive++;Promise.resolve().then(fn).then(resolveSlot,rejectSlot).finally(()=>{previewActive--;const next=previewQueue.shift();if(next)next();});};
+ if(previewActive<2)run();else previewQueue.push(run);
+});
+const PIL_THUMB_SCRIPT=`
+import sys, io
+from PIL import Image, ImageOps
+data = sys.stdin.buffer.read()
+im = Image.open(io.BytesIO(data))
+try:
+    im = ImageOps.exif_transpose(im)
+except Exception:
+    pass
+resample = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS', getattr(Image, 'ANTIALIAS', 1))
+im.thumbnail((720, 720), resample)
+out = io.BytesIO()
+fmt = 'WEBP'
+try:
+    if im.mode not in ('RGB', 'RGBA'):
+        im = im.convert('RGBA' if 'A' in im.getbands() else 'RGB')
+    im.save(out, format='WEBP', quality=72, method=4)
+except Exception:
+    fmt = 'JPEG'
+    out = io.BytesIO()
+    if im.mode != 'RGB':
+        im = im.convert('RGB')
+    im.save(out, format='JPEG', quality=75, optimize=True)
+sys.stdout.buffer.write((fmt + '\\n').encode('ascii') + out.getvalue())
+`;
+function renderThumbnail(bytes){
+ return withPreviewSlot(()=>new Promise(resolveThumb=>{
+  const proc=spawn('python3',['-c',PIL_THUMB_SCRIPT],{stdio:['pipe','pipe','ignore']});
+  const chunks=[];let total=0,settled=false;
+  const finish=val=>{if(!settled){settled=true;clearTimeout(timer);resolveThumb(val);}};
+  const timer=setTimeout(()=>{try{proc.kill('SIGKILL');}catch{}finish(null);},8000);
+  proc.stdout.on('data',c=>{total+=c.length;if(total<=4*1024*1024)chunks.push(c);else{try{proc.kill('SIGKILL');}catch{}finish(null);}});
+  proc.on('error',()=>finish(null));
+  proc.on('close',code=>{
+   if(code!==0||!chunks.length)return finish(null);
+   const raw=Buffer.concat(chunks);
+   const nl=raw.indexOf(10);
+   if(nl<=0)return finish(null);
+   const fmt=raw.subarray(0,nl).toString('ascii').trim();
+   const body=raw.subarray(nl+1);
+   if(!body.length||body.length>=bytes.length)return finish(null);
+   finish({bytes:body,mime:fmt==='WEBP'?'image/webp':'image/jpeg',ext:fmt==='WEBP'?'webp':'jpg'});
+  });
+  proc.stdin.on('error',()=>{});
+  proc.stdin.end(bytes);
+ }));
+}
+async function getOrBuildPreview(previewDir,cacheKey,loadOriginal){
+ for(const [ext,mime] of [['webp','image/webp'],['jpg','image/jpeg']]){
+  try{const cached=await readFile(join(previewDir,`${cacheKey}.${ext}`));if(cached.length)return {bytes:cached,mime};}catch{}
+ }
+ if(previewInFlight.has(cacheKey))return previewInFlight.get(cacheKey);
+ const job=(async()=>{
+  const orig=await loadOriginal();
+  if(!orig)return null;
+  if(orig.bytes.length<=48*1024||orig.mime==='image/gif')return orig;
+  const thumb=await renderThumbnail(orig.bytes);
+  if(!thumb)return orig;
+  try{await mkdir(previewDir,{recursive:true,mode:0o700});await writeFile(join(previewDir,`${cacheKey}.${thumb.ext}`),thumb.bytes,{mode:0o600});}catch{}
+  return {bytes:thumb.bytes,mime:thumb.mime};
+ })();
+ previewInFlight.set(cacheKey,job);
+ try{return await job;}finally{previewInFlight.delete(cacheKey);}
+}
 const etagMatches=(header,etag)=>{
  if(!header||!etag)return false;
  const target=etag.replace(/^W\//,'');
@@ -633,14 +705,44 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
       if(!MEDIA_ID.test(mediaId))throw new AppError(404,'附件不存在');
       const attachment=store.attachment(id,mediaId);
       if(!attachment||attachment.error)throw new AppError(404,'附件不存在或下载失败');
-      const runtime=await engine.runtime(a);
-      let bytes;try{bytes=await engine.readAttachment(id,attachment,runtime);}catch{throw new AppError(404,'附件文件已不可用');}
-      const description=describeMedia(bytes,attachment.name);
+      const wantDownload=url.searchParams.get('download')==='1';
+      const wantPreview=!wantDownload&&url.searchParams.get('preview')==='1';
+      const attEtag=`"att-${id.slice(0,8)}-${mediaId}${wantPreview?'-p720':wantDownload?'-dl':''}"`;
       if(readOnly)store.audit(user.id,'view-attachment',id);
-      const inline=description.kind==='image'&&url.searchParams.get('download')!=='1';
-      res.setHeader('Content-Disposition',`${inline?'inline':'attachment'}; filename*=UTF-8''${encodeURIComponent(attachment.name.toWellFormed())}`);
-      res.setHeader('Content-Length',bytes.length);
-      return send(200,bytes,inline?description.mime:'application/octet-stream');
+      if(etagMatches(req.headers['if-none-match'],attEtag)){
+       res.writeHead(304,{...headers,'Cache-Control':'private, max-age=86400, immutable','ETag':attEtag});
+       res.end();return;
+      }
+      const loadOriginal=async()=>{
+       const runtime=await engine.runtime(a);
+       let raw;try{raw=await engine.readAttachment(id,attachment,runtime);}catch{throw new AppError(404,'附件文件已不可用');}
+       const desc=describeMedia(raw,attachment.name);
+       return {bytes:raw,mime:desc.mime,kind:desc.kind};
+      };
+      let outBytes,outMime,inline;
+      if(wantPreview&&(attachment.kind==='image'||String(attachment.mime||'').startsWith('image/'))){
+       const previewDir=join(dir,'preview-cache');
+       const resObj=await getOrBuildPreview(previewDir,`${id}_${mediaId}`,async()=>{
+        const orig=await loadOriginal();
+        return orig.kind==='image'?orig:null;
+       });
+       if(resObj){outBytes=resObj.bytes;outMime=resObj.mime;inline=true;}
+      }
+      if(!outBytes){
+       const orig=await loadOriginal();
+       inline=orig.kind==='image'&&!wantDownload;
+       outBytes=orig.bytes;
+       outMime=inline?orig.mime:'application/octet-stream';
+      }
+      res.writeHead(200,{
+       ...headers,
+       'Cache-Control':'private, max-age=86400, immutable',
+       'ETag':attEtag,
+       'Content-Disposition':`${inline?'inline':'attachment'}; filename*=UTF-8''${encodeURIComponent(attachment.name.toWellFormed())}`,
+       'Content-Type':outMime,
+       'Content-Length':outBytes.length,
+      });
+      res.end(outBytes);return;
     }
     if(action==='messages'){
       const before=Number(url.searchParams.get('before')||Number.MAX_SAFE_INTEGER),limit=Number(url.searchParams.get('limit')||100);
