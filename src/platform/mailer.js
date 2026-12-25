@@ -191,9 +191,33 @@ export function createMailer({ env = process.env, sendMail } = {}) {
     await smtpSend(cfg, { to, subject, text, html });
   }
 
+  async function sendRegistrationEmail({ to, code }) {
+    const subject = `【ClawBot】注册验证码：${code}`;
+    const text = [
+      '你好：',
+      '',
+      `你正在注册或绑定 ClawBot 账号，邮箱验证码为：${code}`,
+      '验证码 10 分钟内有效，请勿泄露给他人。如非本人操作，请忽略此邮件。',
+    ].join('\n');
+    const html = `<!doctype html><html><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC',sans-serif;color:#242724;background:#f7f7f3;padding:24px;">
+      <div style="max-width:480px;margin:0 auto;background:#fff;border:1px solid #e4e1da;border-radius:14px;padding:28px;">
+        <h2 style="margin:0 0 12px;color:#176848;font-size:20px;">ClawBot 注册验证</h2>
+        <p style="margin:0 0 16px;font-size:14px;line-height:1.7;">你正在使用此邮箱注册或绑定 ClawBot 账号，验证码如下：</p>
+        <div style="font-size:30px;font-weight:700;letter-spacing:8px;color:#176848;background:#eff5eb;border:1px solid #d7e5cf;border-radius:10px;padding:16px;text-align:center;margin:16px 0;">${code}</div>
+        <p style="margin:16px 0 0;font-size:12px;color:#77766f;line-height:1.7;">验证码 <strong>10 分钟</strong> 内有效，请勿转发给他人。如果这不是你本人的操作，可以直接忽略此邮件。</p>
+      </div>
+    </body></html>`;
+    if (sendMail) {
+      await sendMail({ to, subject, text, html, code, purpose: 'register' });
+      return;
+    }
+    await smtpSend(cfg, { to, subject, text, html });
+  }
+
   return {
     configured,
     sendVerificationEmail,
+    sendRegistrationEmail,
     verify: () => (sendMail ? Promise.resolve(true) : smtpVerify(cfg)),
   };
 }

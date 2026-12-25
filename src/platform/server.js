@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PlatformStore, AppError } from './store.js';
-import { Auth } from './auth.js';
+import { Auth, normalizeEmail } from './auth.js';
 import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 import { Engine } from './engine.js';
 import { createMailer } from './mailer.js';
@@ -76,10 +76,32 @@ async function parseWebhookBody(req){
 }
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY',
  'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"};
-export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR||join(root,'platform-data')),publicUrl=process.env.PLATFORM_PUBLIC_URL,adminUsername=process.env.PLATFORM_ADMIN_USERNAME||'admin',adminPassword=process.env.PLATFORM_ADMIN_PASSWORD,engineOptions={},downloadTokenFile=process.env.WXBOT_DOWNLOAD_TOKEN_FILE,sendMail}={}){
+export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR||join(root,'platform-data')),publicUrl=process.env.PLATFORM_PUBLIC_URL,adminUsername=process.env.PLATFORM_ADMIN_USERNAME||'admin',adminPassword=process.env.PLATFORM_ADMIN_PASSWORD,engineOptions={},downloadTokenFile=process.env.WXBOT_DOWNLOAD_TOKEN_FILE,sendMail,emailRegisterRequired}={}){
  const downloads=new Downloads(join(dir,'downloads'),{publicUrl});
  const mailer=createMailer({sendMail});
  const store=new PlatformStore(dir),auth=new Auth(store,{secure:publicUrl?.startsWith('https://')}),engine=new Engine(store,dir,{publicUrl,publishDownload:(...args)=>downloads.publish(...args),...engineOptions});
+ const resolveEmailRegisterRequired=()=>{
+  if(emailRegisterRequired!==undefined)return Boolean(emailRegisterRequired);
+  const raw=String(process.env.PLATFORM_EMAIL_VERIFY_REGISTER??'auto').trim().toLowerCase();
+  if(['1','true','yes','on'].includes(raw))return true;
+  if(['0','false','no','off'].includes(raw))return false;
+  return Boolean(mailer.configured);
+ };
+ const verifyRegistrationCode=(email,code)=>{
+  const cleanCode=String(code||'').trim();
+  if(!/^\d{6}$/.test(cleanCode))throw new AppError(400,'请输入 6 位数字邮箱验证码');
+  auth.rate(`reg-verify:${email}`,20,3600000);
+  const rec=store.latestRegisterEmailVerification(email);
+  if(!rec||rec.expires_at<Date.now())throw new AppError(400,'验证码已过期或不存在，请重新发送');
+  if(rec.attempts>=5){store.consumeRegisterEmailVerification(rec.id);throw new AppError(400,'验证码错误次数过多，请重新发送');}
+  const expected=Buffer.from(rec.code_hash,'hex');
+  const actual=createHash('sha256').update(`register:${email}:${cleanCode}`).digest();
+  if(expected.length!==actual.length||!timingSafeEqual(expected,actual)){
+   store.bumpRegisterEmailVerificationAttempt(rec.id);
+   throw new AppError(400,'验证码不正确，请核对后重试');
+  }
+  return rec;
+ };
  if(!store.users().some(u=>u.role==='admin')){if(!adminPassword){store.close();throw new Error('首次启动请设置 PLATFORM_ADMIN_PASSWORD（至少 10 位），用于初始化管理员');}await auth.register(adminUsername,adminPassword,'admin');}
  if(process.env.PLATFORM_MAIL_USER_ID)mailOwner(store);
  engine.uploads=new Uploads(store,dir);await engine.uploads.cleanup({recover:true});await engine.ops.cleanup({recover:true});
@@ -202,7 +224,7 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
    const path=url.pathname,user=auth.current(req),ip=req.socket.remoteAddress||'unknown';
    if(path==='/api/auth'&&req.method==='GET'){
     const hasGuest=!user&&Boolean(auth.existingGuest(req,null));
-    return send(200,{user,hasGuest,emailConfigured:mailer.configured,guestTurnLimit:RUNTIME_LIMITS.guestTurnLimit||30});
+    return send(200,{user,hasGuest,emailConfigured:mailer.configured,emailRegisterRequired:resolveEmailRegisterRequired(),guestTurnLimit:RUNTIME_LIMITS.guestTurnLimit||30});
    }
    if(path==='/api/visit'&&req.method==='POST'){
     auth.rate(`visit:${ip}`,120,60000);
@@ -259,8 +281,42 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
     return send(200,await engine.payments.syncOrder(orderId,{userId:info.userId,syncUpstream:url.searchParams.get('sync')!=='0'}));
    }
+   if(path==='/api/register/send-code'&&req.method==='POST'){
+    if(!mailer.configured)throw new AppError(503,'平台邮件服务暂未配置，请联系管理员');
+    const email=normalizeEmail(body.email);
+    if(store.userByEmail(email)||store.userByName(email))throw new AppError(409,'该邮箱已注册，请直接登录');
+    auth.rate(`reg-email-cool:${email}`,1,60000);
+    auth.rate(`reg-email-addr:${email}`,5,3600000);
+    auth.rate(`reg-email-ip:${ip}`,15,3600000);
+    const code=String(randomInt(100000,1000000));
+    const codeHash=createHash('sha256').update(`register:${email}:${code}`).digest('hex');
+    const vid=store.createRegisterEmailVerification({email,codeHash,expiresAt:Date.now()+10*60*1000});
+    try{await mailer.sendRegistrationEmail({to:email,code});}
+    catch(err){store.consumeRegisterEmailVerification(vid);throw new AppError(502,`验证码发送失败，请稍后重试（${err.message}）`);}
+    store.audit(user?.id||null,'register-email-code-sent',email);
+    return send(200,{ok:true,email,expiresInSeconds:600,cooldownSeconds:60});
+   }
    if(path==='/api/register'&&req.method==='POST'){
     const bindToken=typeof body.bindToken==='string'&&body.bindToken.trim()?body.bindToken.trim():null;
+    const requireEmail=resolveEmailRegisterRequired();
+    const useEmail=requireEmail||Boolean(typeof body.email==='string'&&body.email.trim());
+    if(useEmail){
+     if(requireEmail&&!mailer.configured)throw new AppError(503,'平台邮件服务暂未配置，暂时无法注册，请联系管理员');
+     const email=normalizeEmail(body.email);
+     if(bindToken){
+      auth.rate(`register:${ip}`,10,3600000);
+      const rec=verifyRegistrationCode(email,body.code);
+      const u=await auth.bindGuestByTokenWithEmail(bindToken,email,body.password,res,{onBeforeCommit:()=>{if(!store.consumeRegisterEmailVerification(rec.id))throw new AppError(400,'验证码已失效，请重新发送');}});
+      return send(201,{user:u});
+     }
+     if(body.bindGuest===true&&user?.role!=='guest')throw new AppError(401,'游客会话已失效，请返回主页重试；如果已绑定，请登录该账号');
+     auth.rate(`register:${ip}`,10,3600000);
+     const rec=verifyRegistrationCode(email,body.code);
+     const consume=()=>{if(!store.consumeRegisterEmailVerification(rec.id))throw new AppError(400,'验证码已失效，请重新发送');};
+     const u=user?.role==='guest'?await auth.bindGuestWithEmail(user,email,body.password,res,{onBeforeCommit:consume}):await auth.registerWithEmail(email,body.password,{onBeforeCommit:consume});
+     if(user?.role!=='guest')auth.issue(u,res);
+     return send(201,{user:u});
+    }
     if(bindToken){
      auth.rate(`register:${ip}`,10,3600000);
      const u=await auth.bindGuestByToken(bindToken,body.username,body.password,res);
@@ -272,7 +328,7 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     if(user?.role!=='guest')auth.issue(u,res);
     return send(201,{user:u});
    }
-   if(path==='/api/login'&&req.method==='POST'){auth.rate(`login:${ip}`,30);const u=await auth.login(body.username,body.password);auth.issue(u,res);return send(200,{user:u});}
+   if(path==='/api/login'&&req.method==='POST'){auth.rate(`login:${ip}`,30);const u=await auth.login(body.username??body.email,body.password);auth.issue(u,res);return send(200,{user:u});}
    if(path==='/api/logout'&&req.method==='POST'){auth.logout(req,res);for(const[r,c]of clients)if(!auth.current(c.req)){r.end();clients.delete(r);}return send(200,{ok:true});}
    if(path==='/health')return send(200,{ok:true});
    if(!path.startsWith('/api/')){

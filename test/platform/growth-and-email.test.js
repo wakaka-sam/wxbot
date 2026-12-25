@@ -88,7 +88,7 @@ test('Web visits PV/UV tracking feeds admin dashboard traffic, funnel, and guest
 
 test('Account email binding verifies 6-digit code, enforces cooldown & uniqueness, and supports unbind', async () => {
   const sentEmails = [];
-  const f = await fixture({ sendMail: async msg => { sentEmails.push(msg); } });
+  const f = await fixture({ sendMail: async msg => { sentEmails.push(msg); }, emailRegisterRequired: false });
   try {
     // Guest cannot bind email
     const g = f.client();
@@ -196,6 +196,98 @@ test('One-time WeChat bind_token upgrades guest across browsers, unlocks 30-turn
 
     // Old Browser A guest cookie was invalidated upon upgrade
     assert.equal((await browserA.request('/api/auth')).data.user, null);
+  } finally {
+    await f.close();
+  }
+});
+
+test('Email + verification code + password registration, email login, guest binding, cooldown & whitelist', async () => {
+  const sent = [];
+  const f = await fixture({
+    publicUrl: 'https://wxbot.example.test',
+    sendMail: async msg => { sent.push(msg); },
+  });
+  try {
+    const anon = f.client();
+    const authMeta = await anon.request('/api/auth');
+    assert.equal(authMeta.status, 200);
+    assert.equal(authMeta.data.emailConfigured, true);
+    assert.equal(authMeta.data.emailRegisterRequired, true);
+
+    // Username-only registration is rejected when email verification is active
+    const legacyTry = await anon.request('/api/register', { username: 'nopeuser', password: 'Strong-password-739' });
+    assert.equal(legacyTry.status, 400);
+
+    // Send code for Alice's email
+    const sc1 = await anon.request('/api/register/send-code', { email: 'NewUser@Example.com' });
+    assert.equal(sc1.status, 200);
+    assert.equal(sc1.data.email, 'newuser@example.com');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].purpose, 'register');
+    assert.match(sent[0].code, /^\d{6}$/);
+
+    // Immediate resend hits 60s cooldown (429)
+    const sc2 = await anon.request('/api/register/send-code', { email: 'newuser@example.com' });
+    assert.equal(sc2.status, 429);
+
+    // Wrong code fails (400)
+    const badCode = await anon.request('/api/register', { email: 'newuser@example.com', code: '000000', password: 'Strong-password-739' });
+    assert.equal(badCode.status, 400);
+
+    // Valid email + code + password succeeds (201) and marks email verified
+    const regOk = await anon.request('/api/register', { email: 'NewUser@Example.com', code: sent[0].code, password: 'Strong-password-739' });
+    assert.equal(regOk.status, 201);
+    assert.equal(regOk.data.user.username, 'newuser@example.com');
+    assert.equal(regOk.data.user.email, 'newuser@example.com');
+    assert.ok(regOk.data.user.email_verified_at);
+
+    // Code cannot be replayed & duplicate email rejected (409 on send-code)
+    const dupSend = await f.client().request('/api/register/send-code', { email: 'NEWUSER@example.com' });
+    assert.equal(dupSend.status, 409);
+
+    // Login works with email (case-insensitive) AND legacy admin username still works
+    const loginEmail = f.client();
+    const loginRes = await loginEmail.request('/api/login', { username: 'NEWUSER@example.com', password: 'Strong-password-739' });
+    assert.equal(loginRes.status, 200);
+    assert.equal(loginRes.data.user.email, 'newuser@example.com');
+
+    const adminClient = f.client();
+    assert.equal((await adminClient.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' })).status, 200);
+
+    // Guest binding with email + code + password preserves assistant & messages
+    const guestClient = f.client();
+    const gRes = await guestClient.request('/api/guest', {});
+    const guestUid = gRes.data.user.id;
+    const gid = (await guestClient.request('/api/assistants')).data.assistants[0].id;
+    f.app.store.addMessage(gid, { role: 'user', text: '游客历史消息' });
+
+    const gCodeRes = await guestClient.request('/api/register/send-code', { email: 'guestbind@example.com' });
+    assert.equal(gCodeRes.status, 200);
+    const gBind = await guestClient.request('/api/register', {
+      email: 'guestbind@example.com',
+      code: sent[1].code,
+      password: 'Guest-bind-pass-739',
+      bindGuest: true,
+    });
+    assert.equal(gBind.status, 201);
+    assert.equal(gBind.data.user.id, guestUid);
+    assert.equal(gBind.data.user.email, 'guestbind@example.com');
+    assert.equal(gBind.data.user.role, 'user');
+    assert.equal((await guestClient.request('/api/assistants')).data.assistants[0].id, gid);
+
+    // Optional suffix whitelist check (sub2api-style)
+    const prevWl = process.env.PLATFORM_REGISTRATION_EMAIL_SUFFIX_WHITELIST;
+    try {
+      process.env.PLATFORM_REGISTRATION_EMAIL_SUFFIX_WHITELIST = 'allowed.org,corp.cn';
+      const blockedSuffix = await f.client().request('/api/register/send-code', { email: 'user@blocked.com' });
+      assert.equal(blockedSuffix.status, 400);
+      assert.match(blockedSuffix.data.error, /邮箱后缀/);
+      const okSuffix = await f.client().request('/api/register/send-code', { email: 'user@corp.cn' });
+      assert.equal(okSuffix.status, 200);
+    } finally {
+      if (prevWl === undefined) delete process.env.PLATFORM_REGISTRATION_EMAIL_SUFFIX_WHITELIST;
+      else process.env.PLATFORM_REGISTRATION_EMAIL_SUFFIX_WHITELIST = prevWl;
+    }
   } finally {
     await f.close();
   }

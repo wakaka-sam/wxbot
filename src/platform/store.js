@@ -29,6 +29,8 @@ export class PlatformStore {
       CREATE INDEX IF NOT EXISTS web_visits_day ON web_visits(day);
       CREATE TABLE IF NOT EXISTS email_verifications(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),email TEXT NOT NULL,code_hash TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,expires_at INTEGER NOT NULL,used_at TEXT,created_at TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS email_verifications_user ON email_verifications(user_id,created_at);
+      CREATE TABLE IF NOT EXISTS register_email_verifications(id TEXT PRIMARY KEY,email TEXT NOT NULL,code_hash TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,expires_at INTEGER NOT NULL,used_at TEXT,created_at TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS register_email_verifications_email ON register_email_verifications(email,created_at);
       CREATE TABLE IF NOT EXISTS guest_bind_tokens(hash TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),assistant_id TEXT NOT NULL REFERENCES assistants(id),expires_at INTEGER NOT NULL,used_at TEXT,created_at TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS guest_bind_tokens_user ON guest_bind_tokens(user_id,created_at);
       CREATE TABLE IF NOT EXISTS feedbacks(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),assistant_id TEXT NOT NULL REFERENCES assistants(id),username TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'user',source TEXT NOT NULL,content TEXT NOT NULL,model TEXT,effort TEXT,notified_admin INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL);
@@ -59,10 +61,12 @@ export class PlatformStore {
     }
     return this.user(userId);
   }
-  addUser(username, hash, role='user') {
+  addUser(username, hash, role='user', { email = null } = {}) {
     const id=randomUUID();
-    try { this.tx(()=>{this.db.prepare('INSERT INTO users(id,username,password_hash,role,created_at) VALUES(?,?,?,?,?)').run(id,username,hash,role,now());this.createAssistant(id,'我的助手');}); }
-    catch(e) { if (String(e.message).includes('UNIQUE')) throw new AppError(409,'此用户名已注册'); throw e; }
+    const cleanEmail = email ? String(email).trim().toLowerCase() : null;
+    const ts = now();
+    try { this.tx(()=>{this.db.prepare('INSERT INTO users(id,username,password_hash,role,email,email_verified_at,created_at) VALUES(?,?,?,?,?,?,?)').run(id,username,hash,role,cleanEmail,cleanEmail?ts:null,ts);this.createAssistant(id,'我的助手');}); }
+    catch(e) { if (String(e.message).includes('UNIQUE')) throw new AppError(409, cleanEmail ? '该邮箱已注册，请直接登录' : '此用户名已注册'); throw e; }
     return this.user(id);
   }
   users() { return this.db.prepare(`SELECT u.id,u.username,u.role,u.email,u.email_verified_at,u.created_at,COUNT(a.id) AS assistants,COALESCE(SUM(a.active),0) AS active FROM users u LEFT JOIN assistants a ON a.user_id=u.id GROUP BY u.id ORDER BY u.created_at`).all(); }
@@ -90,6 +94,23 @@ export class PlatformStore {
   }
   consumeEmailVerification(id) {
     this.db.prepare('UPDATE email_verifications SET used_at=? WHERE id=?').run(now(), id);
+  }
+  createRegisterEmailVerification({ email, codeHash, expiresAt }) {
+    const id = randomUUID(), ts = now(), clean = String(email || '').trim().toLowerCase();
+    this.tx(() => {
+      this.db.prepare('UPDATE register_email_verifications SET used_at=? WHERE lower(email)=lower(?) AND used_at IS NULL').run(ts, clean);
+      this.db.prepare('INSERT INTO register_email_verifications(id,email,code_hash,attempts,expires_at,used_at,created_at) VALUES(?,?,?,0,?,NULL,?)').run(id, clean, codeHash, expiresAt, ts);
+    });
+    return id;
+  }
+  latestRegisterEmailVerification(email) {
+    return this.db.prepare('SELECT * FROM register_email_verifications WHERE lower(email)=lower(?) AND used_at IS NULL ORDER BY created_at DESC LIMIT 1').get(String(email || '').trim().toLowerCase());
+  }
+  bumpRegisterEmailVerificationAttempt(id) {
+    this.db.prepare('UPDATE register_email_verifications SET attempts=attempts+1 WHERE id=?').run(id);
+  }
+  consumeRegisterEmailVerification(id) {
+    return this.db.prepare('UPDATE register_email_verifications SET used_at=? WHERE id=? AND used_at IS NULL').run(now(), id).changes;
   }
   issueGuestBindToken(userId, assistantId, ttlMs = 15 * 60 * 1000) {
     const token = randomBytes(24).toString('base64url');

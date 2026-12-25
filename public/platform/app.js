@@ -26,7 +26,7 @@ let user=null,authMode='login',assistants=[],selected=null,readOnly=false,mode='
 let messages=new Map(),hasMore=false,historyBusy=false,sending=false,pendingSend=null,pairId=null,pairMessageSeq=0,toastTimer,frame=null,busy=false;
 let adminUsers=[],adminShowList=true,adminLoading=false,adminFingerprint='';
 let routeVersion=0,pendingRoute=null;
-let modelOptions=[],modelLoadedFor=null,modelSwitching=false,effortSwitching=false,resettingSession=false,emailConfigured=false,guestTurnLimit=30,emailCooldownTimer=null,emailCooldownUntil=0,creatingGuest=null,visitReported=false,activeBindToken=null,activeBindInfo=null;
+let modelOptions=[],modelLoadedFor=null,modelSwitching=false,effortSwitching=false,resettingSession=false,emailConfigured=false,emailRegisterRequired=false,guestTurnLimit=30,emailCooldownTimer=null,emailCooldownUntil=0,regCooldownTimer=null,regCooldownUntil=0,creatingGuest=null,visitReported=false,activeBindToken=null,activeBindInfo=null;
 const programmaticClose=new WeakSet(),autoCloseDialogs=new WeakSet();
 const fullDate=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 const drafts=new Map(),phaseNames={offline:'未连接微信',loading:'获取二维码',waiting:'等待扫码',scanned:'等待确认',verifying:'等待配对码',connecting:'连接中',connected:'微信已连接',reconnecting:'微信重连中',paused:'微信已暂停',expired:'微信登录失效',error:'连接异常'};
@@ -80,10 +80,80 @@ function closeAllDialogs(exceptId=null){
  for(const d of document.querySelectorAll('dialog[open]'))if(!exceptId||d.id!==exceptId)d.close();
 }
 function showAuth(){listVersion++;loadingList=false;markDialogsProgrammatic();workspaceTools.reset();organizer.reset();commandMenu.reset();uploads.reset();scheduleManager.reset();webhookManager.reset();billingManager.reset();fileBrowser.reset();adminDashboard.reset();adminOps.reset();setSidebar(false);stream?.close();stream=null;user=null;selected=null;mode='workspace';readOnly=false;assistants=[];adminUsers=[];adminScope=null;adminFingerprint='';modelOptions=[];modelLoadedFor=null;modelSwitching=false;resettingSession=false;$('#admin-users').replaceChildren();$('#admin-user-detail').replaceChildren();messages.clear();drafts.clear();hasMore=false;historyBusy=false;pendingSend=null;sending=false;$('#chat-input').value='';selectionVersion++;for(const d of document.querySelectorAll('dialog[open]'))d.close();$('#app-view').hidden=true;$('#auth-view').hidden=false;$('#boot').hidden=true;$('#password').value='';renderMessages();render();}
-function authTab(register){authMode=register?'register':'login';$('#login-tab').classList.toggle('selected',!register);$('#register-tab').classList.toggle('selected',register);const guest=user?.role==='guest',hasToken=Boolean(activeBindToken&&activeBindInfo);$('#auth-submit').textContent=register?(hasToken||guest?'绑定账号':'注册'):'登录';$('#register-tab').textContent=hasToken?'绑定微信空间':guest?'绑定新账号':'注册账号';$('#auth-note').textContent=hasToken?(register?`已识别你的微信游客空间（含 ${activeBindInfo.messageCount} 条记录）。设置用户名和密码后，将保留全部对话、文件、自动任务及微信连接。`:'你正通过微信专属绑定链接进入，切换到「绑定微信空间」即可保留原微信记录。'):guest?(register?'设置用户名和密码，保留当前对话、文件、任务及微信连接。':'登录已有账号会切回该账号的空间，不会合并游客资料；退出后可返回本浏览器的游客空间。'):'登录账号，继续使用你的助手。';$('#password').autocomplete=register?'new-password':'current-password';$('#auth-error').hidden=true;}
+function renderRegEmailCooldown(){
+ const btn=$('#reg-send-code');
+ if(!btn)return;
+ const left=Math.max(0,Math.ceil((regCooldownUntil-Date.now())/1000));
+ if(left>0){btn.disabled=true;btn.textContent=`${left}s 后重发`;}
+ else{clearInterval(regCooldownTimer);regCooldownTimer=null;btn.disabled=!emailConfigured;btn.textContent='发送验证码';}
+}
+function authTab(register){
+ authMode=register?'register':'login';
+ $('#login-tab').classList.toggle('selected',!register);
+ $('#register-tab').classList.toggle('selected',register);
+ const guest=user?.role==='guest',hasToken=Boolean(activeBindToken&&activeBindInfo);
+ const useEmailReg=Boolean(register&&emailRegisterRequired);
+ $('#auth-username-field').hidden=useEmailReg;
+ $('#auth-email-fields').hidden=!useEmailReg;
+ $('#username').required=!useEmailReg;
+ $('#reg-email').required=useEmailReg;
+ $('#reg-code').required=useEmailReg;
+ if(!register){
+  $('#username-label').textContent='邮箱或用户名';
+  $('#username').placeholder='输入邮箱或用户名';
+  $('#username').removeAttribute('pattern');
+  $('#username').maxLength=120;
+ }else if(!useEmailReg){
+  $('#username-label').textContent='用户名';
+  $('#username').placeholder='3–32 位字母、数字、点或下划线';
+  $('#username').pattern='[a-zA-Z0-9_.-]+';
+  $('#username').maxLength=32;
+ }
+ $('#auth-submit').textContent=register?(hasToken||guest?'绑定账号':'注册'):'登录';
+ $('#register-tab').textContent=hasToken?'绑定微信空间':guest?'绑定新账号':'注册账号';
+ $('#auth-note').textContent=hasToken?(register?`已识别你的微信游客空间（含 ${activeBindInfo.messageCount} 条记录）。${useEmailReg?'验证邮箱并设置密码':'设置用户名和密码'}后，将保留全部对话、文件、自动任务及微信连接。`:'你正通过微信专属绑定链接进入，切换到「绑定微信空间」即可保留原微信记录。'):guest?(register?`${useEmailReg?'验证邮箱并设置密码':'设置用户名和密码'}，保留当前对话、文件、任务及微信连接。`:'登录已有账号会切回该账号的空间，不会合并游客资料；退出后可返回本浏览器的游客空间。'):(register&&useEmailReg?'使用邮箱验证码注册新账号，注册后可直接用邮箱登录。':'登录账号，继续使用你的助手。');
+ $('#password').autocomplete=register?'new-password':'current-password';
+ $('#auth-error').hidden=true;
+ if(!useEmailReg)$('#reg-code-status').hidden=true;
+ renderRegEmailCooldown();
+}
 $('#login-tab').onclick=()=>{authTab(false);if(!$('#auth-view').hidden)router.sync({view:'auth',tab:'login'},{replace:true,title:routeTitle({view:'auth',tab:'login'})});};
 $('#register-tab').onclick=()=>{authTab(true);if(!$('#auth-view').hidden)router.sync({view:'auth',tab:'register'},{replace:true,title:routeTitle({view:'auth',tab:'register'})});};
-$('#auth-form').onsubmit=async e=>{e.preventDefault();$('#auth-submit').disabled=true;$('#auth-error').hidden=true;try{const payload={username:$('#username').value.trim(),password:$('#password').value};if(authMode==='register'){if(activeBindToken)payload.bindToken=activeBindToken;else if(user?.role==='guest')payload.bindGuest=true;}const d=await api(authMode==='login'?'/login':'/register',payload);const wasTokenBind=Boolean(authMode==='register'&&activeBindToken);activeBindToken=null;activeBindInfo=null;announceAccount();await enter(d.user,{fromAuthSubmit:true});if(wasTokenBind)toast('绑定成功，已为你保留全部对话、文件与微信连接');}catch(error){$('#auth-error').hidden=false;$('#auth-error').textContent=error.message;}finally{$('#auth-submit').disabled=false;}};
+$('#reg-send-code').onclick=async()=>{
+ const email=$('#reg-email').value.trim();
+ $('#auth-error').hidden=true;$('#reg-code-status').hidden=true;
+ if(!email){$('#auth-error').hidden=false;$('#auth-error').textContent='请先输入邮箱地址';$('#reg-email').focus();return;}
+ const btn=$('#reg-send-code');btn.disabled=true;btn.textContent='发送中…';
+ try{
+  const data=await api('/register/send-code',{email});
+  regCooldownUntil=Date.now()+(data.cooldownSeconds||60)*1000;
+  clearInterval(regCooldownTimer);
+  regCooldownTimer=setInterval(renderRegEmailCooldown,1000);
+  renderRegEmailCooldown();
+  $('#reg-code-status').hidden=false;$('#reg-code-status').textContent=`验证码已发送至 ${data.email}，10 分钟内有效`;
+  $('#reg-code').focus();
+ }catch(error){
+  $('#auth-error').hidden=false;$('#auth-error').textContent=error.message;
+  renderRegEmailCooldown();
+ }
+};
+$('#auth-form').onsubmit=async e=>{
+ e.preventDefault();$('#auth-submit').disabled=true;$('#auth-error').hidden=true;
+ try{
+  const useEmailReg=Boolean(authMode==='register'&&emailRegisterRequired);
+  const payload=useEmailReg
+   ?{email:$('#reg-email').value.trim(),code:$('#reg-code').value.trim(),password:$('#password').value}
+   :{username:$('#username').value.trim(),password:$('#password').value};
+  if(authMode==='register'){if(activeBindToken)payload.bindToken=activeBindToken;else if(user?.role==='guest')payload.bindGuest=true;}
+  const d=await api(authMode==='login'?'/login':'/register',payload);
+  const wasTokenBind=Boolean(authMode==='register'&&activeBindToken);
+  activeBindToken=null;activeBindInfo=null;
+  $('#reg-email').value='';$('#reg-code').value='';$('#reg-code-status').hidden=true;
+  announceAccount();await enter(d.user,{fromAuthSubmit:true});
+  if(wasTokenBind)toast('绑定成功，已为你保留全部对话、文件与微信连接');
+ }catch(error){$('#auth-error').hidden=false;$('#auth-error').textContent=error.message;}
+ finally{$('#auth-submit').disabled=false;}
+};
 function visitorId(){
  try{let id=localStorage.getItem('wxbot_vid');if(!id){id=newRequestId().replace(/-/g,'');localStorage.setItem('wxbot_vid',id);}return id;}
  catch{return newRequestId().replace(/-/g,'');}
@@ -150,7 +220,7 @@ async function loadBindToken(token,rv){
   $('#auth-error').hidden=false;$('#auth-error').textContent=error.message;
  }
 }
-function openAccount(register=true,{keepBindToken=false}={}){if(!keepBindToken){activeBindToken=null;activeBindInfo=null;}setSidebar(false);closeAllDialogs();$('#app-view').hidden=true;$('#auth-view').hidden=false;$('#username').value='';$('#password').value='';authTab(register);$('#username').focus();}
+function openAccount(register=true,{keepBindToken=false}={}){if(!keepBindToken){activeBindToken=null;activeBindInfo=null;}setSidebar(false);closeAllDialogs();$('#app-view').hidden=true;$('#auth-view').hidden=false;$('#username').value='';$('#reg-email').value='';$('#reg-code').value='';$('#reg-code-status').hidden=true;$('#password').value='';authTab(register);(register&&emailRegisterRequired?$('#reg-email'):$('#username')).focus();}
 $('#account-open').onclick=()=>void navigate({view:'auth',tab:'register'});
 $('#login-open').onclick=()=>void navigate({view:'auth',tab:'login'});
 $('#guest-banner-bind').onclick=()=>void navigate({view:'auth',tab:'register'});
@@ -166,6 +236,7 @@ async function ensureGuestSession(){
    const init=async()=>{
     const d=await api('/auth');
     emailConfigured=Boolean(d.emailConfigured);
+    emailRegisterRequired=Boolean(d.emailRegisterRequired);
     if(d.guestTurnLimit)guestTurnLimit=d.guestTurnLimit;
     return d.user||(await api('/guest',{})).user;
    };
@@ -224,6 +295,7 @@ async function openHome(){
   const d=await api('/auth');
   if(version!==homeVersion)return;
   emailConfigured=Boolean(d.emailConfigured);
+  emailRegisterRequired=Boolean(d.emailRegisterRequired);
   if(d.guestTurnLimit)guestTurnLimit=d.guestTurnLimit;
   reportVisit();
   if(d.user)await enter(d.user);
