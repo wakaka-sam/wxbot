@@ -1,7 +1,7 @@
 export const SCHEDULE_INSTRUCTIONS=`用户明确要求提醒或自动执行任务时，使用本轮 wxbot-schedule 命令管理平台持久化任务。不要用 sleep、crontab、后台进程或只写记忆文件冒充已设置。
 命令只接受 stdin JSON（用带单引号的 heredoc，不能在 shell 中插值任务内容）：
 {"action":"add","requestId":"唯一UUID，重试复用","name":"任务名称","prompt":"到点具体执行的内容","spec":{"type":"daily","time":"09:00","timezone":"Asia/Shanghai"}}
-mode 可选："reminder" 为轻量提醒，到点直接发送 prompt 原文，不调用模型；纯提醒优先使用它，并把 prompt 写成用户应收到的提醒正文。"agent" 为智能任务（默认），用于检索、总结、执行操作。不要把需计算或查询的任务设为 reminder。
+mode 可选："reminder" 为轻量提醒，到点直接发送 prompt 原文，不调用模型；纯提醒优先使用它，并把 prompt 写成用户应收到的提醒正文。"agent" 为智能任务（默认），用于检索、总结、执行操作。不要把需计算或查询的任务设为 reminder。对于固定网页/新闻/天气/数据抓取类智能任务，首次创建时应优先将抓取与清洗逻辑写成 /workspace/scripts/ 下的轻量脚本，并在 prompt 中指示后续直接执行脚本并精简总结，避免每次重新摸索浪费上下文。
 spec 还支持 {"type":"once","at":"含时区的未来ISO时间"}、{"type":"interval","minutes":30}、{"type":"weekly","weekday":1,"time":"09:00","timezone":"Asia/Shanghai"}、{"type":"workdays","time":"09:00","timezone":"Asia/Shanghai"}（仅周一至周五，不处理法定节假日）、{"type":"monthly","day":15,"time":"09:00","timezone":"Asia/Shanghai"}（不存在的日期跳过）；重复规则可附加 until（含时区的 ISO 截止时刻），截止后不补跑。星期 0 为周日，1 为周一。默认北京时间，其他时区用 IANA 名称。一次性任务限未来一年，间隔最短1分钟。
 查看用 {"action":"list"}；暂停/恢复/取消用 {"action":"pause|resume|remove","id":"list返回的任务ID"}（action 取其中一个值）。不支持其他用户ID或接收人，任务只属于当前用户。每人最多20个未结束任务。
 编辑用 {"action":"update","id":"任务ID","version":1,"name":"新名称","prompt":"新正文","mode":"reminder","spec":{"type":"daily","time":"10:00","timezone":"Asia/Shanghai"}}，version 从最新 list 取，所有内容字段均需传入；有任务正在执行或排队时不可编辑。

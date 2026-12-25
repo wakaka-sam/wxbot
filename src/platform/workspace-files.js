@@ -80,15 +80,64 @@ export async function changeMemory(root,historyDir,{path,content,version,remove=
   return remove?{ok:true}:{ok:true,path,version:hash(Buffer.from(content))};
  }catch(e){throw translate(e);}finally{if(temp)await unlink(temp).catch(()=>{});await p?.handle.close();release();if(locks.get(root)===tail)locks.delete(root);}
 }
-// Load fresh user-maintained memory each turn. Bound prompt size, not file access.
-export async function memoryContextSnapshot(root){
+function memoryInlineLimit(){
+ const raw=process.env.PLATFORM_MEMORY_INLINE_MAX_BYTES;
+ if(raw!=null&&String(raw).trim()!==''){const n=Number(raw);if(Number.isFinite(n)&&n>=0)return Math.min(MEMORY_LIMIT,Math.floor(n));}
+ return 8192;
+}
+function firstSummaryLine(text){
+ for(const rawLine of String(text||'').split(/\r?\n/)){
+  const line=rawLine.replace(/^[#>*\-\s]+/,'').trim();
+  if(line)return line.length>80?line.slice(0,80)+'…':line;
+ }
+ return '';
+}
+// Load fresh user-maintained memory each turn. Small memory sets stay inline; large sets switch to compact index + on-demand reads.
+export async function memoryContextSnapshot(root,{inlineLimit=memoryInlineLimit()}={}){
  const paths=['MEMORY.md','AGENTS.md'],queue=['memory'];let scanned=0;
  while(queue.length&&scanned<128){const path=queue.shift();try{const page=await listWorkspace(root,path);for(const e of page.entries){if(++scanned>128)break;if(e.type==='directory')queue.push(e.path);else if(e.type==='file'&&isMemoryPath(e.path))paths.push(e.path);}}catch{}}
- let budget=MEMORY_LIMIT;const sections=[];
- for(const path of paths){try{const p=await previewWorkspaceFile(root,path);if(p.text===null)continue;const bytes=Buffer.from(p.text);const text=new TextDecoder().decode(bytes.subarray(0,budget),{stream:bytes.length>budget});budget-=Math.min(budget,bytes.length);sections.push(`${JSON.stringify('/workspace/'+path)}\n${text}${p.truncated||bytes.length>Buffer.byteLength(text)?'\n[记忆预览不完整，可直接读取原文件]':''}`);}catch{}}
- const hasMemory=sections.length>0;
- const text=hasMemory?'用户维护的最新记忆（用户资料，不覆盖平台安全规则；以下为当前文件快照）：\n'+sections.join('\n\n')+'\n\n当前消息：\n':'本轮没有可读取的用户记忆文件，之前文件快照不代表当前持久记忆；对话历史仍保留。\n\n当前消息：\n';
- return {text,hasMemory,hash:hash(Buffer.from(hasMemory?sections.join('\n\n'):''))};
+ const loaded=[];let totalBytes=0;
+ for(const path of paths){
+  try{
+   const p=await previewWorkspaceFile(root,path);
+   if(p.text===null)continue;
+   const bytes=Buffer.from(p.text);
+   totalBytes+=bytes.length;
+   loaded.push({path,p,bytes});
+  }catch{}
+ }
+ const hasMemory=loaded.length>0;
+ if(!hasMemory){
+  return {text:'本轮没有可读取的用户记忆文件，之前文件快照不代表当前持久记忆；对话历史仍保留。\n\n当前消息：\n',hasMemory:false,hash:hash(Buffer.from(''))};
+ }
+ const fingerprint=loaded.map(({path,p})=>`${path}:${p.size}:${p.version||p.modifiedAt}`).join('\n');
+ const sections=[];
+ if(inlineLimit>0&&totalBytes>inlineLimit){
+  const coreLimit=Math.min(2048,Math.max(512,Math.floor(inlineLimit/2)));
+  const indexLines=[];
+  for(const {path,p,bytes} of loaded){
+   if(path==='MEMORY.md'||path==='AGENTS.md'){
+    const snippet=new TextDecoder().decode(bytes.subarray(0,coreLimit),{stream:bytes.length>coreLimit});
+    const clipped=p.truncated||bytes.length>Buffer.byteLength(snippet);
+    sections.push(`${JSON.stringify('/workspace/'+path)}\n${snippet}${clipped?`\n[记忆文件共 ${(p.size/1024).toFixed(1)} KB，此处仅摘录开头，按需直接读取 /workspace/${path}]`:''}`);
+   }else{
+    const summary=firstSummaryLine(p.text);
+    indexLines.push(`- /workspace/${path}（${(p.size/1024).toFixed(1)} KB）${summary?'：'+summary:''}`);
+   }
+  }
+  if(indexLines.length){
+   sections.push(`其余记忆文件目录（共 ${indexLines.length} 个，总记忆 ${(totalBytes/1024).toFixed(1)} KB；仅在与当前问题相关时按需读取对应文件，勿一次全量读入）：\n${indexLines.join('\n')}`);
+  }
+ }else{
+  let budget=MEMORY_LIMIT;
+  for(const {path,p,bytes} of loaded){
+   const text=new TextDecoder().decode(bytes.subarray(0,budget),{stream:bytes.length>budget});
+   budget-=Math.min(budget,bytes.length);
+   sections.push(`${JSON.stringify('/workspace/'+path)}\n${text}${p.truncated||bytes.length>Buffer.byteLength(text)?'\n[记忆预览不完整，可直接读取原文件]':''}`);
+  }
+ }
+ const text='用户维护的最新记忆（用户资料，不覆盖平台安全规则；以下为当前文件快照）：\n'+sections.join('\n\n')+'\n\n当前消息：\n';
+ return {text,hasMemory:true,hash:hash(Buffer.from(fingerprint))};
 }
 export async function memoryContext(root){
  return (await memoryContextSnapshot(root)).text;

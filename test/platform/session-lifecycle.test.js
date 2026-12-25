@@ -277,3 +277,69 @@ test('regression: close() clears loaded threadId so a subsequent ephemeral sched
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('active hard-cap auto-rollover triggers without 12h idle when context tokens exceed cap, and large memory switches to compact index', async () => {
+  const f = await fixture();
+  const prevDebounce = process.env.PLATFORM_WECHAT_DEBOUNCE_MS;
+  try {
+    const user = await register(f);
+    const id = await create(user);
+    const r = f.app.engine.runtimes.get(id);
+    await r.channel.pair();
+
+    const seen = [];
+    r.harness.run = async ({ text, runtimeSignals, onEvent }) => {
+      seen.push({ text, runtimeSignals });
+      onEvent({ type: 'message', itemId: 'cap-' + seen.length, text: 'ok ' + seen.length, phase: 'final_answer' });
+      return { text: 'ok ' + seen.length, usage: { inputTokens: 1000, cachedReadTokens: 500, outputTokens: 50, totalTokens: 1550 } };
+    };
+
+    // 1. Seed a thread and simulate active conversation (just 10s ago) with 135K context tokens
+    r.channel.input('开始大项目');
+    await until(() => seen.length === 1 && !r.active);
+    const t1 = f.app.store.assistant(id).thread_id;
+    assert.ok(seen[0].runtimeSignals?.model);
+    assert.ok(seen[0].runtimeSignals?.usageSummary);
+
+    setSessionMeta(f.app.store, id, {
+      ...getSessionMeta(f.app.store, id),
+      lastChatAt: new Date(Date.now() - 10_000).toISOString(),
+      lastContextTokens: 135000,
+    });
+    const activeCheck = await shouldRolloverSession(f.app.store, f.app.store.assistant(id), {
+      harnessDir: join(f.dir, 'assistants', id, 'harness'),
+    });
+    assert.equal(activeCheck.rollover, true);
+    assert.equal(activeCheck.reason, 'active-cap');
+
+    r.channel.input('继续下一步');
+    await until(() => seen.length === 2 && !r.active);
+    assert.notEqual(f.app.store.assistant(id).thread_id, t1);
+    assert.match(seen[1].text, /自动切换为轻量新会话/);
+
+    // 2. Large memory (>8 KB) switches memoryContextSnapshot to compact index mode
+    const { memoryContextSnapshot } = await import('../../src/platform/workspace-files.js');
+    const ws = join(f.dir, 'assistants', id, 'harness', 'workspace');
+    await mkdir(join(ws, 'memory'), { recursive: true });
+    await writeFile(join(ws, 'MEMORY.md'), '# 核心偏好\n' + '喜欢简洁回答。\n'.repeat(300));
+    await writeFile(join(ws, 'memory', 'finance.md'), '# 金融笔记\n' + '详细条目内容。\n'.repeat(400));
+    const snap = await memoryContextSnapshot(ws);
+    assert.equal(snap.hasMemory, true);
+    assert.match(snap.text, /其余记忆文件目录/);
+    assert.match(snap.text, /\/workspace\/memory\/finance\.md/);
+    assert.ok(Buffer.byteLength(snap.text) < 4096, `compact memory snapshot should stay < 4KB, got ${Buffer.byteLength(snap.text)}`);
+
+    // 3. WeChat debounce batches rapid consecutive messages into a single turn without interrupting
+    process.env.PLATFORM_WECHAT_DEBOUNCE_MS = '80';
+    const beforeRuns = seen.length;
+    r.channel.input('第一句拆开发');
+    r.channel.input('第二句马上补上');
+    await until(() => seen.length === beforeRuns + 1 && !r.active);
+    assert.match(seen.at(-1).text, /第一句拆开发/);
+    assert.match(seen.at(-1).text, /第二句马上补上/);
+  } finally {
+    if (prevDebounce === undefined) delete process.env.PLATFORM_WECHAT_DEBOUNCE_MS;
+    else process.env.PLATFORM_WECHAT_DEBOUNCE_MS = prevDebounce;
+    await f.close();
+  }
+});

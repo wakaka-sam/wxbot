@@ -24,6 +24,9 @@ export function sessionRolloverConfig(env = process.env) {
     minContextTokens: parseNonNegNumber(env.PLATFORM_SESSION_ROLLOVER_MIN_TOKENS, 40000),
     minRolloutBytes: parseNonNegNumber(env.PLATFORM_SESSION_ROLLOVER_MIN_BYTES, 512 * 1024),
     minMessages: parseNonNegNumber(env.PLATFORM_SESSION_ROLLOVER_MIN_MESSAGES, 20),
+    activeMaxContextTokens: parseNonNegNumber(env.PLATFORM_SESSION_ACTIVE_MAX_TOKENS, 120000),
+    activeMaxRolloutBytes: parseNonNegNumber(env.PLATFORM_SESSION_ACTIVE_MAX_BYTES, 4 * 1024 * 1024),
+    activeMaxTurns: parseNonNegNumber(env.PLATFORM_SESSION_ACTIVE_MAX_TURNS, 30),
     handoffMessages: parseNonNegNumber(env.PLATFORM_SESSION_HANDOFF_MESSAGES, 12) || 12,
     handoffBytes: parseNonNegNumber(env.PLATFORM_SESSION_HANDOFF_BYTES, 10240) || 10240,
   };
@@ -155,13 +158,10 @@ export async function shouldRolloverSession(store, assistant, {
   const lastChatMs = Date.parse(lastChatAtIso);
   if (!Number.isFinite(lastChatMs)) return { rollover: false, reason: 'invalid-timestamp' };
   const idleMs = Math.max(0, now - lastChatMs);
-  if (idleMs < config.staleMs) return { rollover: false, reason: 'not-stale', idleMs };
 
   const startSeq = metaMatches && Number.isInteger(meta.startSeq) ? meta.startSeq : 0;
   const lastPriorSeq = lastPrior?.seq || 0;
-  const threadMessages = lastPriorSeq > startSeq
-    ? store.db.prepare("SELECT count(*) AS c FROM messages WHERE assistant_id=? AND seq>? AND seq<=? AND kind='chat' AND role IN ('user','assistant')").get(id, startSeq, lastPriorSeq).c
-    : 0;
+  const chatTurns = metaMatches && Number.isFinite(meta.chatTurns) ? meta.chatTurns : 0;
 
   let lastContextTokens = (metaMatches && Number.isFinite(meta.lastContextTokens)) ? meta.lastContextTokens : 0;
   if (!lastContextTokens) {
@@ -169,6 +169,29 @@ export async function shouldRolloverSession(store, assistant, {
     if (usage) lastContextTokens = (usage.input_tokens || 0) + (usage.cached_read_tokens || 0);
   }
   const rolloutBytes = await findRolloutBytes(harnessDir, assistant.thread_id);
+
+  const hitActiveCap = (config.activeMaxContextTokens > 0 && lastContextTokens >= config.activeMaxContextTokens)
+    || (config.activeMaxRolloutBytes > 0 && rolloutBytes >= config.activeMaxRolloutBytes)
+    || (config.activeMaxTurns > 0 && chatTurns >= config.activeMaxTurns);
+
+  if (hitActiveCap) {
+    return {
+      rollover: true,
+      reason: 'active-cap',
+      idleMs,
+      rolloutBytes,
+      lastContextTokens,
+      chatTurns,
+      startSeq,
+      lastPriorSeq,
+    };
+  }
+
+  if (idleMs < config.staleMs) return { rollover: false, reason: 'not-stale', idleMs };
+
+  const threadMessages = lastPriorSeq > startSeq
+    ? store.db.prepare("SELECT count(*) AS c FROM messages WHERE assistant_id=? AND seq>? AND seq<=? AND kind='chat' AND role IN ('user','assistant')").get(id, startSeq, lastPriorSeq).c
+    : 0;
 
   const isHeavy = (config.minRolloutBytes > 0 && rolloutBytes >= config.minRolloutBytes)
     || (config.minContextTokens > 0 && lastContextTokens >= config.minContextTokens)
