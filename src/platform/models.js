@@ -194,25 +194,36 @@ export function defaultModel(kind) {
     : (process.env.PLATFORM_MODEL || 'gpt-6.1-sol');
 }
 
+export function isModelAllowed(modelId, rawConfigured = process.env.PLATFORM_MODELS) {
+  const configured = parseConfiguredModels(rawConfigured);
+  if (!configured.length) return true;
+  const needle = String(modelId || '').trim().toLowerCase();
+  return Boolean(needle && configured.some(m => m.id.toLowerCase() === needle));
+}
+
 export function savedAssistantModel(store, id, kind = null, { enforceAccess = true } = {}) {
   if (enforceAccess && !canAssistantSwitchModel(store, id)) return null;
   const value = store.get(`assistant-model:${id}`);
   if (typeof value !== 'string' || !value.trim()) return null;
+  const trimmed = value.trim();
+  if (!isModelAllowed(trimmed)) return null;
   if (kind) {
     const savedKind = store.get(`assistant-model-harness:${id}`) || store.assistant?.(id)?.harness || null;
     if (savedKind && savedKind !== kind) return null;
   }
-  return value.trim();
+  return trimmed;
 }
 
 export function assistantModel(store, id, runtime) {
   const kind = harnessKindFor(runtime);
   const saved = savedAssistantModel(store, id, kind);
   if (saved) return saved;
-  if (store?.get?.(`assistant-model:${id}`) && !canAssistantSwitchModel(store, id)) {
+  if (store?.get?.(`assistant-model:${id}`)) {
     return defaultModel(kind);
   }
-  return runtime?.harness?.model || defaultModel(kind);
+  const rtModel = runtime?.harness?.model;
+  if (rtModel && isModelAllowed(rtModel)) return rtModel;
+  return defaultModel(kind);
 }
 
 export function normalizeModelList(items) {

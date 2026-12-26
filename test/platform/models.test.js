@@ -423,3 +423,43 @@ test('/model 与 /modellist 默认向正式注册用户开放、引导游客绑�
     clearModelCache();
   }
 });
+
+test('PLATFORM_MODELS 白名单生效：禁止切到已下线旗舰模型，存量已保存的旧模型自动回落到默认模型', async () => {
+  const prevModels = process.env.PLATFORM_MODELS;
+  const prevModel = process.env.PLATFORM_MODEL;
+  process.env.PLATFORM_MODEL = 'gpt-6-luna';
+  process.env.PLATFORM_MODELS = 'gpt-6-luna:GPT-6 Luna,gpt-6.2-sol:GPT-6.2 Sol';
+  clearModelCache();
+  const f = await fixture();
+  try {
+    const alice = await register(f, 'alice');
+    const aid = await create(alice);
+    // Simulate a legacy user who had previously saved gpt-6.3-astra
+    f.app.store.set(`assistant-model:${aid}`, 'gpt-6.3-astra');
+    f.app.store.set(`assistant-model-harness:${aid}`, 'codex');
+
+    const res = await alice.request(`/api/assistants/${aid}/models`);
+    assert.equal(res.status, 200);
+    assert.equal(res.data.defaultModel, 'gpt-6-luna');
+    assert.equal(res.data.current, 'gpt-6-luna');
+    assert.deepEqual(res.data.models.map(m => m.id), ['gpt-6-luna', 'gpt-6.2-sol']);
+
+    // Attempting to switch to gpt-6.3-astra must be rejected
+    const blocked = await alice.request(`/api/assistants/${aid}/model`, { model: 'gpt-6.3-astra' });
+    assert.equal(blocked.status, 400);
+    assert.match(blocked.data.error, /未找到模型/);
+
+    // Switching to gpt-6.2-sol succeeds
+    const switched = await alice.request(`/api/assistants/${aid}/model`, { model: 'gpt-6.2-sol' });
+    assert.equal(switched.status, 200);
+    assert.equal(switched.data.model, 'gpt-6.2-sol');
+    assert.equal(switched.data.assistant.model, 'gpt-6.2-sol');
+  } finally {
+    if (prevModels === undefined) delete process.env.PLATFORM_MODELS;
+    else process.env.PLATFORM_MODELS = prevModels;
+    if (prevModel === undefined) delete process.env.PLATFORM_MODEL;
+    else process.env.PLATFORM_MODEL = prevModel;
+    await f.close();
+    clearModelCache();
+  }
+});
