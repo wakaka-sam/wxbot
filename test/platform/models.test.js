@@ -463,3 +463,161 @@ test('PLATFORM_MODELS 白名单生效：禁止切到已下线旗舰模型，存�
     clearModelCache();
   }
 });
+
+test('管理员可按单个用户在线切换执行器（codex/agy/default），隔离 PLATFORM_MODELS、保留微信连接并跨重启持久化', async () => {
+  const prevHarness = process.env.PLATFORM_HARNESS;
+  const prevModels = process.env.PLATFORM_MODELS;
+  const prevModel = process.env.PLATFORM_MODEL;
+  const prevAgyModel = process.env.PLATFORM_AGY_MODEL;
+  process.env.PLATFORM_HARNESS = 'codex';
+  process.env.PLATFORM_MODEL = 'gpt-6-luna';
+  process.env.PLATFORM_MODELS = 'gpt-6-luna:GPT-6 Luna,gpt-6.2-sol:GPT-6.2 Sol';
+  process.env.PLATFORM_AGY_MODEL = 'gemini-4-neon-high';
+  clearModelCache();
+
+  const createdHarnesses = [];
+  const runs = [];
+  let seq = 0;
+  const baseFake = (await import('./helpers.js')).mocks();
+  const customEngineOptions = {
+    channelFactory: baseFake.options.channelFactory,
+    harnessFactory: opts => {
+      const kind = opts.harness === 'agy' ? 'agy' : 'codex';
+      const h = {
+        kind,
+        model: opts.model || (kind === 'agy' ? 'gemini-4-neon-high' : 'gpt-6-luna'),
+        closed: false,
+        seenPrepares: [],
+        setModel(m) { this.model = m; },
+        async listModels() {
+          return kind === 'agy'
+            ? [{ id: 'gemini-4-neon-high', name: 'Gemini Neon (High)' }, { id: 'gemini-4-neon-xhigh', name: 'Gemini Neon (XHigh)' }]
+            : [{ id: 'gpt-6-luna', name: 'GPT-6 Luna' }, { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol' }];
+        },
+        async prepare({ threadId, onThread }) {
+          this.seenPrepares.push(threadId);
+          this.threadId = threadId || `${kind}-thread-${++seq}`;
+          onThread(this.threadId);
+        },
+        async stageAttachment() { return { path: '/workspace/a' }; },
+        async run({ text, onEvent }) {
+          runs.push({ kind, model: this.model, threadId: this.threadId, text });
+          onEvent({ type: 'started', turnId: `t-${++seq}` });
+          onEvent({ type: 'message', itemId: `m-${seq}`, text: `[${kind}:${this.model}] ok`, phase: 'final_answer' });
+          return { text: `[${kind}:${this.model}] ok`, harness: kind, model: this.model };
+        },
+        async interrupt() {},
+        async close() { this.closed = true; },
+      };
+      createdHarnesses.push(h);
+      return h;
+    },
+  };
+
+  const f = await fixture({ engineOptions: customEngineOptions });
+  try {
+    const alice = await register(f, 'alice');
+    const aliceAid = await create(alice, 'Alice助手');
+    const aliceUid = f.app.store.assistant(aliceAid).user_id;
+
+    const admin = f.client();
+    assert.equal((await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' })).status, 200);
+    const adminAid = (await admin.request('/api/assistants')).data.assistants[0].id;
+    const adminUid = f.app.store.assistant(adminAid).user_id;
+
+    // Pair admin WeChat and run one Codex turn first
+    const adminRtBefore = f.app.engine.runtimes.get(adminAid);
+    const oldHarness = adminRtBefore.harness;
+    assert.equal(oldHarness.kind, 'codex');
+    await adminRtBefore.channel.pair({ id: 'wx-admin', userId: 'u-admin' });
+    await post(admin, adminAid, '第一句 Codex 对话');
+    await until(() => runs.length === 1);
+    assert.equal(runs[0].kind, 'codex');
+    assert.equal(f.app.store.assistant(adminAid).harness, 'codex');
+
+    // Non-admin cannot switch harness; invalid harness returns 400
+    assert.equal((await alice.request(`/api/admin/users/${adminUid}/harness`, { harness: 'agy' })).status, 403);
+    assert.equal((await admin.request(`/api/admin/users/${adminUid}/harness`, { harness: 'unknown' })).status, 400);
+
+    // Switch ONLY admin to agy
+    const sw = await admin.request(`/api/admin/users/${adminUid}/harness`, { harness: 'agy' });
+    assert.equal(sw.status, 200);
+    assert.equal(sw.data.harness, 'agy');
+    assert.equal(sw.data.override, 'agy');
+    assert.equal(oldHarness.closed, true);
+
+    // Admin WeChat stays connected, runtime is now agy, Alice remains codex
+    const adminSnap = (await admin.request(`/api/assistants/${adminAid}`)).data.assistant;
+    assert.equal(adminSnap.harness, 'agy');
+    assert.equal(adminSnap.harnessOverride, 'agy');
+    assert.equal(adminSnap.model, 'gemini-4-neon-high');
+    assert.equal(adminSnap.connection.phase, 'connected');
+
+    const aliceSnap = (await alice.request(`/api/assistants/${aliceAid}`)).data.assistant;
+    assert.equal(aliceSnap.harness, 'codex');
+    assert.equal(aliceSnap.harnessOverride, null);
+    assert.equal(aliceSnap.model, 'gpt-6-luna');
+
+    // /api/admin/users exposes per-user harness & override
+    const usersRes = await admin.request('/api/admin/users');
+    const adminRow = usersRes.data.users.find(u => u.id === adminUid);
+    const aliceRow = usersRes.data.users.find(u => u.id === aliceUid);
+    assert.equal(adminRow.harness, 'agy');
+    assert.equal(adminRow.harnessOverride, 'agy');
+    assert.equal(aliceRow.harness, 'codex');
+    assert.equal(aliceRow.harnessOverride, null);
+
+    // Admin can pick Agy models despite Codex PLATFORM_MODELS allowlist, while Alice stays restricted
+    const adminModels = await admin.request(`/api/assistants/${adminAid}/models`);
+    assert.equal(adminModels.status, 200);
+    assert.equal(adminModels.data.defaultModel, 'gemini-4-neon-high');
+    assert.deepEqual(adminModels.data.models.map(m => m.id), ['gemini-4-neon-high', 'gemini-4-neon-xhigh']);
+    const switchAgyModel = await admin.request(`/api/assistants/${adminAid}/model`, { model: 'gemini-4-neon-xhigh' });
+    assert.equal(switchAgyModel.status, 200);
+    assert.equal(switchAgyModel.data.model, 'gemini-4-neon-xhigh');
+
+    const aliceModels = await alice.request(`/api/assistants/${aliceAid}/models`);
+    assert.deepEqual(aliceModels.data.models.map(m => m.id), ['gpt-6-luna', 'gpt-6.2-sol']);
+
+    // /settings reflects agy harness
+    const settingsRes = await post(admin, adminAid, '/settings');
+    assert.match(settingsRes.data.reply.text, /执行器：agy/);
+
+    // Next chat turn migrates cleanly to agy with history context
+    await post(admin, adminAid, '第二句 Agy 对话');
+    await until(() => runs.length === 2);
+    assert.equal(runs[1].kind, 'agy');
+    assert.equal(runs[1].model, 'gemini-4-neon-xhigh');
+    assert.match(runs[1].text, /切换到新执行器前的近期历史对话记录/);
+    assert.match(runs[1].text, /第一句 Codex 对话/);
+    assert.equal(f.app.store.assistant(adminAid).harness, 'agy');
+
+    // Persists across restart
+    await f.restart();
+    const afterRestart = (await admin.request(`/api/assistants/${adminAid}`)).data.assistant;
+    assert.equal(afterRestart.harness, 'agy');
+    assert.equal(afterRestart.harnessOverride, 'agy');
+    assert.equal(afterRestart.model, 'gemini-4-neon-xhigh');
+    assert.equal(f.app.engine.runtimes.get(adminAid).harness.kind, 'agy');
+    assert.equal(f.app.engine.runtimes.get(aliceAid).harness.kind, 'codex');
+
+    // Reset back to default (codex)
+    const reset = await admin.request(`/api/admin/users/${adminUid}/harness`, { reset: true });
+    assert.equal(reset.status, 200);
+    assert.equal(reset.data.harness, 'codex');
+    assert.equal(reset.data.override, null);
+    assert.equal(f.app.engine.runtimes.get(adminAid).harness.kind, 'codex');
+    assert.equal((await admin.request(`/api/assistants/${adminAid}`)).data.assistant.model, 'gpt-6-luna');
+  } finally {
+    if (prevHarness === undefined) delete process.env.PLATFORM_HARNESS;
+    else process.env.PLATFORM_HARNESS = prevHarness;
+    if (prevModels === undefined) delete process.env.PLATFORM_MODELS;
+    else process.env.PLATFORM_MODELS = prevModels;
+    if (prevModel === undefined) delete process.env.PLATFORM_MODEL;
+    else process.env.PLATFORM_MODEL = prevModel;
+    if (prevAgyModel === undefined) delete process.env.PLATFORM_AGY_MODEL;
+    else process.env.PLATFORM_AGY_MODEL = prevAgyModel;
+    await f.close();
+    clearModelCache();
+  }
+});

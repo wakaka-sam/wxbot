@@ -7,7 +7,7 @@ import { RUNTIME_LIMITS } from './runtime-limits.js';
 import { splitWechatText } from './wechat-split.js';
 import { parseCommand,submitCommand } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
-import {submitModelCommand,assistantModel,savedAssistantModel,assistantEffort,savedAssistantEffort,defaultReasoningEffort,defaultScheduleEffort,defaultScheduleModel,canAssistantSwitchModel} from './models.js';
+import {submitModelCommand,assistantModel,savedAssistantModel,assistantEffort,savedAssistantEffort,defaultReasoningEffort,defaultScheduleEffort,defaultScheduleModel,canAssistantSwitchModel,defaultHarnessKind,harnessKindFor,resolveUserHarness,setUserHarnessOverride,userHarnessOverride} from './models.js';
 import {assistantCreditPreview,buildWeeklyQuotaSummary,calculateCredits,formatCredits,modelPricing,resolveMemberWeeklyCreditLimit,shanghaiBoundaries,summarizeAllUsersWeeklyCredits,summarizePlatformCredits,summarizeUserWeeklyQuota} from './credits.js';
 import {Payments} from './payments.js';
 import {notificationPreferences,isQuiet,notificationKind,buildDigests,tickWindowReminders,windowReminderInvalid} from './notification-preferences.js';
@@ -131,10 +131,10 @@ export class Engine extends EventEmitter {
           this.store.set(key,a.id);this.store.set(`assistant-binding:${a.id}`,{id:account.id,userId:account.userId});
         });
       }});
-      const defaultKind=process.env.PLATFORM_HARNESS==='agy'?'agy':'codex';
+      const defaultKind=resolveUserHarness(this.store,a.user_id);
       const savedModel=savedAssistantModel(this.store,a.id,defaultKind);
       const savedEffort=savedAssistantEffort(this.store,a.id);
-      const harness=this.harnessFactory({dir:join(dir,'harness'),userId:a.user_id,...(savedModel?{model:savedModel}:{}),...(savedEffort?{reasoningEffort:savedEffort}:{})});
+      const harness=this.harnessFactory({dir:join(dir,'harness'),userId:a.user_id,harness:defaultKind,...(savedModel?{model:savedModel}:{}),...(savedEffort?{reasoningEffort:savedEffort}:{})});
       const resolvedKind=harness?.kind||defaultKind;
       if(resolvedKind!==defaultKind){
         const kindModel=savedAssistantModel(this.store,a.id,resolvedKind);
@@ -168,8 +168,34 @@ export class Engine extends EventEmitter {
     const access=this.payments.checkAccess(user,now);
     return summarizeUserWeeklyQuota(this.store.db,user,{now,exempt:access.exempt,member:access.active});
   }
-  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0,curModel=assistantModel(this.store,id,r);return {...a,model:curModel,effort:assistantEffort(this.store,id,r),defaultEffort:defaultReasoningEffort(),modelPricing:modelPricing(curModel),usageSummary:assistantCreditPreview(this.store.db,id),weeklyQuota:owner?this.weeklyQuotaForUser(owner):null,wallet:owner?this.payments.walletSummary(owner.id):null,canSwitchModel:canAssistantSwitchModel(this.store,id),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
+  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0,curModel=assistantModel(this.store,id,r),curHarness=harnessKindFor(r,this.store,id);return {...a,harness:curHarness,harnessOverride:a?userHarnessOverride(this.store,a.user_id):null,model:curModel,effort:assistantEffort(this.store,id,r),defaultEffort:defaultReasoningEffort(),modelPricing:modelPricing(curModel),usageSummary:assistantCreditPreview(this.store.db,id),weeklyQuota:owner?this.weeklyQuotaForUser(owner):null,wallet:owner?this.payments.walletSummary(owner.id):null,canSwitchModel:canAssistantSwitchModel(this.store,id),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
   list(userId){return this.store.assistants(userId).map(a=>{const s=this.snapshot(a.id);return {...s,connection:{...s.connection,qr:undefined}};});}
+  async switchUserHarness(userId,targetHarness){
+    return this.lock(userId,async()=>{
+      const result=setUserHarnessOverride(this.store,userId,targetHarness);
+      for(const a of this.store.assistants(userId)){
+        const r=this.runtimes.get(a.id);
+        if(r&&r.harness?.kind!==result.harness){
+          if(r.active){r.active.interrupted=true;r.active.superseded=false;r.active.inputAbort.abort();await r.harness.interrupt().catch(()=>{});}
+          if(r.draining)await r.draining.catch(()=>{});
+          await r.harness.close().catch(()=>{});
+          const savedModel=savedAssistantModel(this.store,a.id,result.harness);
+          const savedEffort=savedAssistantEffort(this.store,a.id);
+          const nextHarness=this.harnessFactory({dir:join(this.dir,'assistants',a.id,'harness'),userId:a.user_id,harness:result.harness,...(savedModel?{model:savedModel}:{}),...(savedEffort?{reasoningEffort:savedEffort}:{})});
+          const resolvedKind=nextHarness?.kind||result.harness;
+          if(resolvedKind!==result.harness){
+            const kindModel=savedAssistantModel(this.store,a.id,resolvedKind);
+            if(kindModel)nextHarness?.setModel?.(kindModel);
+          }
+          r.harness=nextHarness;
+          r.topicsShownThread=null;
+          if(a.active&&this.connected(a.id)&&this.store.pending(a.id).length)this.wake(a.id);
+        }
+        this.publish(a.id,'assistant',this.snapshot(a.id));
+      }
+      return {userId,...result};
+    });
+  }
   adminUsers(){
     const assistants=new Map(this.store.assistants().map(a=>[a.user_id,a]));
     const stats=new Map(this.store.conversationStats().map(s=>[s.assistant_id,s]));
@@ -198,7 +224,9 @@ export class Engine extends EventEmitter {
       const wallet=walletsByUser.get(u.id);
       const wUsage=weeklyBatch.byUser.get(u.id);
       const weeklyQuota=buildWeeklyQuotaSummary(u,{used:wUsage?.used||0,turns:wUsage?.turns||0,exempt:wallet.exempt,member:wallet.active,window:weeklyBatch.window});
-      return {...u,assistantId:a?.id||null,assistantName:a?.name||null,
+      const harness=a?harnessKindFor(runtime,this.store,a.id):resolveUserHarness(this.store,u.id);
+      const harnessOverride=userHarnessOverride(this.store,u.id);
+      return {...u,assistantId:a?.id||null,assistantName:a?.name||null,harness,harnessOverride,defaultHarness:defaultHarnessKind(),
         messageCount:stats.get(a?.id)?.messageCount||0,lastUsedAt,active24h,credits,wallet,weeklyQuota,
         running:Boolean(runtime?.active),wechat:{phase,connected,linked}};
     });
@@ -559,7 +587,7 @@ export class Engine extends EventEmitter {
         const prompt=[migratedHistory,rolloverHandoff?.text||'',topicIndexText,scheduleBridgeText,selected.map(j=>j.prompt).join('\n\n[后续输入]\n'),prepared.text,prepared.notices.length?'附件预览说明（预览不等于完整内容，有原文件路径时可直接读取；不要编造未读取内容）：\n'+prepared.notices.join('\n'):''].filter(Boolean).join('\n\n');
         run.submitted=true;
         const channelSnap=r.channel.snapshot();
-        const runtimeSignals={scheduled:isScheduled,turnTimeoutMs:RUNTIME_LIMITS.turnTimeout,stallTimeoutMs:RUNTIME_LIMITS.stallTimeout,replyBudget:channelSnap?.replyBudget?{remaining:channelSnap.replyBudget.remaining,limit:channelSnap.replyBudget.limit}:null,model:desiredModel,effort:desiredEffort,usageSummary:assistantCreditPreview(this.store.db,id),weeklyQuota:owner?this.weeklyQuotaForUser(owner):null};
+        const runtimeSignals={scheduled:isScheduled,turnTimeoutMs:RUNTIME_LIMITS.turnTimeout,stallTimeoutMs:RUNTIME_LIMITS.stallTimeout,replyBudget:channelSnap?.replyBudget?{remaining:channelSnap.replyBudget.remaining,limit:channelSnap.replyBudget.limit}:null,model:desiredModel,effort:targetHarness==='agy'?null:desiredEffort,usageSummary:assistantCreditPreview(this.store.db,id),weeklyQuota:owner?this.weeklyQuotaForUser(owner):null};
         const task=r.harness.run({text:prompt,images:prepared.images,runtimeSignals,threadId:isolatedSchedule?(preparedThread?.threadId||null):null,ephemeral:isolatedSchedule,onHistory:request=>this.historyFromTool(id,run,request),onOrganize:request=>this.organizeFromTool(id,run,request),onSchedule:request=>this.scheduleFromTool(id,run,request),onSend:request=>this.sendFromTool(id,run,sendBinding,request),onEvent:event=>{
           if(r.active!==run)return;
           if(event.type==='started'){if(run.interrupted||!this.connected(id))void r.harness.interrupt().catch(()=>{});return;}

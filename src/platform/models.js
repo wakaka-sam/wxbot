@@ -100,9 +100,43 @@ export function clearModelCache() {
   inFlight.clear();
 }
 
-export function harnessKindFor(runtime) {
+export const SUPPORTED_HARNESSES = Object.freeze(['codex', 'agy']);
+
+export function defaultHarnessKind(raw = process.env.PLATFORM_HARNESS) {
+  return String(raw || '').trim().toLowerCase() === 'agy' ? 'agy' : 'codex';
+}
+
+export function userHarnessOverride(store, userId) {
+  if (!store?.get || !userId) return null;
+  const val = String(store.get(`user-harness:${userId}`) || '').trim().toLowerCase();
+  return SUPPORTED_HARNESSES.includes(val) ? val : null;
+}
+
+export function resolveUserHarness(store, userId, rawDefault = process.env.PLATFORM_HARNESS) {
+  return userHarnessOverride(store, userId) || defaultHarnessKind(rawDefault);
+}
+
+export function setUserHarnessOverride(store, userId, target, rawDefault = process.env.PLATFORM_HARNESS) {
+  const def = defaultHarnessKind(rawDefault);
+  const raw = target == null ? '' : String(target).trim().toLowerCase();
+  if (!raw || ['default', 'reset', '默认'].includes(raw)) {
+    store.delete(`user-harness:${userId}`);
+    return { harness: def, override: null, defaultHarness: def };
+  }
+  if (!SUPPORTED_HARNESSES.includes(raw)) {
+    throw new AppError(400, `不支持的执行器「${shortQuery(raw)}」，可选：codex、agy 或 default`);
+  }
+  store.set(`user-harness:${userId}`, raw);
+  return { harness: raw, override: raw, defaultHarness: def };
+}
+
+export function harnessKindFor(runtime, store = null, assistantId = null) {
   if (runtime?.harness?.kind) return runtime.harness.kind;
-  return process.env.PLATFORM_HARNESS === 'agy' ? 'agy' : 'codex';
+  if (store && assistantId) {
+    const assistant = store.assistant?.(assistantId);
+    if (assistant?.user_id) return resolveUserHarness(store, assistant.user_id);
+  }
+  return defaultHarnessKind();
 }
 
 export const REASONING_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh']);
@@ -194,8 +228,21 @@ export function defaultModel(kind) {
     : (process.env.PLATFORM_MODEL || 'gpt-6.1-sol');
 }
 
-export function isModelAllowed(modelId, rawConfigured = process.env.PLATFORM_MODELS) {
-  const configured = parseConfiguredModels(rawConfigured);
+export function configuredModelsRawFor(kind, env = process.env) {
+  const k = kind === 'agy' ? 'agy' : 'codex';
+  const specific = k === 'agy' ? env.PLATFORM_AGY_MODELS : env.PLATFORM_CODEX_MODELS;
+  if (specific && String(specific).trim()) return specific;
+  if (defaultHarnessKind(env.PLATFORM_HARNESS) === k && env.PLATFORM_MODELS && String(env.PLATFORM_MODELS).trim()) {
+    return env.PLATFORM_MODELS;
+  }
+  return '';
+}
+
+export function isModelAllowed(modelId, rawConfigured = undefined, kind = null) {
+  const raw = rawConfigured !== undefined
+    ? rawConfigured
+    : (kind ? configuredModelsRawFor(kind) : process.env.PLATFORM_MODELS);
+  const configured = parseConfiguredModels(raw);
   if (!configured.length) return true;
   const needle = String(modelId || '').trim().toLowerCase();
   return Boolean(needle && configured.some(m => m.id.toLowerCase() === needle));
@@ -206,7 +253,8 @@ export function savedAssistantModel(store, id, kind = null, { enforceAccess = tr
   const value = store.get(`assistant-model:${id}`);
   if (typeof value !== 'string' || !value.trim()) return null;
   const trimmed = value.trim();
-  if (!isModelAllowed(trimmed)) return null;
+  const effectiveKind = kind || harnessKindFor(null, store, id);
+  if (!isModelAllowed(trimmed, undefined, effectiveKind)) return null;
   if (kind) {
     const savedKind = store.get(`assistant-model-harness:${id}`) || store.assistant?.(id)?.harness || null;
     if (savedKind && savedKind !== kind) return null;
@@ -215,14 +263,14 @@ export function savedAssistantModel(store, id, kind = null, { enforceAccess = tr
 }
 
 export function assistantModel(store, id, runtime) {
-  const kind = harnessKindFor(runtime);
+  const kind = harnessKindFor(runtime, store, id);
   const saved = savedAssistantModel(store, id, kind);
   if (saved) return saved;
   if (store?.get?.(`assistant-model:${id}`)) {
     return defaultModel(kind);
   }
   const rtModel = runtime?.harness?.model;
-  if (rtModel && isModelAllowed(rtModel)) return rtModel;
+  if (rtModel && isModelAllowed(rtModel, undefined, kind)) return rtModel;
   return defaultModel(kind);
 }
 
@@ -357,7 +405,7 @@ async function fetchCodexModels(runtime) {
 
 export async function listHarnessModels(engine, id, { forceRefresh = false } = {}) {
   const runtime = engine.runtimes.get(id);
-  const kind = harnessKindFor(runtime);
+  const kind = harnessKindFor(runtime, engine.store, id);
   if (typeof engine.listModels === 'function') {
     const list = normalizeModelList(await engine.listModels({ assistantId: id, harnessKind: kind, runtime, forceRefresh }));
     if (list.length) return list;
@@ -368,7 +416,7 @@ export async function listHarnessModels(engine, id, { forceRefresh = false } = {
     if (list.length) return list;
     throw new AppError(503, '当前没有可用模型。');
   }
-  const configured = parseConfiguredModels(process.env.PLATFORM_MODELS);
+  const configured = parseConfiguredModels(configuredModelsRawFor(kind));
   if (configured.length) return configured;
 
   const cached = modelCache.get(kind);
@@ -500,7 +548,7 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
       return submitCommand(engine, id, text, source, key, command, attachments);
     }
     const runtime = engine.runtimes.get(id);
-    const kind = harnessKindFor(runtime);
+    const kind = harnessKindFor(runtime, store, id);
     const def = defaultModel(kind);
     const current = assistantModel(store, id, runtime);
     const isCustom = Boolean(savedAssistantModel(store, id, kind));
@@ -597,7 +645,7 @@ export async function switchAssistantModel(engine, id, query) {
     throw new AppError(403, msg, 'MODEL_SWITCH_FORBIDDEN');
   }
   const runtime = engine.runtimes.get(id);
-  const kind = harnessKindFor(runtime);
+  const kind = harnessKindFor(runtime, engine.store, id);
   const defModel = defaultModel(kind);
   const raw = String(query || '').trim();
   if (!raw) throw new AppError(400, '请选择要切换的模型');

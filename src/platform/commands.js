@@ -8,7 +8,7 @@ import {TASK_TEMPLATES,templateDraft} from './task-templates.js';
 import {normalizeSchedule,nextSchedule} from './schedule-time.js';
 import {organizerCommand} from './organizer-commands.js';
 import {guideCommand} from './guide.js';
-import {assistantModel,assistantEffort,defaultReasoningEffort,formatEffortLabel,canAssistantSwitchModel} from './models.js';
+import {assistantModel,assistantEffort,defaultReasoningEffort,formatEffortLabel,canAssistantSwitchModel,harnessKindFor} from './models.js';
 import {assistantCreditPreview,formatCredits,formatUsageCommandText,modelPricing,resolveMemberWeeklyCreditLimit,resolveWeeklyCreditLimit,summarizeAssistantCredits} from './credits.js';
 import { MAX_MEDIA_SIZE } from '../media.js';
 export {parseCommand};
@@ -211,7 +211,7 @@ function perform(engine,id,command,requestId,now,source){
   engine.store.thread(id,null);
   return {text:`已开启新对话：后续消息将从全新上下文开始，历史记录与工作区记忆文件仍保留。${cancelled?`（已取消 ${cancelled} 条排队消息）`:''}`,stop:runtime?.active||null,afterCommit:()=>{void runtime?.harness?.close?.().catch(()=>{});}};
  }
- if(name==='settings'){const u=engine.store.user(a.user_id),curModel=assistantModel(engine.store,id,runtime),pricing=modelPricing(curModel),curEffort=assistantEffort(engine.store,id,runtime),weeklyQuota=engine.weeklyQuotaForUser(u,now);const weeklyLine=weeklyQuota?.enabled?(weeklyQuota.exempt?'\n每周额度上限：管理员 / 白名单不限额（/quota 查看）':`\n每周额度上限：${formatCredits(weeklyQuota.limit)}（${weeklyQuota.member?'月卡专享，':''}每周一 00:00 北京时间重置，/quota 查看）`):'';return {text:`当前参数（只读）\n模型：${curModel} [${pricing.tierLabel}·${pricing.rateLabel}]${canSwitch?'（/modellist 查看列表，/model 切换）':''}\n思考强度：${formatEffortLabel(curEffort)}${canSwitch?'（/effort 切换）':''}${weeklyLine}\n默认时区：Asia/Shanghai（北京时间）\n自动任务：最多 20 个未结束，间隔最短 1 分钟\n待办与收藏：各最多 1000 条，待办截止时间在未来一年内\n附件：每条最多 10 个，网页总量 ${MAX_MEDIA_SIZE/1024/1024} MB\n智能执行：单轮最多 ${RUNTIME_LIMITS.turnTimeout/60000} 分钟，无活动 ${RUNTIME_LIMITS.stallTimeout/60000} 分钟停止\n工具错误：连续 ${RUNTIME_LIMITS.maxToolFailures} 次失败或任务工具同错 ${RUNTIME_LIMITS.sameScheduleErrors} 次停止\n微信：每次新微信输入后最多 ${connection?.replyBudget?.limit||10} 条回复，网页输入不刷新额度\n轻量提醒到点不调用模型；/status 查看实时状态，/quota 查看每周额度与用量。`};}
+ if(name==='settings'){const u=engine.store.user(a.user_id),curHarness=harnessKindFor(runtime,engine.store,id),curModel=assistantModel(engine.store,id,runtime),pricing=modelPricing(curModel),curEffort=assistantEffort(engine.store,id,runtime),weeklyQuota=engine.weeklyQuotaForUser(u,now);const weeklyLine=weeklyQuota?.enabled?(weeklyQuota.exempt?'\n每周额度上限：管理员 / 白名单不限额（/quota 查看）':`\n每周额度上限：${formatCredits(weeklyQuota.limit)}（${weeklyQuota.member?'月卡专享，':''}每周一 00:00 北京时间重置，/quota 查看）`):'';const effortLine=curHarness==='agy'?'思考强度：由所选模型档位决定':`思考强度：${formatEffortLabel(curEffort)}${canSwitch?'（/effort 切换）':''}`;return {text:`当前参数（只读）\n执行器：${curHarness}\n模型：${curModel} [${pricing.tierLabel}·${pricing.rateLabel}]${canSwitch?'（/modellist 查看列表，/model 切换）':''}\n${effortLine}${weeklyLine}\n默认时区：Asia/Shanghai（北京时间）\n自动任务：最多 20 个未结束，间隔最短 1 分钟\n待办与收藏：各最多 1000 条，待办截止时间在未来一年内\n附件：每条最多 10 个，网页总量 ${MAX_MEDIA_SIZE/1024/1024} MB\n智能执行：单轮最多 ${RUNTIME_LIMITS.turnTimeout/60000} 分钟，无活动 ${RUNTIME_LIMITS.stallTimeout/60000} 分钟停止\n工具错误：连续 ${RUNTIME_LIMITS.maxToolFailures} 次失败或任务工具同错 ${RUNTIME_LIMITS.sameScheduleErrors} 次停止\n微信：每次新微信输入后最多 ${connection?.replyBudget?.limit||10} 条回复，网页输入不刷新额度\n轻量提醒到点不调用模型；/status 查看实时状态，/quota 查看每周额度与用量。`};}
  if(name==='status'){
   const u=engine.store.user(a.user_id);
   const userLabel=u?.role==='guest'?'游客（尚未绑定账号）':(u?.username||'未知');

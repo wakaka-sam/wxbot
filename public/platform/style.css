@@ -291,6 +291,8 @@ dialog{width:min(440px,calc(100vw - 32px));max-height:90dvh;overflow:auto;border
 .ops-recipient-name{padding:0;text-align:left;font-weight:600;font-size:12.5px}
 .ops-recipient-reason{font-size:11.5px;color:#8a6219;overflow-wrap:anywhere}
 .admin-send-notice{margin-left:auto;padding:4px 10px;font-size:12px}
+.admin-harness-picker{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#55524a}
+.admin-harness-select{padding:2px 8px;font-size:12px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink)}
 .ops-lightbox{border:0;border-radius:14px;padding:0;max-width:min(92vw,880px);max-height:90vh;background:#1a1d1a;color:#fff;overflow:hidden;box-shadow:0 20px 50px #00000066}
 .ops-lightbox::backdrop{background:#000000a6}
 .ops-lightbox-inner{display:grid;grid-template-rows:auto minmax(0,1fr);max-height:90vh}

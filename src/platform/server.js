@@ -564,8 +564,17 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
      setUserModelSwitchAccess(store,targetUser.id,enabled,{expiresAt,reset:Boolean(body.reset)});
      store.audit(user.id,'model-switch-access',`${targetUser.id}:${body.reset?'reset':enabled?('on'+(expiresAt?`@${expiresAt}`:'')):'off'}`);
      const allowedNow=canSwitchModel(store,targetUser);
-     for(const a of store.assistants(targetUser.id)){const rt=engine.runtimes.get(a.id);if(!allowedNow&&rt?.harness){rt.harness.setModel?.(defaultModel(harnessKindFor(rt)));rt.harness.setReasoningEffort?.(defaultReasoningEffort());}engine.publish(a.id,'assistant',engine.snapshot(a.id));}
+     for(const a of store.assistants(targetUser.id)){const rt=engine.runtimes.get(a.id);if(!allowedNow&&rt?.harness){rt.harness.setModel?.(defaultModel(harnessKindFor(rt,store,a.id)));rt.harness.setReasoningEffort?.(defaultReasoningEffort());}engine.publish(a.id,'assistant',engine.snapshot(a.id));}
      return send(200,{ok:true,userId:targetUser.id,canSwitchModel:allowedNow});
+    }
+    const harnessMatch=path.match(/^\/api\/admin\/users\/([a-f0-9-]+)\/harness$/);
+    if(harnessMatch){
+     if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
+     const targetUser=store.user(harnessMatch[1]);if(!targetUser)throw new AppError(404,'用户不存在');
+     const target=body.reset?'default':body.harness;
+     const result=await engine.switchUserHarness(targetUser.id,target);
+     store.audit(user.id,'user-harness',`${targetUser.id}:${result.override||'default'}`);
+     return send(200,{ok:true,...result,assistants:engine.list(targetUser.id)});
     }
     if(path==='/api/admin/payments/overview'){
      if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
@@ -742,7 +751,7 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
       const runtime=engine.runtimes.get(id);
       const current=assistantModel(store,id,runtime);
       const models=(await listHarnessModels(engine,id,{forceRefresh:url.searchParams.get('refresh')==='1'})).map(m=>({...m,...modelPricing(m.id)}));
-      return send(200,{current,currentPricing:modelPricing(current),defaultModel:defaultModel(harnessKindFor(runtime)),models});
+      return send(200,{current,currentPricing:modelPricing(current),defaultModel:defaultModel(harnessKindFor(runtime,store,id)),models});
     }
     if(action.startsWith('attachments/')){
       const mediaId=action.slice('attachments/'.length);
