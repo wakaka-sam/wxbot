@@ -284,7 +284,7 @@ export class Engine extends EventEmitter {
       if(source==='web')throw new AppError(402,'当前月卡未开通或已到期，请先开通或兑换月卡后继续使用。','MEMBERSHIP_REQUIRED',{planExpiresAt:billingAccess.planExpiresAt,billingUrl:'/billing'});
       const link=this.payments.billingUrl(id)||'网页端「月卡与充值」入口';
       const notice=this.publicUrl
-        ?`当前月卡未开通或已到期，已暂停继续回复。\n¥6 / 月，购买月卡兑换码后直接发送 /redeem 兑换码 即可秒续期 30 天，或点开下方链接充值兑换（30 分钟内有效）：\n${link}\n发送 /pay 查看全部开通方式。`
+        ?`当前月卡未开通或已到期，已暂停继续回复。\n¥60 / 月，购买月卡兑换码后直接发送 /redeem 兑换码 即可秒续期 30 天，或点开下方链接充值兑换（30 分钟内有效）：\n${link}\n发送 /pay 查看全部开通方式。`
         :`当前月卡未开通或已到期，已暂停继续回复。\n请在${link}开通月卡，或直接发送 /redeem 兑换码 立即续期 30 天（发送 /pay 查看开通方式）。`;
       const sk=`${source}:${key}`;
       const blocked=this.store.tx(()=>{

@@ -160,7 +160,7 @@ test('AlipayClient: RSA2 加签验签、多端下单路由与查单/关单/回�
   assert.throws(() => client.verifyNotification(validBody.replace('total_amount=6.00', 'total_amount=0.01')), /签名校验失败/);
 });
 
-test('端到端：¥6 月卡制开启拦截、支付宝回调顺延续费、主动查单防误关单与定时任务拦截', async () => {
+test('端到端：¥60 月卡制开启拦截、支付宝回调顺延续费、主动查单防误关单与定时任务拦截', async () => {
   const { appKeys, alipayKeys } = makeRsaKeys();
   const orderUpstreamStatus = new Map();
 
@@ -263,7 +263,7 @@ test('端到端：¥6 月卡制开启拦截、支付宝回调顺延续费、主�
     const payCmd = await alice.request(`/api/assistants/${aid}/messages`, { text: '/pay' });
     assert.equal(payCmd.status, 202);
     assert.match(payCmd.data.reply.text, /月卡会员与续费/);
-    assert.match(payCmd.data.reply.text, /¥6\.00（30 天）/);
+    assert.match(payCmd.data.reply.text, /¥60\.00（30 天）/);
 
     // Scheduled agent task blocked when expired, while lightweight reminder still runs
     const pastAt = new Date(Date.now() + 60_000).toISOString();
@@ -284,12 +284,12 @@ test('端到端：¥6 月卡制开启拦截、支付宝回调顺延续费、主�
     const tokenMatch = customFake.sent.find(item => item.text.includes('/billing?billing_token=')).text.match(/billing_token=([A-Za-z0-9_-]+)/);
     const billingToken = tokenMatch[1];
 
-    // Create ¥6 monthly pass order via scoped token
+    // Create ¥60 monthly pass order via scoped token
     const anon = f.client();
     const orderRes = await anon.request('/api/payments/token-orders', { token: billingToken, planId: 'month_1', isMobile: false });
     assert.equal(orderRes.status, 201);
     const order = orderRes.data.order;
-    assert.equal(order.amountFen, 600);
+    assert.equal(order.amountFen, 6000);
     assert.equal(order.durationDays, 30);
 
     // Valid Alipay notify -> activates 30 days + notifies WeChat; replay is idempotent
@@ -298,7 +298,7 @@ test('端到端：¥6 月卡制开启拦截、支付宝回调顺延续费、主�
       out_trade_no: order.id,
       trade_no: '202612242200149999',
       trade_status: 'TRADE_SUCCESS',
-      total_amount: '6.00',
+      total_amount: '60.00',
     }, alipayKeys.privateKey);
     const ok1 = await fetch(`${f.base}/api/payments/alipay/notify`, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: validNotify });
     assert.equal(ok1.status, 200);
@@ -319,7 +319,7 @@ test('端到端：¥6 月卡制开启拦截、支付宝回调顺延续费、主�
 
     // Renew another 30 days via cancel-guard (paid upstream) -> stacks cleanly to 60 days!
     const order2 = (await alice.request('/api/payments/orders', { planId: 'month_1', isMobile: false })).data.order;
-    orderUpstreamStatus.set(order2.id, { status: 'TRADE_SUCCESS', amount: '6.00' });
+    orderUpstreamStatus.set(order2.id, { status: 'TRADE_SUCCESS', amount: '60.00' });
     const cancelGuard = await alice.request(`/api/payments/orders/${order2.id}/cancel`, {});
     assert.equal(cancelGuard.data.paidInsteadOfCancelled, true);
     assert.equal(cancelGuard.data.wallet.remainingDays, 60);
@@ -359,8 +359,8 @@ test('闲鱼月卡兑换码全流程：批量生码导出、微信/免登链接�
     await admin.request('/api/admin/payments/xianyu', {
       enabled: true,
       storeUrl: 'https://m.tb.cn/h.xianyu-month',
-      copyText: '【闲鱼】¥6 月卡口令 #MONTH6#',
-      hint: '闲鱼拍下 ¥6 月卡，自动发货收到兑换码发 /redeem 即可。',
+      copyText: '【闲鱼】¥60 月卡口令 #MONTH60#',
+      hint: '闲鱼拍下 ¥60 月卡，自动发货收到兑换码发 /redeem 即可。',
     });
     await admin.request('/api/admin/payments/config', { billingMode: 'enforced', freeTrialDays: 0 });
     assert.equal((await bob.request('/api/payments/summary')).data.wallet.blocked, true);
@@ -370,7 +370,7 @@ test('闲鱼月卡兑换码全流程：批量生码导出、微信/免登链接�
       planId: 'month_1',
       count: 3,
       channel: 'xianyu',
-      note: '闲鱼¥6月卡首批',
+      note: '闲鱼¥60月卡首批',
     });
     assert.equal(batch.status, 201);
     assert.equal(batch.data.durationDays, 30);

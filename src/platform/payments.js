@@ -14,12 +14,12 @@ export const DEFAULT_RECHARGE_PLANS = Object.freeze([
   {
     id: 'month_1',
     name: '月卡（30 天）',
-    priceFen: 600,
-    priceYuan: '6.00',
+    priceFen: 6000,
+    priceYuan: '60.00',
     durationDays: 30,
     credits: 30,
     badge: '推荐',
-    note: '¥6 / 月，闲鱼可购码兑换；月卡周额度为普通用户的 10 倍（200,000 点/周），多张可顺延叠加（暂不支持季卡和年卡）',
+    note: '¥60 / 月，闲鱼可购码兑换；月卡周额度为普通用户的 10 倍（200,000 点/周），多张可顺延叠加（暂不支持季卡和年卡）',
   },
 ]);
 
@@ -533,7 +533,7 @@ export class Payments {
       enabled: merged.enabled || hasAnyGuide,
       storeUrl: merged.storeUrl,
       copyText: merged.copyText.slice(0, 400),
-      hint: merged.hint.slice(0, 500) || '在闲鱼拍下 ¥6 月卡（周额度为普通用户的 10 倍，暂不支持季卡和年卡），自动发货收到兑换码后，粘贴到上方兑换或在微信发送 /redeem 兑换码即可立即生效。',
+      hint: merged.hint.slice(0, 500) || '在闲鱼拍下 ¥60 月卡（周额度为普通用户的 10 倍，暂不支持季卡和年卡），自动发货收到兑换码后，粘贴到上方兑换或在微信发送 /redeem 兑换码即可立即生效。',
       planLinks: cleanPlanLinks,
     };
   }
