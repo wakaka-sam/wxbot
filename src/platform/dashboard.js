@@ -327,7 +327,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
   const activeHarness = process.env.PLATFORM_HARNESS === 'agy' ? 'agy' : 'codex';
   const activeModel = activeHarness === 'agy'
     ? (process.env.PLATFORM_AGY_MODEL || 'gemini-4-neon-high')
-    : (process.env.PLATFORM_MODEL || 'gpt-6.1-sol');
+    : (process.env.PLATFORM_MODEL || 'gpt-6-luna');
 
   // 7. Features usage
   const schedulesByStatus = countMap(db.prepare('SELECT status k, COUNT(*) n FROM schedules GROUP BY status').all());

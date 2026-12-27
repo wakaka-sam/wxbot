@@ -225,7 +225,7 @@ function applyRuntimeEffort(runtime, effort) {
 export function defaultModel(kind) {
   return kind === 'agy'
     ? (process.env.PLATFORM_AGY_MODEL || 'gemini-4-neon-high')
-    : (process.env.PLATFORM_MODEL || 'gpt-6.1-sol');
+    : (process.env.PLATFORM_MODEL || 'gpt-6-luna');
 }
 
 export function configuredModelsRawFor(kind, env = process.env) {

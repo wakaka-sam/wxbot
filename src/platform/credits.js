@@ -9,7 +9,7 @@ export const BASE_INPUT_USD_PER_M = 0.10; // gpt-6-luna = 1x baseline
 
 export const DEFAULT_CREDITS_SINCE = '2026-12-17'; // Asia/Shanghai 00:00:00
 export const DEFAULT_CREDITS_HARNESS = 'codex';
-export const DEFAULT_WEEKLY_CREDIT_LIMIT = 20000;
+export const DEFAULT_WEEKLY_CREDIT_LIMIT = 1000;
 export const DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT = 200000;
 
 export const TIER_LABELS = Object.freeze({
@@ -56,8 +56,8 @@ export const TIER_SUMMARY = Object.freeze([
 ]);
 
 export const SUGGESTED_PLANS = Object.freeze([
-  { id: 'free', name: '普通用户', monthlyPriceCny: 0, weeklyCredits: DEFAULT_WEEKLY_CREDIT_LIMIT, note: '默认享 20,000 点/周额度，每周一 00:00 自动重置' },
-  { id: 'month_1', name: '月卡会员（30 天）', monthlyPriceCny: 60, weeklyCredits: DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT, note: '闲鱼可购买月卡，周额度为普通用户的 10 倍（200,000 点/周）；暂不支持季卡和年卡' },
+  { id: 'free', name: '普通用户', monthlyPriceCny: 0, weeklyCredits: DEFAULT_WEEKLY_CREDIT_LIMIT, note: '默认享 1,000 点/周额度，每周一 00:00 自动重置' },
+  { id: 'month_1', name: '月卡会员（30 天）', monthlyPriceCny: 60, weeklyCredits: DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT, note: '闲鱼可购买月卡，周额度 200,000 点/周（普通用户的 200 倍）；暂不支持季卡和年卡' },
 ]);
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;

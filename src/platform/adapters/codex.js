@@ -84,7 +84,7 @@ export class CodexHarness {
   constructor({
     dir,
     userId,
-    model = process.env.PLATFORM_MODEL || 'gpt-6.1-sol',
+    model = process.env.PLATFORM_MODEL || 'gpt-6-luna',
     command = process.env.PLATFORM_CODEX_BIN || '/usr/bin/codex',
     authFile = process.env.PLATFORM_CODEX_AUTH || '/root/.codex/auth.json',
     authSource = process.env.PLATFORM_CODEX_AUTH_SOURCE,

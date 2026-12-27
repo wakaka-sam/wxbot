@@ -150,8 +150,8 @@ export function createBillingManager({ api, toast, onPaid }) {
       if (w.alipaySandbox) parts.push('支付宝沙箱环境');
       if (w.active && w.planExpiresLabel) parts.push(`到期时间：${w.planExpiresLabel}`);
       else if (w.expired && w.planExpiresLabel) parts.push(`已于 ${w.planExpiresLabel} 到期`);
-      else if (w.blocked) parts.push('¥60 / 月，月卡周额度为普通用户的 10 倍，输入兑换码后立即开通 30 天');
-      else parts.push('¥60 / 月，闲鱼可购码兑换，月卡周额度为普通用户的 10 倍（暂不支持季卡和年卡）');
+      else if (w.blocked) parts.push('¥60 / 月，月卡周额度 200,000 点/周（普通用户的 200 倍），输入兑换码后立即开通 30 天');
+      else parts.push('¥60 / 月，闲鱼可购码兑换，月卡周额度 200,000 点/周（普通用户的 200 倍，暂不支持季卡和年卡）');
       accountHint.textContent = parts.join(' · ');
     }
     const isGuest = overview?.role === 'guest';
@@ -176,7 +176,7 @@ export function createBillingManager({ api, toast, onPaid }) {
 
     const hint = document.createElement('p');
     hint.className = 'muted';
-    hint.textContent = xy.hint || '在闲鱼拍下 ¥60 月卡（周额度为普通用户的 10 倍，暂不支持季卡和年卡），收到兑换码后粘贴到上方兑换或在微信发送 /redeem 兑换码即可生效。';
+    hint.textContent = xy.hint || '在闲鱼拍下 ¥60 月卡（周额度 200,000 点/周，普通用户的 200 倍，暂不支持季卡和年卡），收到兑换码后粘贴到上方兑换或在微信发送 /redeem 兑换码即可生效。';
 
     const actions = document.createElement('div');
     actions.className = 'billing-xianyu-actions';
@@ -444,7 +444,7 @@ export function createBillingManager({ api, toast, onPaid }) {
     if (modeSummary) {
       modeSummary.textContent = enforced
         ? '月卡强拦截已开启（非月卡用户不可对话）'
-        : '免费用户 20,000 点/周 · 月卡会员 200,000 点/周';
+        : '免费用户 1,000 点/周 · 月卡会员 200,000 点/周';
     }
     if (modeBetaBtn) modeBetaBtn.hidden = !enforced;
 

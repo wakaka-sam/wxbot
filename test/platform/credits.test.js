@@ -165,15 +165,15 @@ test('/usage、/status、GET /usage 与管理员看板仅统计 2026-12-17 起 C
     assert.equal(aliceDir.credits.total, 447);
     assert.equal(aliceDir.credits.costUsd, 0.45);
     assert.equal(aliceDir.weeklyQuota.used, 447);
-    assert.equal(aliceDir.weeklyQuota.limit, 20000);
+    assert.equal(aliceDir.weeklyQuota.limit, 1000);
     assert.equal(aliceDir.weeklyQuota.member, false);
   } finally {
     await f.close();
   }
 });
 
-test('每周额度上限（默认 20,000 点）：/quota 查询、跨周边界、双端拦截、智能任务暂停与管理员豁免', async () => {
-  assert.equal(DEFAULT_WEEKLY_CREDIT_LIMIT, 20000);
+test('每周额度上限（默认 1,000 点）：/quota 查询、跨周边界、双端拦截、智能任务暂停与管理员豁免', async () => {
+  assert.equal(DEFAULT_WEEKLY_CREDIT_LIMIT, 1000);
   // Check Monday 00:00 CST boundary including cross-month week (2027-01-01 Friday -> week starts Monday 2026-12-28)
   const crossMonth = shanghaiBoundaries(Date.parse('2027-01-01T10:00:00+08:00'));
   assert.equal(crossMonth.weekStart, '2026-12-27T16:00:00.000Z');
@@ -209,15 +209,15 @@ test('每周额度上限（默认 20,000 点）：/quota 查询、跨周边界�
       inputTokens: 1_000_000, cachedReadTokens: 0, outputTokens: 425_000, totalTokens: 1_425_000, createdAt: lastWeekIso,
     });
 
-    // Under weekly cap: /quota shows 0 / 20,000, chat still allowed
+    // Under weekly cap: /quota shows 0 / 1,000, chat still allowed
     const beforeQuota = await post(alice, aid, '/quota');
     assert.equal(beforeQuota.status, 202);
-    assert.match(beforeQuota.data.reply.text, /每周额度：已用 0 点 \/ 20,000 点（剩余 20,000 点 · 0%/);
+    assert.match(beforeQuota.data.reply.text, /每周额度：已用 0 点 \/ 1,000 点（剩余 1,000 点 · 0%/);
     const okChat = await post(alice, aid, '正常对话');
     assert.equal(okChat.status, 202);
     await until(() => f.fake.runs.length === 1 && !rt.draining);
 
-    // Push alice over 20,000 credits THIS week (20,500 credits)
+    // Push alice over 1,000 credits THIS week (20,500 credits)
     // gpt-6.3-astra: 1M input ($8) + 312.5K output ($12.5) = $20.5 -> 20,500 credits
     f.app.store.recordTokenUsage(aid, {
       harness: 'codex', model: 'gpt-6.3-astra',
@@ -226,7 +226,7 @@ test('每周额度上限（默认 20,000 点）：/quota 查询、跨周边界�
 
     // Snapshot & GET /usage report exceeded weeklyQuota
     const snap = (await alice.request(`/api/assistants/${aid}`)).data.assistant;
-    assert.equal(snap.weeklyQuota.limit, 20000);
+    assert.equal(snap.weeklyQuota.limit, 1000);
     assert.equal(snap.weeklyQuota.used, 20500);
     assert.equal(snap.weeklyQuota.remaining, 0);
     assert.equal(snap.weeklyQuota.exceeded, true);
@@ -240,12 +240,12 @@ test('每周额度上限（默认 20,000 点）：/quota 查询、跨周边界�
     const webBlocked = await post(alice, aid, '超限后网页发消息');
     assert.equal(webBlocked.status, 429);
     assert.equal(webBlocked.data.code, 'WEEKLY_QUOTA_EXCEEDED');
-    assert.match(webBlocked.data.error, /20,000 点/);
+    assert.match(webBlocked.data.error, /1,000 点/);
 
     // /quota still works while blocked!
     const quotaWhileBlocked = await post(alice, aid, '/quota');
     assert.equal(quotaWhileBlocked.status, 202);
-    assert.match(quotaWhileBlocked.data.reply.text, /每周额度：已用 20,500 点 \/ 20,000 点（已达上限/);
+    assert.match(quotaWhileBlocked.data.reply.text, /每周额度：已用 20,500 点 \/ 1,000 点（已达上限/);
 
     // WeChat chat blocked with quota notice, model NOT called
     const sentBefore = f.fake.sent.length;
@@ -280,7 +280,7 @@ test('每周额度上限（默认 20,000 点）：/quota 查询、跨周边界�
       process.env.PLATFORM_WEEKLY_QUOTA_SINCE = new Date(nowMs + 60_000).toISOString();
       const resetQuota = await post(alice, aid, '/quota');
       assert.equal(resetQuota.status, 202);
-      assert.match(resetQuota.data.reply.text, /每周额度：已用 0 点 \/ 20,000 点（剩余 20,000 点 · 0%，\d{2}-\d{2} \d{2}:\d{2} 起计，/);
+      assert.match(resetQuota.data.reply.text, /每周额度：已用 0 点 \/ 1,000 点（剩余 1,000 点 · 0%，\d{2}-\d{2} \d{2}:\d{2} 起计，/);
       assert.match(resetQuota.data.reply.text, /\| 本周（\d{2}-\d{2} \d{2}:\d{2} 起） \| 0 点 \| 0 轮 \|/);
       const unblockedChat = await post(alice, aid, '清零后恢复对话');
       assert.equal(unblockedChat.status, 202);
@@ -294,7 +294,7 @@ test('每周额度上限（默认 20,000 点）：/quota 查询、跨周边界�
   }
 });
 
-test('月卡会员周额度自动提升至 200,000 点（兑换即生效，到期回落 20,000 点）', async () => {
+test('月卡会员周额度自动提升至 200,000 点（兑换即生效，到期回落 1,000 点）', async () => {
   assert.equal(DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT, 200000);
   const f = await fixture();
   try {
@@ -358,12 +358,12 @@ test('月卡会员周额度自动提升至 200,000 点（兑换即生效，到�
     assert.match(blockedMember.data.error, /200,000 点/);
     assert.doesNotMatch(blockedMember.data.error, /开通月卡可将周额度提升/);
 
-    // If monthly pass expires, weekly quota falls back to 20,000
+    // If monthly pass expires, weekly quota falls back to 1,000
     const bobUser = f.app.store.db.prepare('SELECT id FROM users WHERE username=?').get('bob');
     f.app.store.db.prepare('UPDATE wallets SET plan_expires_at=? WHERE user_id=?').run(Date.now() - 60_000, bobUser.id);
     const expiredSnap = (await bob.request(`/api/assistants/${aid}`)).data.assistant;
     assert.equal(expiredSnap.weeklyQuota.member, false);
-    assert.equal(expiredSnap.weeklyQuota.limit, 20000);
+    assert.equal(expiredSnap.weeklyQuota.limit, 1000);
   } finally {
     await f.close();
   }
