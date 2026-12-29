@@ -1,8 +1,10 @@
 import os from 'node:os';
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { assistantModel } from './models.js';
-import { modelPricing, summarizePlatformCredits } from './credits.js';
+import { calculateCostUsd, modelPricing, summarizePlatformCredits } from './credits.js';
 import { RUNTIME_LIMITS } from './runtime-limits.js';
+import { resolveAgyAuthFile } from './adapters/agy-auth.js';
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
 
@@ -55,6 +57,112 @@ function sanitizeError(text) {
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [已脱敏]')
     .replace(/(?:sk-|ya29\.|eyJ)[A-Za-z0-9._-]{12,}/g, '[已脱敏]')
     .slice(0, 180);
+}
+
+function readJsonSafe(filePath) {
+  if (!filePath || !existsSync(filePath)) return null;
+  try {
+    return JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function maskEmailPrefix(email) {
+  if (!email || typeof email !== 'string') return '';
+  const at = email.indexOf('@');
+  if (at <= 0) return email.slice(0, 24);
+  const local = email.slice(0, at);
+  const domain = email.slice(at + 1).split('.')[0] || '';
+  return domain ? `${local} (${domain})` : local;
+}
+
+function readInfraTelemetry({ agyActiveUsers = 0 } = {}) {
+  const sub2apiRaw = readJsonSafe(process.env.SUB2API_STATUS_FILE || '/var/tmp/sub2api-quota-alert.status.json');
+  const sub2api = sub2apiRaw && Array.isArray(sub2apiRaw.accounts) ? sub2apiRaw : null;
+
+  const housekeepingRaw = readJsonSafe(process.env.WXBOT_HOUSEKEEPING_REPORT || '/var/lib/wxbot-housekeeping/last-report.json');
+  const disk = housekeepingRaw?.root_disk ? {
+    checkedAt: housekeepingRaw.checked_at || null,
+    rootDisk: housekeepingRaw.root_disk,
+    assistantsTotalGb: housekeepingRaw.assistants_total_gb ?? null,
+    freedMb: housekeepingRaw.freed_mb ?? 0,
+    heavyAssistants: Array.isArray(housekeepingRaw.heavy_assistants) ? housekeepingRaw.heavy_assistants.slice(0, 5) : [],
+  } : null;
+
+  let backup = null;
+  const backupRoot = process.env.WXBOT_BACKUP_DAILY_DIR || '/root/.local/share/wxbot-backups/daily';
+  if (existsSync(backupRoot)) {
+    try {
+      const dirs = readdirSync(backupRoot).filter(d => !d.endsWith('.tmp')).sort();
+      if (dirs.length) {
+        const latestName = dirs[dirs.length - 1];
+        const manifest = readJsonSafe(join(backupRoot, latestName, 'manifest.json'));
+        backup = {
+          keptCount: dirs.length,
+          latestDir: latestName,
+          createdAt: manifest?.created_at || null,
+          databases: Array.isArray(manifest?.databases)
+            ? manifest.databases.map(db => ({
+              file: db.file,
+              rawMb: Math.round((Number(db.raw_bytes) || 0) / 1048576 * 10) / 10,
+              gzMb: Math.round((Number(db.gz_bytes) || 0) / 1048576 * 10) / 10,
+              quickCheck: db.quick_check || 'unknown',
+            }))
+            : [],
+        };
+      }
+    } catch {}
+  }
+
+  let agy = {
+    configured: false,
+    mode: 'none',
+    accountLabel: '',
+    defaultModel: process.env.PLATFORM_AGY_MODEL || 'gemini-helium-high',
+    activeUsers: agyActiveUsers,
+  };
+  try {
+    const resolved = resolveAgyAuthFile(process.env.PLATFORM_AGY_AUTH);
+    if (resolved?.path && existsSync(resolved.path)) {
+      const parsed = readJsonSafe(resolved.path);
+      if (parsed?.token) {
+        agy = {
+          configured: true,
+          mode: resolved.filename.includes('unified') ? 'unified' : 'legacy',
+          accountLabel: maskEmailPrefix(parsed.id_token_email || ''),
+          defaultModel: process.env.PLATFORM_AGY_MODEL || 'gemini-helium-high',
+          activeUsers: agyActiveUsers,
+        };
+      }
+    }
+  } catch {}
+
+  let xianyu = null;
+  const manifestRaw = readJsonSafe(process.env.XIANYU_SKUS_MANIFEST || '/opt/ydisks-xianyu-helper/data/clawbot-skus.json');
+  const guardState = readJsonSafe(process.env.XIANYU_GUARD_STATE || '/var/lib/xianyu-restock-guard/state.json');
+  if (manifestRaw && Array.isArray(manifestRaw.items) && manifestRaw.items.length) {
+    const skuStates = guardState?.skus || {};
+    xianyu = {
+      items: manifestRaw.items.map(it => {
+        const st = skuStates[it.key] || {};
+        return {
+          key: it.key,
+          name: it.name,
+          planId: it.plan_id,
+          itemId: it.item_id,
+          url: it.url,
+          qty: st.last_qty ?? null,
+          cardStock: st.card_stock ?? null,
+          restockCount: st.restock_count ?? 0,
+          lastCheckAt: st.last_check_ts ? new Date(st.last_check_ts * 1000).toISOString() : null,
+          lastError: st.last_error || null,
+        };
+      }),
+    };
+  }
+
+  return { sub2api, disk, backup, agy, xianyu };
 }
 
 export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
@@ -129,6 +237,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
       inputTokens: 0,
       outputTokens: 0,
       cachedReadTokens: 0,
+      costUsd: 0,
       visitors: 0,
       pageViews: 0,
       _activeSet: new Set(),
@@ -154,7 +263,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     }
   }
   const recentTokens = db.prepare(
-    'SELECT input_tokens, output_tokens, cached_read_tokens, total_tokens, created_at FROM token_usage WHERE created_at>=?'
+    'SELECT model, input_tokens, output_tokens, cached_read_tokens, cached_write_tokens, total_tokens, created_at FROM token_usage WHERE created_at>=?'
   ).all(day14Start);
   for (const row of recentTokens) {
     const ms = Date.parse(row.created_at);
@@ -165,6 +274,13 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     bucket.inputTokens += Number(row.input_tokens) || 0;
     bucket.outputTokens += Number(row.output_tokens) || 0;
     bucket.cachedReadTokens += Number(row.cached_read_tokens) || 0;
+    bucket.costUsd += calculateCostUsd({
+      model: row.model,
+      inputTokens: Number(row.input_tokens) || 0,
+      cachedReadTokens: Number(row.cached_read_tokens) || 0,
+      cachedWriteTokens: Number(row.cached_write_tokens) || 0,
+      outputTokens: Number(row.output_tokens) || 0,
+    });
   }
   const day14Key = shanghaiDayKey(now - 13 * 86400000);
   for (const row of db.prepare('SELECT day, COUNT(*) uv, COALESCE(SUM(views),0) pv FROM web_visits WHERE day>=? GROUP BY day').all(day14Key)) {
@@ -176,6 +292,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
   }
   const daily = [...dailyMap.values()].map(({ _activeSet, ...rest }) => ({
     ...rest,
+    costUsd: Math.round((rest.costUsd || 0) * 100) / 100,
     activeUsers: _activeSet.size,
   }));
 
@@ -354,6 +471,8 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
         assistantId: u.assistantId,
         harness: u.harnessOverride ? u.harness : (harnessByAssistant.get(u.assistantId) || u.harness || 'codex'),
         model: u.assistantId ? assistantModel(engine.store, u.assistantId, engine.runtimes.get(u.assistantId)) : activeModel,
+        tier: u.wallet?.tier || 'free',
+        tierLabel: u.wallet?.tierLabel || '免费版 Free',
         wechat: u.wechat,
         running: u.running,
         messageCount: u.messageCount,
@@ -363,6 +482,9 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
         creditsToday: cu?.todayCredits || 0,
         credits7d: cu?.last7dCredits || 0,
         creditsTotal: cu?.totalCredits || 0,
+        costTodayUsd: Math.round((cu?.todayCostUsd || 0) * 100) / 100,
+        cost7dUsd: Math.round((cu?.last7dCostUsd || 0) * 100) / 100,
+        costTotalUsd: Math.round((cu?.totalCostUsd || 0) * 100) / 100,
         lastUsedAt: u.lastUsedAt,
         active24h: Boolean(u.active24h),
       };
@@ -504,21 +626,148 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
   const recentFeedbacks = engine.store.listFeedbacks({ limit: 20 });
   const feedbacksTotal = engine.store.feedbackCount();
 
-  // 9c. Commercialization, Liability, Referrals & Actionable Ops Cohorts
+  // 9c. Commercialization, Revenue/SKU Breakdown, Liability, Referrals, Retention Emails & Actionable Cohorts
   const liability = engine.payments?.liabilitySummary ? engine.payments.liabilitySummary(now) : {
     activeMembers: 0, activeProMembers: 0, activeMaxMembers: 0, topupHolders: 0, unspentTopupUsd: 0, totalTopupUsd: 0, totalTopupSpentUsd: 0,
   };
   const redeemSummary = engine.payments?.adminListRedeemCodes ? engine.payments.adminListRedeemCodes({ limit: 1 }).stats : { active: 0, used: 0, byPlan: [] };
   const referralSummary = engine.referrals?.adminSummary ? engine.referrals.adminSummary() : { totalInvited: 0, rewardedCount: 0, pendingCount: 0, totalRewardUsd: 0, totalTrialDays: 0 };
+
+  // SKU breakdown & estimated revenue from redeem codes + direct paid orders
+  const SKU_META = {
+    pro_month: { name: '标准月卡 Pro（¥29）', priceCny: 29 },
+    max_month: { name: '旗舰月卡 Max（¥60）', priceCny: 60 },
+    pack_15: { name: '永久加油包 $15（¥15）', priceCny: 15 },
+    month_1: { name: '老月卡批次（已升级 Max）', priceCny: 60 },
+  };
+  const skuBreakdown = [];
+  let redeemedRevenueCny = 0;
+  try {
+    const skuRows = db.prepare(`
+      SELECT plan_id,
+        COUNT(*) AS totalCount,
+        SUM(CASE WHEN status='ACTIVE' THEN 1 ELSE 0 END) AS activeCount,
+        SUM(CASE WHEN status='USED' THEN 1 ELSE 0 END) AS usedCount
+      FROM redeem_codes
+      GROUP BY plan_id
+      ORDER BY CASE plan_id WHEN 'pro_month' THEN 1 WHEN 'max_month' THEN 2 WHEN 'pack_15' THEN 3 ELSE 4 END
+    `).all();
+    for (const r of skuRows) {
+      const meta = SKU_META[r.plan_id] || { name: r.plan_id, priceCny: 0 };
+      const usedCount = Number(r.usedCount) || 0;
+      const usedCny = usedCount * meta.priceCny;
+      redeemedRevenueCny += usedCny;
+      skuBreakdown.push({
+        planId: r.plan_id,
+        planName: meta.name,
+        unitPriceCny: meta.priceCny,
+        totalCount: Number(r.totalCount) || 0,
+        activeCount: Number(r.activeCount) || 0,
+        usedCount,
+        redeemedCny: Math.round(usedCny * 100) / 100,
+      });
+    }
+  } catch {}
+
+  let directPaidCny = 0;
+  let directPaidOrders = 0;
+  try {
+    const po = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(amount_fen), 0) AS fen FROM payment_orders WHERE status IN ('PAID','COMPLETED')").get();
+    directPaidOrders = Number(po?.n) || 0;
+    directPaidCny = Math.round((Number(po?.fen) || 0)) / 100;
+  } catch {}
+
+  const estimatedMrrCny = (liability.activeProMembers || 0) * 29 + (liability.activeMaxMembers || 0) * 60;
+  const estUpstreamCost7dCny = Math.round((tokens7d.costUsd || 0) * 0.5 * 100) / 100;
+  const estUpstreamCost30dCny = Math.round((tokens30d.costUsd || 0) * 0.5 * 100) / 100;
+  const revenue = {
+    estimatedMrrCny,
+    redeemedRevenueCny: Math.round(redeemedRevenueCny * 100) / 100,
+    directPaidCny,
+    directPaidOrders,
+    totalEstimatedRevenueCny: Math.round((redeemedRevenueCny + directPaidCny) * 100) / 100,
+    apiBurnTodayUsd: Math.round((tokensToday.costUsd || 0) * 100) / 100,
+    apiBurn7dUsd: Math.round((tokens7d.costUsd || 0) * 100) / 100,
+    apiBurn30dUsd: Math.round((tokens30d.costUsd || 0) * 100) / 100,
+    estUpstreamCost7dCny,
+    estUpstreamCost30dCny,
+  };
+
+  // Retention emails summary
+  const retentionEmails = { totalSent: 0, byKind: {}, lastSentAt: null };
+  try {
+    const erows = db.prepare('SELECT kind, COUNT(*) AS n, MAX(sent_at) AS lastAt FROM email_dispatch_log GROUP BY kind').all();
+    for (const r of erows) {
+      const n = Number(r.n) || 0;
+      retentionEmails.byKind[r.kind] = { count: n, lastSentAt: r.lastAt || null };
+      retentionEmails.totalSent += n;
+      if (r.lastAt && (!retentionEmails.lastSentAt || r.lastAt > retentionEmails.lastSentAt)) {
+        retentionEmails.lastSentAt = r.lastAt;
+      }
+    }
+  } catch {}
+
+  // Recent referrals list
+  let recentReferrals = [];
+  try {
+    const userById = new Map(adminUsers.map(u => [u.id, u.username]));
+    recentReferrals = db.prepare(
+      'SELECT inviter_user_id, invitee_user_id, code, status, reward_topup_micro_usd, invitee_trial_days, created_at, rewarded_at FROM referrals ORDER BY created_at DESC LIMIT 10'
+    ).all().map(r => ({
+      inviter: userById.get(r.inviter_user_id) || r.inviter_user_id?.slice(0, 8) || '未知',
+      invitee: userById.get(r.invitee_user_id) || r.invitee_user_id?.slice(0, 8) || '未知',
+      code: r.code,
+      status: r.status,
+      rewardUsd: Math.round(((Number(r.reward_topup_micro_usd) || 0) / 1e6) * 100) / 100,
+      trialDays: Number(r.invitee_trial_days) || 0,
+      createdAt: r.created_at,
+      rewardedAt: r.rewarded_at || null,
+    }));
+  } catch {}
+
   const cohorts = {
     highIntentFree: [],
     expiringSoon: [],
     inactive7d: [],
+    unboundEmail: [],
   };
+  const userQuotaTable = [];
   for (const u of adminUsers) {
-    if (u.role === 'admin') continue;
     const q = u.quota || u.weeklyQuota;
     const w = u.wallet;
+    const cu = creditStats.byAssistant.get(u.assistantId);
+    const effectiveHarness = u.harnessOverride ? u.harness : (harnessByAssistant.get(u.assistantId) || u.harness || 'codex');
+    const effModel = u.assistantId ? assistantModel(engine.store, u.assistantId, engine.runtimes.get(u.assistantId)) : activeModel;
+    userQuotaTable.push({
+      id: u.id,
+      username: u.username,
+      role: u.role,
+      emailBound: Boolean(u.email),
+      assistantId: u.assistantId || null,
+      harness: effectiveHarness,
+      harnessOverride: u.harnessOverride || null,
+      model: effModel,
+      wechatConnected: Boolean(u.wechat?.connected),
+      wechatLinked: Boolean(u.wechat?.linked),
+      active24h: Boolean(u.active24h),
+      tier: w?.exempt ? 'exempt' : (w?.tier || 'free'),
+      tierLabel: w?.tierLabel || '免费版 Free',
+      memberActive: Boolean(w?.active),
+      remainingDays: Number(w?.remainingDays) || 0,
+      planExpiresLabel: w?.planExpiresLabel || null,
+      expiringSoon: Boolean(w?.expiringSoon),
+      topupUsd: Math.round((Number(w?.topupUsd) || 0) * 100) / 100,
+      quotaPeriod: q?.period || (w?.active ? 'weekly' : 'daily'),
+      quotaUsedUsd: Math.round((Number(q?.usedUsd) || 0) * 1000) / 1000,
+      quotaLimitUsd: Math.round((Number(q?.limitUsd) || 0) * 100) / 100,
+      quotaPercent: Number(q?.percent) || 0,
+      costTodayUsd: Math.round((cu?.todayCostUsd || 0) * 100) / 100,
+      cost7dUsd: Math.round((cu?.last7dCostUsd || 0) * 100) / 100,
+      costTotalUsd: Math.round((cu?.totalCostUsd || 0) * 100) / 100,
+      messages7d: msg7dByAssistant[u.assistantId] || 0,
+      lastUsedAt: u.lastUsedAt || null,
+    });
+    if (u.role === 'admin') continue;
     if (!w?.active && (q?.percent >= 70 || (msg7dByAssistant[u.assistantId] || 0) >= 10)) {
       cohorts.highIntentFree.push({ id: u.id, username: u.username, usedUsd: q?.usedUsd || 0, limitUsd: q?.limitUsd || 1, percent: q?.percent || 0, messages7d: msg7dByAssistant[u.assistantId] || 0 });
     }
@@ -528,19 +777,40 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     if (u.role === 'user' && u.email && u.lastUsedAt && (now - Date.parse(u.lastUsedAt)) >= 7 * 86400000) {
       cohorts.inactive7d.push({ id: u.id, username: u.username, lastUsedAt: u.lastUsedAt, tierLabel: w?.tierLabel || '免费版' });
     }
+    if (u.role === 'user' && !u.email) {
+      cohorts.unboundEmail.push({ id: u.id, username: u.username, active24h: Boolean(u.active24h), messages7d: msg7dByAssistant[u.assistantId] || 0 });
+    }
   }
+  userQuotaTable.sort((a, b) =>
+    Number(b.memberActive) - Number(a.memberActive)
+    || b.topupUsd - a.topupUsd
+    || b.cost7dUsd - a.cost7dUsd
+    || b.messages7d - a.messages7d
+    || (b.lastUsedAt || '').localeCompare(a.lastUsedAt || '')
+  );
+
+  const agyActiveUsers = adminUsers.filter(u => (u.harnessOverride || (u.assistantId && harnessByAssistant.get(u.assistantId))) === 'agy').length;
+  const infra = readInfraTelemetry({ agyActiveUsers });
+
   const commercial = {
     quotaPolicy: engine.payments?.quotaPolicy ? engine.payments.quotaPolicy() : null,
+    revenue,
+    skuBreakdown,
     liability,
     redeemStats: redeemSummary,
     referrals: referralSummary,
+    recentReferrals,
+    retentionEmails,
+    userQuotaTable,
     cohorts: {
       highIntentFreeCount: cohorts.highIntentFree.length,
       expiringSoonCount: cohorts.expiringSoon.length,
       inactive7dCount: cohorts.inactive7d.length,
+      unboundEmailCount: cohorts.unboundEmail.length,
       highIntentFree: cohorts.highIntentFree.slice(0, 10),
       expiringSoon: cohorts.expiringSoon.slice(0, 10),
       inactive7d: cohorts.inactive7d.slice(0, 10),
+      unboundEmail: cohorts.unboundEmail.slice(0, 10),
     },
   };
 
@@ -648,5 +918,6 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     feedbacksTotal,
     recentFeedbacks,
     commercial,
+    infra,
   };
 }

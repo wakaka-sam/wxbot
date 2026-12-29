@@ -1,6 +1,6 @@
 const UUID_RE = /^[a-f0-9-]+$/i;
 const WORKSPACE_DIALOGS = new Set(['schedules', 'todos', 'collections', 'files', 'history', 'notifications', 'webhooks', 'billing', 'pair', 'password', 'account']);
-const DASH_METRICS = new Set(['messages', 'dau', 'uv', 'tokens']);
+const DASH_METRICS = new Set(['cost', 'messages', 'dau', 'uv', 'tokens']);
 const DASH_WINDOWS = new Set(['total', '7d', 'today']);
 const ADMIN_FILTERS = new Set(['all', 'active', 'inactive', 'connected', 'disconnected', 'offline']);
 const ADMIN_SORTS = new Set(['recent', 'created', 'name', 'credits']);

@@ -61,7 +61,12 @@ const openAdminUser=u=>{
  if(user?.role!=='admin')return;
  void navigate({view:'admin',userId:u.id,dialog:null});
 };
-const adminDashboardLazy=lazyModule(async()=>(await import('./dashboard.js')).createAdminDashboard({container:$('#admin-dashboard-panel'),api,onOpenUser:openAdminUser,onStateChange:({metric,tokenWindow})=>{
+const adminDashboardLazy=lazyModule(async()=>(await import('./dashboard.js')).createAdminDashboard({container:$('#admin-dashboard-panel'),api,onOpenUser:openAdminUser,onOpenOps:async(opts={})=>{
+ if(user?.role!=='admin')return;
+ if(opts.userId){await navigate({view:'ops',userId:opts.userId});return;}
+ await navigate({view:'ops',userId:''});
+ await adminOps.preselectSegment(opts.segment||'all',{sendEmail:Boolean(opts.sendEmail),templateKey:opts.templateKey||''});
+},onStateChange:({metric,tokenWindow})=>{
  if(mode==='dashboard')router.sync({view:'dashboard',metric,tokenWindow},{replace:true});
 }}));
 const adminDashboard={
@@ -74,6 +79,7 @@ const adminDashboard={
 const adminOpsLazy=lazyModule(async()=>(await import('./ops.js')).createAdminOps({container:$('#admin-ops-panel'),api,toast,newRequestId,onOpenUser:openAdminUser}));
 const adminOps={
  preselectUser:(...args)=>adminOpsLazy.ensure().then(m=>m.preselectUser(...args)),
+ preselectSegment:(...args)=>adminOpsLazy.ensure().then(m=>m.preselectSegment(...args)),
  refresh:(...args)=>adminOpsLazy.ensure().then(m=>m.refresh(...args)),
  reset:()=>adminOpsLazy.get()?.reset(),
 };

@@ -44,6 +44,29 @@ function imageUrl(id) {
   return `/api/admin/notices/images/${encodeURIComponent(id)}`;
 }
 
+const OPS_TEMPLATES = {
+  pricing_upgrade: {
+    label: '资费升级公告',
+    title: 'ClawBot 全新美元按量计费与三档套餐上线',
+    content: '您好！ClawBot 现已全面升级为按 OpenRouter 官方美元单价透明计费：\n\n• 免费版 Free：每日 $1.00 免费额度（每天 00:00 重置），畅用 GPT-6 Luna\n• 标准月卡 Pro（¥29 / 30天）：每周 $20 美元额度，解锁 Luna / Terra / Sol 三模型\n• 旗舰月卡 Max（¥60 / 30天）：每周 $50 美元额度，全模型解锁含 GPT-6.3 Astra\n• 永久加油包（¥15 得 $15）：永不过期，周期额度用完后自动抵扣\n\n发送 /pay 查看闲鱼 24 小时自动发码入口，发送 /invite 邀请好友还能免费领 +$3.00 永久加油包！',
+  },
+  expiry_renew: {
+    label: '月卡到期续费',
+    title: '月卡即将到期，无缝续期提醒',
+    content: '您好！您的 ClawBot 月卡即将在 3 天内到期。\n\n到期后将回落至免费版（每日 $1.00，仅限 GPT-6 Luna）。如需保留每周大额度与高阶模型权限，可在闲鱼拍下 Pro（¥29）或 Max（¥60）兑换码后直接回复 /redeem 兑换码，有效期自动顺延叠加。',
+  },
+  bind_email: {
+    label: '绑定邮箱引导',
+    title: '建议绑定邮箱：接收周报与到期提醒',
+    content: '您好！检测到您的账号尚未绑定邮箱。\n\n绑定邮箱后可开启：1）月卡到期前自动提醒，避免中断使用；2）每周一发送 AI 使用周报；3）账号密码找回保障。\n\n登录工作台右上角「账号设置」即可 10 秒完成绑定。',
+  },
+  invite_campaign: {
+    label: '老带新邀请有奖',
+    title: '邀请好友用 ClawBot，各得福利',
+    content: '您好！ClawBot「老带新」奖励已上线：\n\n发送 /invite 获取您的专属邀请码/链接分享给好友；好友注册并绑定微信后：\n• 好友立得 3 天标准月卡 Pro 免费体验\n• 您立得 +$3.00 永久加油包（永不过期，每月最高可领 $30）\n\n快回复 /invite 生成您的专属邀请链接吧！',
+  },
+};
+
 export function createAdminOps({ container, api, toast, newRequestId, onOpenUser }) {
   let users = [];
   let notices = [];
@@ -98,6 +121,28 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
       || list.find(u => u.active24h)
       || list[0];
     draft.targetUserId = preferred?.id || '';
+  }
+
+  function filterSegmentUsers(seg) {
+    const now = Date.now();
+    return users.filter(u => {
+      if (u.role === 'admin') return false;
+      if (seg === 'free') return !u.wallet?.active;
+      if (seg === 'member') return Boolean(u.wallet?.active);
+      if (seg === 'expiring_soon') return Boolean(u.wallet?.expiringSoon);
+      if (seg === 'unbound_email') return u.role === 'user' && !u.email;
+      if (seg === 'inactive_7d') return Boolean(u.lastUsedAt && (now - Date.parse(u.lastUsedAt)) >= 7 * 86400000);
+      return true;
+    });
+  }
+
+  function segmentCounts(seg = draft.segment || 'all') {
+    const list = filterSegmentUsers(seg);
+    const total = list.length;
+    const activeConnected = list.filter(u => u.active24h && u.wechat?.connected).length;
+    const activeLinked = list.filter(u => u.active24h && u.wechat?.linked).length;
+    const emailBound = list.filter(u => Boolean(u.email)).length;
+    return { total, activeConnected, activeLinked, activeOfflineLinked: Math.max(0, activeLinked - activeConnected), emailBound };
   }
 
   function targetCounts() {
@@ -513,15 +558,38 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
         resetRequestId();
         render();
       };
-      emailLabel.append(emailCheck, document.createTextNode('同时发送邮件给所选人群中已绑定邮箱的用户（可触达 24h 非活跃用户）'));
+      const sc = segmentCounts(draft.segment || 'all');
+      emailLabel.append(emailCheck, document.createTextNode(`同时发送邮件给所选人群中已绑定邮箱的用户（当前分群可发邮件 ${sc.emailBound} 人，可突破 24h 限制）`));
 
-      allBox.append(segWrap, bar, legend, checkLabel, emailLabel);
+      const segStats = el('div', 'ops-seg-stats');
+      segStats.append(
+        el('span', 'dash-tag tone-neutral', `当前分群共 ${sc.total} 人`),
+        el('span', 'dash-tag tone-green', `微信 24h 可达 ${draft.onlyConnected ? sc.activeConnected : sc.activeLinked} 人`),
+        el('span', `dash-tag ${sc.emailBound > 0 ? 'tone-green' : 'tone-neutral'}`, `邮件可达 ${sc.emailBound} 人`)
+      );
+
+      allBox.append(segWrap, segStats, bar, legend, checkLabel, emailLabel);
       form.append(allBox);
     }
 
     // Step 2: Content & Images
     const contentSection = el('div', 'ops-field');
-    contentSection.append(el('span', 'ops-label', '2. 编辑通知内容与图片'));
+    contentSection.append(el('span', 'ops-label', '2. 编辑通知内容与图片（可选下方一键模板）'));
+    const tplBar = el('div', 'ops-template-bar');
+    for (const [key, tpl] of Object.entries(OPS_TEMPLATES)) {
+      const tb = el('button', 'ops-mini-pill', `模板：${tpl.label}`);
+      tb.type = 'button';
+      tb.disabled = sending;
+      tb.onclick = () => {
+        draft.title = tpl.title;
+        draft.content = tpl.content;
+        draft.error = '';
+        resetRequestId();
+        render();
+      };
+      tplBar.append(tb);
+    }
+    contentSection.append(tplBar);
 
     const titleInput = el('input', 'ops-input');
     titleInput.id = 'ops-notice-title';
@@ -986,6 +1054,19 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
     resetRequestId();
   }
 
+  function preselectSegment(segment, { sendEmail = false, templateKey = '' } = {}) {
+    draft.scope = 'all';
+    draft.segment = segment || 'all';
+    draft.sendEmail = Boolean(sendEmail);
+    if (templateKey && OPS_TEMPLATES[templateKey]) {
+      draft.title = OPS_TEMPLATES[templateKey].title;
+      draft.content = OPS_TEMPLATES[templateKey].content;
+    }
+    draft.error = '';
+    resetRequestId();
+    if (users.length) render();
+  }
+
   function reset() {
     loadSeq++;
     detailSeq++;
@@ -1002,6 +1083,8 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
     userPickerFilter = 'all';
     draft = {
       scope: 'user',
+      segment: 'all',
+      sendEmail: false,
       targetUserId: '',
       userQuery: '',
       onlyConnected: false,
@@ -1014,5 +1097,5 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
     if (container) container.replaceChildren();
   }
 
-  return { refresh, preselectUser, reset };
+  return { refresh, preselectUser, preselectSegment, reset };
 }

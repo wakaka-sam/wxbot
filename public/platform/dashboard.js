@@ -75,9 +75,21 @@ function buildChart(daily, metric, todayKey) {
   const width = 560, height = 166, padLeft = 10, padRight = 10, padTop = 26, padBottom = 26;
   const chartW = width - padLeft - padRight;
   const chartH = height - padTop - padBottom;
-  const values = daily.map(d => (metric === 'dau' ? d.activeUsers : metric === 'uv' ? (d.visitors || 0) : metric === 'tokens' ? (d.totalTokens || 0) : d.userMessages));
-  const maxVal = Math.max(1, ...values);
-  const labelMap = { dau: '近14天活跃用户趋势', uv: '近14天网页访客 UV 趋势', tokens: '近14天 Token 用量趋势', messages: '近14天用户消息量趋势' };
+  const values = daily.map(d => (
+    metric === 'dau' ? d.activeUsers
+      : metric === 'uv' ? (d.visitors || 0)
+        : metric === 'tokens' ? (d.totalTokens || 0)
+          : metric === 'cost' ? (d.costUsd || 0)
+            : d.userMessages
+  ));
+  const maxVal = Math.max(metric === 'cost' ? 0.01 : 1, ...values);
+  const labelMap = {
+    dau: '近14天活跃用户趋势',
+    uv: '近14天网页访客 UV 趋势',
+    tokens: '近14天 Token 用量趋势',
+    cost: '近14天美元消耗趋势',
+    messages: '近14天用户消息量趋势',
+  };
   const svg = svgEl('svg', { viewBox: `0 0 ${width} ${height}`, class: 'dash-chart-svg', role: 'img', 'aria-label': labelMap[metric] || labelMap.messages });
 
   for (let g = 0; g <= 2; g++) {
@@ -97,11 +109,13 @@ function buildChart(daily, metric, todayKey) {
     const isToday = d.day === todayKey;
     const isPeak = val > 0 && val === maxVal;
     const grp = svgEl('g', { class: 'dash-bar-group' });
-    const titleText = metric === 'tokens'
-      ? `${d.day}${isToday ? '（今天）' : ''} · Token ${(d.totalTokens || 0).toLocaleString('zh-CN')}（输入 ${(d.inputTokens || 0).toLocaleString('zh-CN')} / 缓存 ${(d.cachedReadTokens || 0).toLocaleString('zh-CN')} / 输出 ${(d.outputTokens || 0).toLocaleString('zh-CN')}）`
-      : metric === 'uv'
-        ? `${d.day}${isToday ? '（今天）' : ''} · 网页访客 ${d.visitors || 0} UV · 页面访问 ${d.pageViews || 0} PV`
-        : `${d.day}${isToday ? '（今天）' : ''} · 用户消息 ${d.userMessages} 条 · 助手回复 ${d.assistantMessages} 条 · 活跃用户 ${d.activeUsers} 人 · 访客 ${d.visitors || 0} UV · Token ${fmtTokens(d.totalTokens || 0)}`;
+    const titleText = metric === 'cost'
+      ? `${d.day}${isToday ? '（今天）' : ''} · OpenRouter 美元消耗 $${Number(d.costUsd || 0).toFixed(2)} · Token ${fmtTokens(d.totalTokens || 0)} · 活跃 ${d.activeUsers} 人`
+      : metric === 'tokens'
+        ? `${d.day}${isToday ? '（今天）' : ''} · Token ${(d.totalTokens || 0).toLocaleString('zh-CN')}（输入 ${(d.inputTokens || 0).toLocaleString('zh-CN')} / 缓存 ${(d.cachedReadTokens || 0).toLocaleString('zh-CN')} / 输出 ${(d.outputTokens || 0).toLocaleString('zh-CN')}）· $${Number(d.costUsd || 0).toFixed(2)}`
+        : metric === 'uv'
+          ? `${d.day}${isToday ? '（今天）' : ''} · 网页访客 ${d.visitors || 0} UV · 页面访问 ${d.pageViews || 0} PV`
+          : `${d.day}${isToday ? '（今天）' : ''} · 用户消息 ${d.userMessages} 条 · 助手回复 ${d.assistantMessages} 条 · 活跃用户 ${d.activeUsers} 人 · 消耗 $${Number(d.costUsd || 0).toFixed(2)} · Token ${fmtTokens(d.totalTokens || 0)}`;
     grp.append(svgEl('title', {}, titleText));
     grp.append(svgEl('rect', {
       x: x.toFixed(1),
@@ -112,12 +126,17 @@ function buildChart(daily, metric, todayKey) {
       class: `dash-chart-bar${isToday ? ' is-today' : ''}${isPeak ? ' is-peak' : ''}${val === 0 ? ' is-zero' : ''}`,
     }));
     if (val > 0) {
+      const valLabel = metric === 'tokens'
+        ? fmtTokens(val)
+        : metric === 'cost'
+          ? `$${val >= 10 ? val.toFixed(0) : val.toFixed(1)}`
+          : String(val);
       grp.append(svgEl('text', {
         x: (x + barW / 2).toFixed(1),
         y: (y - 6).toFixed(1),
         'text-anchor': 'middle',
         class: `dash-chart-val${isPeak || isToday ? ' is-strong' : ''}`,
-      }, metric === 'tokens' ? fmtTokens(val) : String(val)));
+      }, valLabel));
     }
     grp.append(svgEl('text', {
       x: (x + barW / 2).toFixed(1),
@@ -130,11 +149,13 @@ function buildChart(daily, metric, todayKey) {
   return svg;
 }
 
-export function createAdminDashboard({ container, api, onOpenUser, onStateChange }) {
+export function createAdminDashboard({ container, api, onOpenUser, onOpenOps, onStateChange }) {
   let data = null;
   let loading = false;
-  let metric = 'messages';
+  let metric = 'cost';
   let tokenWindow = 'today';
+  let userTableFilter = 'all';
+  let userTableQuery = '';
   let lastError = '';
 
   function render() {
@@ -201,7 +222,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
     const winTurns = tokenWindow === 'today' ? (tok.today.turns || 0) : tokenWindow === '7d' ? (tok.last7d.turns || 0) : (tok.total.turns || 0);
     const winLabel = tokenWindow === 'today' ? '今日' : tokenWindow === '7d' ? '近 7 日' : '累计';
     tokUserTitle.append(
-      el('h3', '', '用户点数与 Token 排行'),
+      el('h3', '', '用户美元消耗与 Token 排行'),
       el('p', 'dash-card-sub', `${winLabel} ${winTurns} 轮对话 · 缓存命中率 ${tok.cacheHitRate}% · 点击查会话`)
     );
     const winSwitch = el('div', 'dash-switch');
@@ -425,41 +446,390 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
     growthGrid.append(funnelCard, quotaCard);
     wrap.append(growthGrid);
 
-    // 3b. Commercialization, Top-up Liability, Referrals & Actionable Cohorts
+    // 3b. Commercialization, Revenue/SKU Breakdown, Referrals, Retention Emails & Actionable Cohorts
     if (data.commercial) {
       const com = data.commercial;
       const liab = com.liability || {};
+      const rev = com.revenue || {};
       const ref = com.referrals || {};
       const coh = com.cohorts || {};
+      const rem = com.retentionEmails || { totalSent: 0, byKind: {} };
       const comGrid = el('section', 'dash-two-col');
 
       const comCard = el('article', 'dash-card');
       const comHead = el('div', 'dash-card-head');
       comHead.append(
-        el('h3', '', '商业化与加油包负债监控'),
-        el('span', `dash-tag ${Number(liab.unspentTopupUsd || 0) > 200 ? 'tone-warn' : 'tone-green'}`, `未兑付加油包 $${Number(liab.unspentTopupUsd || 0).toFixed(2)}`)
+        el('h3', '', '商业化营收、成本与加油包负债'),
+        el('span', `dash-tag ${Number(liab.unspentTopupUsd || 0) > 200 ? 'tone-warn' : 'tone-green'}`, `估算 MRR ¥${rev.estimatedMrrCny || 0}`)
       );
       const comKv = el('div', 'dash-kv-list');
-      addKv(comKv, '活跃月卡总数', `${liab.activeMembers || 0} 人（Pro ${liab.activeProMembers || 0} · Max ${liab.activeMaxMembers || 0}）`);
-      addKv(comKv, '永久加油包持有人 / 未兑付余额', `${liab.topupHolders || 0} 人 · $${Number(liab.unspentTopupUsd || 0).toFixed(2)}（已消耗 $${Number(liab.totalTopupSpentUsd || 0).toFixed(2)}）`);
-      addKv(comKv, '卡密库存与核销', `可用 ${com.redeemStats?.active || 0} 张 · 已核销 ${com.redeemStats?.used || 0} 张`);
-      addKv(comKv, '老带新裂变战绩', `总邀请 ${ref.totalInvited || 0} 人 · 已发奖 ${ref.rewardedCount || 0} 人 · 发放 $${Number(ref.totalRewardUsd || 0).toFixed(2)} + ${ref.totalTrialDays || 0} 天体验`);
+      addKv(comKv, '活跃月卡会员', `${liab.activeMembers || 0} 人（Pro ${liab.activeProMembers || 0} · Max ${liab.activeMaxMembers || 0}）`);
+      addKv(comKv, '已核销卡密 + 直连估算营收', `¥${Number(rev.totalEstimatedRevenueCny || 0).toFixed(0)}（卡密 ¥${Number(rev.redeemedRevenueCny || 0).toFixed(0)} · 直连 ¥${Number(rev.directPaidCny || 0).toFixed(0)}）`);
+      addKv(comKv, '近 7 / 30 日 API 消耗（按拆包约折合成本）', `$${Number(rev.apiBurn7dUsd || 0).toFixed(2)}（≈¥${Number(rev.estUpstreamCost7dCny || 0).toFixed(0)}） / $${Number(rev.apiBurn30dUsd || 0).toFixed(2)}（≈¥${Number(rev.estUpstreamCost30dCny || 0).toFixed(0)}）`);
+      addKv(comKv, '永久加油包持有人 / 未兑付负债', `${liab.topupHolders || 0} 人 · $${Number(liab.unspentTopupUsd || 0).toFixed(2)}（已消耗 $${Number(liab.totalTopupSpentUsd || 0).toFixed(2)}）`);
+      addKv(comKv, '老带新裂变（/invite）', `邀请 ${ref.totalInvited || 0} · 已发奖 ${ref.rewardedCount || 0} · 发放 $${Number(ref.totalRewardUsd || 0).toFixed(2)} + ${ref.totalTrialDays || 0} 天体验`);
+      addKv(comKv, '留存邮件累计触达', `${rem.totalSent || 0} 封（到期 ${(rem.byKind?.expiry_3d?.count || 0) + (rem.byKind?.expiry_1d?.count || 0)} · 周报 ${rem.byKind?.weekly_digest?.count || 0} · 召回 ${rem.byKind?.inactive_7d?.count || 0}）`);
       comCard.append(comHead, comKv);
 
+      // SKU Card Pool & Redemption Breakdown
+      const skuCard = el('article', 'dash-card');
+      const skuHead = el('div', 'dash-card-head');
+      skuHead.append(
+        el('h3', '', '套餐 SKU 卡密库存与核销'),
+        el('span', 'dash-tag tone-neutral', `可用 ${com.redeemStats?.active || 0} 张 · 已核销 ${com.redeemStats?.used || 0} 张`)
+      );
+      if (Array.isArray(com.skuBreakdown) && com.skuBreakdown.length) {
+        const tw = el('div', 'dash-table-wrap');
+        const tbl = el('table', 'dash-table');
+        const thead = el('thead');
+        const hr = el('tr');
+        for (const col of ['套餐 SKU', '单价', '可用库存', '已核销', '核销金额']) hr.append(el('th', '', col));
+        thead.append(hr);
+        const tbody = el('tbody');
+        for (const s of com.skuBreakdown) {
+          const trRow = el('tr');
+          trRow.append(
+            el('td', '', s.planName),
+            el('td', '', s.unitPriceCny ? `¥${s.unitPriceCny}` : '—'),
+            el('td', s.activeCount < 10 ? 'dash-cell-warn' : '', `${s.activeCount} 张`),
+            el('td', '', `${s.usedCount} 张`),
+            el('td', '', `¥${Number(s.redeemedCny || 0).toFixed(0)}`)
+          );
+          tbody.append(trRow);
+        }
+        tbl.append(thead, tbody);
+        tw.append(tbl);
+        skuCard.append(skuHead, tw);
+      } else {
+        skuCard.append(skuHead, el('p', 'muted', '暂无卡密批次数据。'));
+      }
+
+      if (Array.isArray(com.recentReferrals) && com.recentReferrals.length) {
+        const refSub = el('div', 'dash-sub-block');
+        refSub.append(el('strong', 'dash-sub-title', '最近邀请裂变记录'));
+        const rList = el('div', 'dash-mini-list');
+        for (const rr of com.recentReferrals.slice(0, 5)) {
+          const rItem = el('div', 'dash-mini-row');
+          rItem.append(
+            el('span', '', `${rr.inviter} → ${rr.invitee}（${rr.code}）`),
+            el('span', `dash-tag ${rr.status === 'rewarded' ? 'tone-green' : 'tone-neutral'}`, rr.status === 'rewarded' ? `已发奖 +$${rr.rewardUsd}` : '待绑定微信')
+          );
+          rList.append(rItem);
+        }
+        refSub.append(rList);
+        skuCard.append(refSub);
+      }
+
+      comGrid.append(comCard, skuCard);
+      wrap.append(comGrid);
+
+      // Actionable Ops Cohorts Card (full-width with 1-click jump to Ops)
       const cohCard = el('article', 'dash-card');
       const cohHead = el('div', 'dash-card-head');
       cohHead.append(
-        el('h3', '', '可运营预警人群（去运营平台定向触达）'),
-        el('span', 'dash-tag tone-neutral', '实时计算')
+        el('h3', '', '可运营预警人群（一键直达定向触达）'),
+        el('span', 'dash-tag tone-neutral', '点击右侧按钮带人群和预设文案直达运营平台')
       );
-      const cohKv = el('div', 'dash-kv-list');
-      addKv(cohKv, '高意向免费用户（日额≥70% 或周聊≥10轮）', `${coh.highIntentFreeCount || 0} 人${coh.highIntentFree?.length ? '：' + coh.highIntentFree.slice(0, 4).map(x => x.username).join('、') : ''}`);
-      addKv(cohKv, '3 天内即将到期月卡用户', `${coh.expiringSoonCount || 0} 人${coh.expiringSoon?.length ? '：' + coh.expiringSoon.slice(0, 4).map(x => `${x.username}(${x.remainingDays}天)`).join('、') : ''}`);
-      addKv(cohKv, '7 天沉默已绑邮箱可唤醒用户', `${coh.inactive7dCount || 0} 人${coh.inactive7d?.length ? '：' + coh.inactive7d.slice(0, 4).map(x => x.username).join('、') : ''}`);
-      cohCard.append(cohHead, cohKv);
+      const cohList = el('div', 'dash-cohort-list');
+      const cohortSpecs = [
+        {
+          title: '高意向免费用户（日额≥70% 或周聊≥10轮）',
+          count: coh.highIntentFreeCount || 0,
+          tone: (coh.highIntentFreeCount || 0) > 0 ? 'warn' : 'neutral',
+          items: (coh.highIntentFree || []).map(x => ({ id: x.id, label: `${x.username} (${x.percent}% / ${x.messages7d}轮)` })),
+          ops: { segment: 'free', sendEmail: false, templateKey: 'pricing_upgrade' },
+        },
+        {
+          title: '3 天内即将到期月卡用户',
+          count: coh.expiringSoonCount || 0,
+          tone: (coh.expiringSoonCount || 0) > 0 ? 'warn' : 'neutral',
+          items: (coh.expiringSoon || []).map(x => ({ id: x.id, label: `${x.username} (剩${x.remainingDays}天)` })),
+          ops: { segment: 'expiring_soon', sendEmail: true, templateKey: 'expiry_renew' },
+        },
+        {
+          title: '尚未绑定邮箱的正式用户（绑邮箱才能收周报/到期提醒）',
+          count: coh.unboundEmailCount || 0,
+          tone: (coh.unboundEmailCount || 0) > 10 ? 'warn' : 'neutral',
+          items: (coh.unboundEmail || []).map(x => ({ id: x.id, label: x.username })),
+          ops: { segment: 'unbound_email', sendEmail: false, templateKey: 'bind_email' },
+        },
+        {
+          title: '7 天沉默已绑邮箱可唤醒用户',
+          count: coh.inactive7dCount || 0,
+          tone: (coh.inactive7dCount || 0) > 0 ? 'green' : 'neutral',
+          items: (coh.inactive7d || []).map(x => ({ id: x.id, label: x.username })),
+          ops: { segment: 'inactive_7d', sendEmail: true, templateKey: 'invite_campaign' },
+        },
+      ];
+      for (const spec of cohortSpecs) {
+        const row = el('div', 'dash-cohort-row');
+        const main = el('div', 'dash-cohort-main');
+        const top = el('div', 'dash-cohort-top');
+        top.append(
+          el('strong', '', spec.title),
+          el('span', `dash-tag tone-${spec.tone}`, `${spec.count} 人`)
+        );
+        main.append(top);
+        if (spec.items.length) {
+          const chips = el('div', 'dash-chip-list');
+          for (const it of spec.items.slice(0, 6)) {
+            const chip = el('button', 'dash-chip', it.label);
+            chip.type = 'button';
+            chip.onclick = () => onOpenUser?.({ id: it.id, username: it.label.split(' ')[0] });
+            chips.append(chip);
+          }
+          if (spec.count > 6) chips.append(el('span', 'muted', `等共 ${spec.count} 人`));
+          main.append(chips);
+        } else {
+          main.append(el('small', 'muted', '当前无触发用户'));
+        }
+        const goBtn = el('button', 'secondary dash-cohort-btn', '去定向触达 →');
+        goBtn.type = 'button';
+        goBtn.disabled = spec.count === 0;
+        goBtn.onclick = () => onOpenOps?.(spec.ops);
+        row.append(main, goBtn);
+        cohList.append(row);
+      }
+      cohCard.append(cohHead, cohList);
+      wrap.append(cohCard);
+    }
 
-      comGrid.append(comCard, cohCard);
-      wrap.append(comGrid);
+    // 3c. Upstream Quota, Agy Account, Xianyu Auto-Delivery, Daily Backup & Disk Housekeeping
+    if (data.infra) {
+      const inf = data.infra;
+      const infraGrid = el('section', 'dash-two-col');
+
+      // Card A: Upstream Sub2API + Agy Account & Model
+      const upCard = el('article', 'dash-card');
+      const upHead = el('div', 'dash-card-head');
+      const max5h = inf.sub2api?.accounts?.reduce((mx, a) => Math.max(mx, Number(a.pct5h) || 0), 0) || 0;
+      const upTone = max5h >= 80 ? 'danger' : max5h >= 60 ? 'warn' : 'green';
+      upHead.append(
+        el('h3', '', '上游配额水位与执行器状态'),
+        el('span', `dash-tag tone-${upTone}`, inf.sub2api?.accounts?.length ? `OpenAI 5h 峰值 ${max5h}%` : '仅本机状态')
+      );
+      const upBody = el('div', 'dash-kv-list');
+      if (inf.sub2api?.accounts?.length) {
+        for (const acc of inf.sub2api.accounts) {
+          const box = el('div', 'dash-infra-meter-group');
+          const t5 = acc.pct5h >= 80 ? 'danger' : acc.pct5h >= 60 ? 'warn' : 'green';
+          const t7 = acc.pct7d >= 85 ? 'danger' : acc.pct7d >= 65 ? 'warn' : 'green';
+          const h1 = el('div', 'dash-meter-head');
+          h1.append(
+            el('strong', '', `Sub2API #${acc.id}（${acc.name}）· 5h 窗口 ${acc.pct5h}%`),
+            el('small', 'muted', acc.reset5h ? `重置：${acc.reset5h.replace('T', ' ').slice(5, 16)}` : '')
+          );
+          const h2 = el('div', 'dash-meter-head');
+          h2.append(
+            el('span', 'muted', `7 天窗口 ${acc.pct7d}%`),
+            el('small', 'muted', acc.reset7d ? `重置：${acc.reset7d.replace('T', ' ').slice(5, 16)}` : '')
+          );
+          box.append(h1, progressBar(acc.pct5h, t5), h2, progressBar(acc.pct7d, t7));
+          upBody.append(box);
+        }
+        if (inf.sub2api.checkedAt) addKv(upBody, 'Sub2API 巡检时间', `${fmtTime(inf.sub2api.checkedAt)}（每 10 分钟自动巡检）`);
+      } else {
+        addKv(upBody, 'Sub2API OpenAI 5h/7d 水位', '待下一次定时巡检写入状态');
+      }
+      const agyInf = inf.agy || {};
+      addKv(
+        upBody,
+        'Agy 当前登录账号 / 模式',
+        agyInf.configured
+          ? `${agyInf.accountLabel || '已登录'} · ${agyInf.mode === 'unified' ? 'unified' : 'legacy'}（${agyInf.activeUsers || 0} 个助手）`
+          : '未配置'
+      );
+      addKv(upBody, '默认模型（Codex / Agy）', `${rt.defaultModel} / ${agyInf.defaultModel || 'gemini-helium-high'}`);
+      addKv(upBody, '执行器分布（Codex / Agy）', `${rt.harnessCounts?.codex || 0} / ${rt.harnessCounts?.agy || 0}（存活 ${rt.liveProcesses}）`);
+      upCard.append(upHead, upBody);
+
+      // Card B: Xianyu Auto-Delivery + Backup + Disk Housekeeping
+      const opsInfraCard = el('article', 'dash-card');
+      const opsInfraHead = el('div', 'dash-card-head');
+      const diskPct = inf.disk?.rootDisk?.used_pct ?? null;
+      const diskTone = diskPct != null ? (diskPct >= 80 ? 'danger' : diskPct >= 65 ? 'warn' : 'green') : 'neutral';
+      opsInfraHead.append(
+        el('h3', '', '闲鱼自动发码、备份与磁盘健康'),
+        el('span', `dash-tag tone-${diskTone}`, diskPct != null ? `磁盘 ${diskPct}%` : '监控就绪')
+      );
+      const opsInfraBody = el('div', 'dash-kv-list');
+      if (inf.xianyu?.items?.length) {
+        const xyList = el('div', 'dash-mini-list');
+        for (const it of inf.xianyu.items) {
+          const row = el('div', 'dash-mini-row');
+          const link = el('a', 'dash-inline-link', it.name);
+          link.href = it.url;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          const statusTag = it.lastError
+            ? el('span', 'dash-tag tone-danger', `异常：${it.lastError}`)
+            : el('span', `dash-tag ${it.qty >= 1 ? 'tone-green' : 'tone-warn'}`, `${it.qty >= 1 ? '在售' : `库存${it.qty ?? '?'}`} · 余码 ${it.cardStock ?? '?'} 张`);
+          row.append(link, statusTag);
+          xyList.append(row);
+        }
+        opsInfraBody.append(xyList);
+      }
+      if (inf.backup) {
+        const allOk = inf.backup.databases?.every(d => d.quickCheck === 'ok');
+        const dbTxt = (inf.backup.databases || []).map(d => `${d.file.replace('.gz', '')} ${d.gzMb}MB`).join(' · ');
+        addKv(opsInfraBody, '双库每日在线备份', `${allOk ? '✓ 校验通过' : '待查'} · 已留 ${inf.backup.keptCount} 份 · ${fmtTime(inf.backup.createdAt)}`);
+        if (dbTxt) addKv(opsInfraBody, '最近备份体积（压缩后）', dbTxt);
+      } else {
+        addKv(opsInfraBody, '双库每日在线备份', '尚未产生快照');
+      }
+      if (inf.disk?.rootDisk) {
+        const rd = inf.disk.rootDisk;
+        addKv(opsInfraBody, '根分区磁盘 / 助手目录', `${rd.used_gb}/${rd.total_gb} GB（剩余 ${rd.free_gb} GB）· assistants ${inf.disk.assistantsTotalGb} GB`);
+        if (inf.disk.heavyAssistants?.length) {
+          const heavyTxt = inf.disk.heavyAssistants.slice(0, 3)
+            .map(h => `${(h.username || h.assistant_id.slice(0, 8)).slice(0, 18)} (${(h.total_mb / 1024).toFixed(2)}GB)`)
+            .join('、');
+          addKv(opsInfraBody, '超阈值大工作区告警', heavyTxt);
+        }
+      }
+      opsInfraCard.append(opsInfraHead, opsInfraBody);
+
+      infraGrid.append(upCard, opsInfraCard);
+      wrap.append(infraGrid);
+    }
+
+    // 3d. Filterable User Commercial & Quota Directory
+    if (Array.isArray(data.commercial?.userQuotaTable)) {
+      const allRows = data.commercial.userQuotaTable;
+      const dirCard = el('article', 'dash-card');
+      const dirHead = el('div', 'dash-card-head');
+      const dirTitle = el('div');
+      dirTitle.append(
+        el('h3', '', '用户商业档位与额度明细'),
+        el('p', 'dash-card-sub', `共 ${allRows.length} 位用户 · 支持按档位/执行器筛选、直达会话或发站内信`)
+      );
+      const dirSearch = el('input', 'ops-input dash-table-search');
+      dirSearch.type = 'search';
+      dirSearch.placeholder = '搜索用户名或模型…';
+      dirSearch.value = userTableQuery;
+      dirHead.append(dirTitle, dirSearch);
+
+      const filterBar = el('div', 'dash-switch dash-filter-bar');
+      const filterDefs = [
+        ['all', `全部 (${allRows.length})`],
+        ['paid', `付费会员 (${allRows.filter(r => r.memberActive).length})`],
+        ['high_free', `高意向免费 (${allRows.filter(r => !r.memberActive && r.role !== 'admin' && (r.quotaPercent >= 50 || r.messages7d >= 10)).length})`],
+        ['topup', `有加油包 (${allRows.filter(r => r.topupUsd > 0).length})`],
+        ['agy', `Agy (${allRows.filter(r => r.harness === 'agy').length})`],
+        ['unbound_email', `未绑邮箱 (${allRows.filter(r => r.role === 'user' && !r.emailBound).length})`],
+        ['guest', `游客 (${allRows.filter(r => r.role === 'guest').length})`],
+      ];
+      const tableBodyHost = el('div', 'dash-table-wrap');
+
+      function renderUserTable() {
+        const q = userTableQuery.trim().toLowerCase();
+        const filtered = allRows.filter(r => {
+          if (q && !r.username.toLowerCase().includes(q) && !r.model.toLowerCase().includes(q)) return false;
+          if (userTableFilter === 'paid') return r.memberActive;
+          if (userTableFilter === 'high_free') return !r.memberActive && r.role !== 'admin' && (r.quotaPercent >= 50 || r.messages7d >= 10);
+          if (userTableFilter === 'topup') return r.topupUsd > 0;
+          if (userTableFilter === 'agy') return r.harness === 'agy';
+          if (userTableFilter === 'unbound_email') return r.role === 'user' && !r.emailBound;
+          if (userTableFilter === 'guest') return r.role === 'guest';
+          return true;
+        });
+        tableBodyHost.replaceChildren();
+        if (!filtered.length) {
+          tableBodyHost.append(el('p', 'muted', '当前筛选条件下暂无用户。'));
+          return;
+        }
+        const tbl = el('table', 'dash-table dash-users-table');
+        const thead = el('thead');
+        const hr = el('tr');
+        for (const col of ['用户 / 档位', '执行器 / 模型', '周期额度', '永久加油包', '到期状态', '近7日消耗', '操作']) {
+          hr.append(el('th', '', col));
+        }
+        thead.append(hr);
+        const tbody = el('tbody');
+        for (const r of filtered.slice(0, 60)) {
+          const trRow = el('tr');
+          // Col 1: user + tier
+          const c1 = el('td');
+          const uTop = el('div', 'dash-user-name-row');
+          uTop.append(
+            el('span', `dash-dot ${r.wechatConnected ? 'online' : 'offline'}`, ''),
+            el('strong', '', r.username)
+          );
+          if (r.memberActive) uTop.append(el('span', 'dash-tag tone-green', r.tier === 'pro' ? 'Pro' : 'Max'));
+          else if (r.role === 'admin') uTop.append(el('span', 'dash-pill role', '管理员'));
+          else if (r.role === 'guest') uTop.append(el('span', 'dash-pill role', '游客'));
+          else uTop.append(el('span', 'dash-tag tone-neutral', 'Free'));
+          if (r.emailBound) uTop.append(el('span', 'dash-pill', '已绑邮箱'));
+          c1.append(uTop, el('small', 'muted', `近7日 ${r.messages7d} 条 · ${fmtTime(r.lastUsedAt)}`));
+
+          // Col 2: harness & model
+          const c2 = el('td');
+          c2.append(
+            el('span', `dash-pill harness-${r.harness}`, r.harness),
+            document.createTextNode(' '),
+            el('span', 'dash-pill model', r.model)
+          );
+
+          // Col 3: quota usage
+          const c3 = el('td');
+          const pLabel = r.quotaPeriod === 'weekly' ? '周' : '日';
+          const qTone = r.quotaPercent >= 90 ? 'danger' : r.quotaPercent >= 70 ? 'warn' : 'green';
+          c3.append(
+            el('div', 'dash-quota-text', `${pLabel} $${r.quotaUsedUsd.toFixed(2)} / $${r.quotaLimitUsd.toFixed(2)}`),
+            progressBar(r.quotaPercent, qTone)
+          );
+
+          // Col 4: topup
+          const c4 = el('td', '', r.topupUsd > 0 ? `$${r.topupUsd.toFixed(2)}` : '—');
+
+          // Col 5: expiry
+          const c5 = el('td');
+          if (r.memberActive) {
+            c5.append(el('span', `dash-tag ${r.expiringSoon ? 'tone-warn' : 'tone-green'}`, `剩 ${r.remainingDays} 天`));
+          } else {
+            c5.append(el('span', 'muted', '—'));
+          }
+
+          // Col 6: 7d burn
+          const c6 = el('td', '', `$${r.cost7dUsd.toFixed(2)}`);
+
+          // Col 7: actions
+          const c7 = el('td', 'dash-table-actions');
+          const bChat = el('button', 'secondary dash-mini-btn', '会话');
+          bChat.type = 'button';
+          bChat.onclick = () => onOpenUser?.(r);
+          const bOps = el('button', 'secondary dash-mini-btn', '通知');
+          bOps.type = 'button';
+          bOps.onclick = () => onOpenOps?.({ userId: r.id });
+          c7.append(bChat, bOps);
+
+          trRow.append(c1, c2, c3, c4, c5, c6, c7);
+          tbody.append(trRow);
+        }
+        tbl.append(thead, tbody);
+        tableBodyHost.append(tbl);
+        if (filtered.length > 60) {
+          tableBodyHost.append(el('p', 'muted', `仅展示前 60 条，共匹配 ${filtered.length} 位用户，可用搜索框精确定位。`));
+        }
+      }
+
+      for (const [key, label] of filterDefs) {
+        const b = el('button', `dash-switch-btn${userTableFilter === key ? ' selected' : ''}`, label);
+        b.type = 'button';
+        b.onclick = () => {
+          userTableFilter = key;
+          for (const sib of filterBar.children) sib.classList.toggle('selected', sib === b);
+          renderUserTable();
+        };
+        filterBar.append(b);
+      }
+      dirSearch.oninput = () => {
+        userTableQuery = dirSearch.value;
+        renderUserTable();
+      };
+      renderUserTable();
+      dirCard.append(dirHead, filterBar, tableBodyHost);
+      wrap.append(dirCard);
     }
 
     // 4. Server Resources (includes running / live agent processes; migration card removed)
@@ -490,19 +860,23 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
     const chartHead = el('div', 'dash-card-head');
     const total14Msgs = data.daily.reduce((s, d) => s + d.userMessages, 0);
     const total14Tokens = data.daily.reduce((s, d) => s + (d.totalTokens || 0), 0);
+    const total14Cost = data.daily.reduce((s, d) => s + (Number(d.costUsd) || 0), 0);
     const peakDay = data.daily.reduce((best, d) => (d.userMessages > (best?.userMessages || -1) ? d : best), null);
     const peakTokenDay = data.daily.reduce((best, d) => ((d.totalTokens || 0) > (best?.totalTokens || -1) ? d : best), null);
+    const peakCostDay = data.daily.reduce((best, d) => ((d.costUsd || 0) > (best?.costUsd || -1) ? d : best), null);
     const chartTitleBox = el('div');
     chartTitleBox.append(
-      el('h3', '', '近 14 天活跃与 Token 趋势（北京时间）'),
-      el('p', 'dash-card-sub', metric === 'tokens'
-        ? `14 日累计 Token ${fmtTokens(total14Tokens)}（${total14Tokens.toLocaleString('zh-CN')}）${peakTokenDay && peakTokenDay.totalTokens > 0 ? ` · 峰值 ${peakTokenDay.day.slice(5)}（${fmtTokens(peakTokenDay.totalTokens)}）` : ''}`
-        : metric === 'uv'
-          ? `14 日网页独立访客 ${tr.last14dUv} UV · 14 日总访问 ${data.daily.reduce((s, x) => s + (x.pageViews || 0), 0)} PV · 移动端占比 ${tr.mobileSharePct}%`
-          : `14 日累计用户输入 ${total14Msgs} 条 · Token ${fmtTokens(total14Tokens)}${peakDay && peakDay.userMessages > 0 ? ` · 峰值 ${peakDay.day.slice(5)}（${peakDay.userMessages} 条 / ${peakDay.activeUsers} 人）` : ''}`)
+      el('h3', '', '近 14 天活跃与美元消耗趋势（北京时间）'),
+      el('p', 'dash-card-sub', metric === 'cost'
+        ? `14 日累计美元消耗 $${total14Cost.toFixed(2)}（折合上游约 ¥${(total14Cost * 0.5).toFixed(0)}）${peakCostDay && peakCostDay.costUsd > 0 ? ` · 峰值 ${peakCostDay.day.slice(5)}（$${Number(peakCostDay.costUsd).toFixed(2)}）` : ''}`
+        : metric === 'tokens'
+          ? `14 日累计 Token ${fmtTokens(total14Tokens)}（${total14Tokens.toLocaleString('zh-CN')}）${peakTokenDay && peakTokenDay.totalTokens > 0 ? ` · 峰值 ${peakTokenDay.day.slice(5)}（${fmtTokens(peakTokenDay.totalTokens)}）` : ''}`
+          : metric === 'uv'
+            ? `14 日网页独立访客 ${tr.last14dUv} UV · 14 日总访问 ${data.daily.reduce((s, x) => s + (x.pageViews || 0), 0)} PV · 移动端占比 ${tr.mobileSharePct}%`
+            : `14 日累计用户输入 ${total14Msgs} 条 · 美元消耗 $${total14Cost.toFixed(2)}${peakDay && peakDay.userMessages > 0 ? ` · 峰值 ${peakDay.day.slice(5)}（${peakDay.userMessages} 条 / ${peakDay.activeUsers} 人）` : ''}`)
     );
     const switcher = el('div', 'dash-switch');
-    for (const [key, label] of [['messages', '每日消息'], ['dau', '每日活跃人数'], ['uv', '每日访客 UV'], ['tokens', '每日 Token']]) {
+    for (const [key, label] of [['cost', '每日美元'], ['messages', '每日消息'], ['dau', '每日活跃'], ['uv', '每日访客'], ['tokens', '每日 Token']]) {
       const b = el('button', `dash-switch-btn${metric === key ? ' selected' : ''}`, label);
       b.type = 'button';
       b.onclick = () => { metric = key; onStateChange?.({ metric, tokenWindow }); render(); };
@@ -560,7 +934,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
         right.append(
           el('span', `dash-dot ${tu.wechat.connected ? 'online' : 'offline'}`, tu.wechat.connected ? '在线' : '离线'),
           el('strong', '', `7日 ${tu.messages7d}`),
-          el('small', 'muted', `总 ${tu.messageCount} · ${Number(tu.creditsTotal || 0).toLocaleString('zh-CN')} 点`)
+          el('small', 'muted', `总 ${tu.messageCount} · $${Number(tu.costTotalUsd ?? (Number(tu.creditsTotal || 0) / 1000)).toFixed(2)}`)
         );
         btn.append(left, right);
         list.append(btn);
@@ -662,7 +1036,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
 
   function setState(next = {}) {
     let changed = false;
-    if (next.metric && ['messages', 'dau', 'uv', 'tokens'].includes(next.metric) && next.metric !== metric) {
+    if (next.metric && ['cost', 'messages', 'dau', 'uv', 'tokens'].includes(next.metric) && next.metric !== metric) {
       metric = next.metric;
       changed = true;
     }

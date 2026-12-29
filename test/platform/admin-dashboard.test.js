@@ -67,6 +67,15 @@ test('admin dashboard enforces admin-only access and reports accurate platform m
     assert.equal(d.daily.length, 14);
     assert.equal(d.daily.at(-1).userMessages, 2);
     assert.equal(d.daily.at(-1).activeUsers, 1);
+    assert.equal(typeof d.daily.at(-1).costUsd, 'number');
+
+    // Verify commercial & infra extensions
+    assert.ok(d.commercial && typeof d.commercial.revenue === 'object');
+    assert.ok(Array.isArray(d.commercial.skuBreakdown));
+    assert.ok(Array.isArray(d.commercial.userQuotaTable));
+    assert.equal(d.commercial.userQuotaTable.length, 3);
+    assert.equal(typeof d.commercial.cohorts.unboundEmailCount, 'number');
+    assert.ok(d.infra && typeof d.infra.agy === 'object');
 
     // Verify harness migration & jobs
     assert.equal(d.runtime.harnessCounts.agy, 1);

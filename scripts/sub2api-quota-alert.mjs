@@ -6,6 +6,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createMailer } from '../src/platform/mailer.js';
 
 const STATE_FILE = process.env.SUB2API_ALERT_STATE_FILE || '/var/tmp/sub2api-quota-alert.state.json';
+const STATUS_FILE = process.env.SUB2API_STATUS_FILE || '/var/tmp/sub2api-quota-alert.status.json';
 const WARN_5H = Number(process.env.SUB2API_WARN_5H_PCT || 80);
 const WARN_7D = Number(process.env.SUB2API_WARN_7D_PCT || 85);
 const COOLDOWN_MS = Number(process.env.SUB2API_ALERT_COOLDOWN_MS || 2 * 3600 * 1000);
@@ -58,8 +59,29 @@ function resolveAlertRecipient() {
   return (process.env.PLATFORM_SMTP_USER || '').trim();
 }
 
+function saveStatus(accounts) {
+  try {
+    writeFileSync(STATUS_FILE, JSON.stringify({
+      checkedAt: new Date().toISOString(),
+      warn5hPct: WARN_5H,
+      warn7dPct: WARN_7D,
+      accounts: accounts.map(a => ({
+        id: a.id,
+        name: a.name,
+        status: a.status,
+        schedulable: Boolean(a.schedulable),
+        pct5h: Number(a.pct5h) || 0,
+        pct7d: Number(a.pct7d) || 0,
+        reset5h: a.reset5h || '',
+        reset7d: a.reset7d || '',
+      })),
+    }, null, 2), { mode: 0o600 });
+  } catch {}
+}
+
 async function main() {
   const accounts = queryAccounts();
+  saveStatus(accounts);
   if (!accounts.length) return;
   const state = loadState();
   const now = Date.now();
