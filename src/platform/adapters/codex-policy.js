@@ -193,9 +193,29 @@ export function catalogConfig(model, providerConfig) {
   return `${lines.join('\n')}\n`;
 }
 
+function applyApiKeyOverride(extraSections, apiKeyOverride) {
+  if (!apiKeyOverride || !String(apiKeyOverride).trim()) return extraSections || [];
+  const tokenLine = `experimental_bearer_token = ${JSON.stringify(String(apiKeyOverride).trim())}`;
+  return (extraSections || []).map(section => {
+    const lines = section.split('\n');
+    const header = (lines[0] || '').trim().toLowerCase();
+    if (!header.startsWith('[model_providers.')) return section;
+    let replaced = false;
+    const next = lines.map(line => {
+      if (/^\s*experimental_bearer_token\s*=/.test(line)) {
+        replaced = true;
+        return tokenLine;
+      }
+      return line;
+    });
+    if (!replaced) next.push(tokenLine);
+    return next.join('\n');
+  });
+}
+
 // The outer bubblewrap mount namespace separates assistants. This inner Codex
 // profile confines commands and keeps the shared model login out of tool reads.
-export function agentConfig(model, proxyPort, { providerConfig = null, reasoningEffort = process.env.PLATFORM_CODEX_REASONING_EFFORT } = {}) {
+export function agentConfig(model, proxyPort, { providerConfig = null, reasoningEffort = process.env.PLATFORM_CODEX_REASONING_EFFORT, apiKeyOverride = null } = {}) {
   const effort = String(reasoningEffort || providerConfig?.reasoningEffort || 'medium').trim() || 'medium';
   const webSearch = String(providerConfig?.webSearch || 'live').trim() || 'live';
   const topLines = [];
@@ -215,7 +235,7 @@ export function agentConfig(model, proxyPort, { providerConfig = null, reasoning
   const sections = [
     topLines.join('\n'),
     ['[features]', ...featureLines].join('\n'),
-    ...(providerConfig?.extraSections || []),
+    ...applyApiKeyOverride(providerConfig?.extraSections, apiKeyOverride),
     `[projects."/workspace"]
 trust_level = "untrusted"
 

@@ -794,6 +794,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
 
   const commercial = {
     quotaPolicy: engine.payments?.quotaPolicy ? engine.payments.quotaPolicy() : null,
+    sub2api: engine.sub2api?.summaryCounts ? engine.sub2api.summaryCounts() : { enabled: false, linkedUsers: 0 },
     revenue,
     skuBreakdown,
     liability,

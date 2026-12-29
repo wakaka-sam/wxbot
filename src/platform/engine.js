@@ -10,6 +10,8 @@ import {submitMemoryCommand} from './memory-commands.js';
 import {submitModelCommand,assistantModel,savedAssistantModel,assistantEffort,savedAssistantEffort,defaultReasoningEffort,defaultScheduleEffort,defaultScheduleModel,canAssistantSwitchModel,defaultHarnessKind,harnessKindFor,resolveUserHarness,setUserHarnessOverride,userHarnessOverride,resolveUserTierAccess} from './models.js';
 import {assistantCreditPreview,buildQuotaSummary,calculateCostMicroUsd,formatUsd,modelPricing,shanghaiBoundaries,summarizeAllUsersQuota,summarizePlatformCredits,summarizeUserQuota} from './credits.js';
 import {Payments} from './payments.js';
+import {BotmuxBilling} from './botmux-billing.js';
+import {Sub2ApiBridge} from './sub2api-bridge.js';
 import {Referrals} from './referrals.js';
 import {RetentionMailer} from './retention-emails.js';
 import {notificationPreferences,isQuiet,notificationKind,buildDigests,tickWindowReminders,windowReminderInvalid} from './notification-preferences.js';
@@ -64,11 +66,13 @@ function buildMigratedHistory(messages,excludeIds,maxBytes=24576){
   return '以下是该助手切换到新执行器前的近期历史对话记录（仅作上下文衔接参考，以用户最新输入和 /workspace 记忆文件为准）：\n'+kept.join('\n')+'\n\n';
 }
 export class Engine extends EventEmitter {
-  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl,emailConfigured=false,mailer=null,webhookOptions={},paymentOptions={}}={}){
+  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl,emailConfigured=false,mailer=null,webhookOptions={},paymentOptions={},sub2apiOptions={}}={}){
     super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels,publicUrl:publicUrl||'',emailConfigured:Boolean(emailConfigured||mailer?.configured),mailer});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);this.ops=new Operations(store,dir);this.webhooks=new Webhooks(store,dir,webhookOptions);
     this.payments=new Payments(store,{publicUrl:this.publicUrl,...paymentOptions,onOrderCompleted:(order,wallet)=>this.notifyOrderCompleted(order,wallet),onRedeemCompleted:(record,userId,wallet,meta)=>this.notifyRedeemCompleted(record,userId,wallet,meta)});
     this.referrals=new Referrals(store);
     this.retentionMailer=new RetentionMailer(store,{mailer:this.mailer,publicUrl:this.publicUrl});
+    this.botmuxBilling=new BotmuxBilling(this);
+    this.sub2api=new Sub2ApiBridge(store,sub2apiOptions);
   }
   publish(id,type,data){this.emit('event',{assistantId:id,type,data});}
   async init(){await migrateSingleAssistant(this.store,this.dir);this.store.recover();this.schedules.settle();for(const a of this.store.assistants()){const r=await this.runtime(a);if(a.active){await r.channel.start();this.reconcile(a.id,r);this.wake(a.id);this.deliver(a.id);}}this.tickSchedules();this.scheduleTimer=setInterval(()=>this.tickSchedules(),10000);this.scheduleTimer.unref();}
@@ -140,7 +144,7 @@ export class Engine extends EventEmitter {
       const defaultKind=resolveUserHarness(this.store,a.user_id);
       const savedModel=savedAssistantModel(this.store,a.id,defaultKind);
       const savedEffort=savedAssistantEffort(this.store,a.id);
-      const harness=this.harnessFactory({dir:join(dir,'harness'),userId:a.user_id,harness:defaultKind,...(savedModel?{model:savedModel}:{}),...(savedEffort?{reasoningEffort:savedEffort}:{})});
+      const harness=this.harnessFactory({dir:join(dir,'harness'),userId:a.user_id,harness:defaultKind,apiKeyResolver:()=>this.resolveCodexApiKeyForUser(a.user_id),...(savedModel?{model:savedModel}:{}),...(savedEffort?{reasoningEffort:savedEffort}:{})});
       const resolvedKind=harness?.kind||defaultKind;
       if(resolvedKind!==defaultKind){
         const kindModel=savedAssistantModel(this.store,a.id,resolvedKind);
@@ -169,10 +173,49 @@ export class Engine extends EventEmitter {
     r.connectionStop=stopping.finally(()=>{r.connectionStop=null;if(!this.closed&&this.connected(id))this.wake(id);});
     return r.connectionStop;
   }
+  resolveCodexApiKeyForUser(userId){
+    if(!this.sub2api?.enabled||!userId)return null;
+    const owner=this.store.user(userId);
+    if(!owner||owner.role==='guest'||owner.role==='admin')return null;
+    const wallet=this.payments.walletSummary(userId);
+    const quota=this.quotaForUser(owner);
+    return this.sub2api.resolveCodexApiKey(owner,wallet,quota);
+  }
   quotaForUser(user,now=Date.now()){
     if(!user)return null;
     const access=this.payments.checkAccess(user,now);
-    return summarizeUserQuota(this.store.db,user,{now,tier:access.tier,exempt:access.exempt,topupMicroUsd:access.topupMicroUsd,policy:this.payments.quotaPolicy()});
+    const base=summarizeUserQuota(this.store.db,user,{now,tier:access.tier,exempt:access.exempt,topupMicroUsd:access.topupMicroUsd,policy:this.payments.quotaPolicy()});
+    if(this.sub2api?.enabled&&user.role!=='guest'&&!access.exempt){
+      const live=this.sub2api.getLiveState(user);
+      if(live?.linked&&live.reachable){
+        const usedMicro=Math.max(base.usedMicroUsd,live.subscription?.usedMicroUsd||0);
+        const topupMicro=Math.max(0,Number(live.balanceMicroUsd)||0);
+        const limitMicro=base.limitMicroUsd;
+        const periodRemMicro=Math.max(0,limitMicro-usedMicro);
+        const totalRemMicro=periodRemMicro+topupMicro;
+        const pct=limitMicro>0?Math.min(100,Math.round((usedMicro/limitMicro)*100)):0;
+        return {
+          ...base,
+          usedMicroUsd:usedMicro,
+          usedUsd:Math.round((usedMicro/1e6)*10000)/10000,
+          periodRemainingMicroUsd:periodRemMicro,
+          periodRemainingUsd:Math.round((periodRemMicro/1e6)*10000)/10000,
+          topupMicroUsd:topupMicro,
+          topupUsd:live.balanceUsd,
+          totalRemainingMicroUsd:totalRemMicro,
+          totalRemainingUsd:Math.round((totalRemMicro/1e6)*10000)/10000,
+          used:Math.round(usedMicro/1000),
+          remaining:Math.round(totalRemMicro/1000),
+          percent:pct,
+          nearLimit:Boolean(base.enabled&&usedMicro>=Math.round(limitMicro*0.8)&&periodRemMicro>0),
+          usingTopup:Boolean(base.enabled&&periodRemMicro<=0&&topupMicro>0),
+          exceeded:Boolean(base.enabled&&totalRemMicro<=0),
+          sub2apiLinked:true,
+          sub2apiBalanceUsd:live.balanceUsd,
+        };
+      }
+    }
+    return base;
   }
   weeklyQuotaForUser(user,now=Date.now()){return this.quotaForUser(user,now);}
   snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0,tierAccess=resolveUserTierAccess(this,this.store,a?.user_id),curModel=assistantModel(this.store,id,r,tierAccess),curHarness=harnessKindFor(r,this.store,id),quota=owner?this.quotaForUser(owner):null;return {...a,harness:curHarness,harnessOverride:a?userHarnessOverride(this.store,a.user_id):null,model:curModel,effort:assistantEffort(this.store,id,r),defaultEffort:defaultReasoningEffort(),modelPricing:modelPricing(curModel),usageSummary:assistantCreditPreview(this.store.db,id),quota,weeklyQuota:quota,wallet:owner?this.payments.walletSummary(owner.id):null,canSwitchModel:canAssistantSwitchModel(this.store,id),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
@@ -188,7 +231,7 @@ export class Engine extends EventEmitter {
           await r.harness.close().catch(()=>{});
           const savedModel=savedAssistantModel(this.store,a.id,result.harness);
           const savedEffort=savedAssistantEffort(this.store,a.id);
-          const nextHarness=this.harnessFactory({dir:join(this.dir,'assistants',a.id,'harness'),userId:a.user_id,harness:result.harness,...(savedModel?{model:savedModel}:{}),...(savedEffort?{reasoningEffort:savedEffort}:{})});
+          const nextHarness=this.harnessFactory({dir:join(this.dir,'assistants',a.id,'harness'),userId:a.user_id,harness:result.harness,apiKeyResolver:()=>this.resolveCodexApiKeyForUser(a.user_id),...(savedModel?{model:savedModel}:{}),...(savedEffort?{reasoningEffort:savedEffort}:{})});
           const resolvedKind=nextHarness?.kind||result.harness;
           if(resolvedKind!==result.harness){
             const kindModel=savedAssistantModel(this.store,a.id,resolvedKind);
@@ -681,12 +724,14 @@ export class Engine extends EventEmitter {
   }
   settleTurnQuota(id,owner,{usageSeq,usedModel,usedHarness,jobId,usage}){
     try{
+      if(this.sub2api?.enabled&&owner?.id)this.sub2api.invalidateCache(owner.id);
       const turnMicro=calculateCostMicroUsd({model:usedModel,...usage});
       if(turnMicro<=0)return;
       const quotaAfter=this.quotaForUser(owner);
       if(!quotaAfter?.enabled||quotaAfter.exempt)return;
-      // Deduct only the overflow above period quota from permanent top-up pack
-      if(quotaAfter.usedMicroUsd>quotaAfter.limitMicroUsd&&quotaAfter.topupMicroUsd>0){
+      // If user is linked to Sub2API on codex harness, Sub2API deducts users.balance directly via bal_key; avoid double-deducting local wallet.
+      const sub2Direct=Boolean(this.sub2api?.enabled&&usedHarness==='codex'&&this.sub2api.getLink(owner.id));
+      if(!sub2Direct&&quotaAfter.usedMicroUsd>quotaAfter.limitMicroUsd&&quotaAfter.topupMicroUsd>0){
         const overflow=Math.min(turnMicro,quotaAfter.usedMicroUsd-quotaAfter.limitMicroUsd);
         if(overflow>0){
           this.payments.deductTopupOverflow(owner.id,{usageSeq,overflowMicroUsd:overflow,model:usedModel,harness:usedHarness,jobId});
@@ -715,6 +760,13 @@ export class Engine extends EventEmitter {
   notifyOrderCompleted(order,wallet){
     if(!order?.user_id)return;
     const isTopup=order.plan_kind==='topup'||Number(order.topup_micro_usd)>0;
+    if(this.sub2api?.enabled){
+      const owner=this.store.user(order.user_id);
+      try{
+        if(isTopup)this.sub2api.syncCreditBalance(owner,{addUsd:(Number(order.topup_micro_usd)||0)/1e6,refId:`order:${order.id}`,note:order.plan_name,wallet});
+        else this.sub2api.syncRedeemMembership(owner,{tier:order.plan_tier||wallet?.tier,planExpiresAt:wallet?.planExpiresAt});
+      }catch{}
+    }
     const text=isTopup
       ?`✅ 永久加油包到账：${order.plan_name}（+${formatUsd((Number(order.topup_micro_usd)||0)/1e6)}）\n当前永久加油包余额：${formatUsd(wallet?.topupUsd||0)}（永不过期，周期额度用完后自动抵扣）。`
       :`✅ 月卡开通成功：${order.plan_name}（+${Number(order.duration_days)||30} 天）\n当前等级：${wallet?.tierLabel||'月卡会员'} · 到期时间：${wallet?.planExpiresLabel||'已生效'}（剩余 ${wallet?.remainingDays??30} 天）\n现在可以直接继续使用助手并切换高阶模型了。`;
@@ -736,6 +788,13 @@ export class Engine extends EventEmitter {
   notifyRedeemCompleted(record,userId,wallet,{source='web'}={}){
     if(!userId||!record?.id)return;
     const isTopup=record.kind==='topup';
+    if(this.sub2api?.enabled){
+      const owner=this.store.user(userId);
+      try{
+        if(isTopup)this.sub2api.syncCreditBalance(owner,{addUsd:record.topupUsd,refId:`redeem:${record.id}`,note:record.planName,wallet});
+        else this.sub2api.syncRedeemMembership(owner,{tier:record.tier||wallet?.tier,planExpiresAt:wallet?.planExpiresAt});
+      }catch{}
+    }
     const text=isTopup
       ?`✅ 永久加油包兑换成功：${record.planName}（+${formatUsd(record.topupUsd)}）\n当前永久加油包余额：${formatUsd(wallet?.topupUsd||0)}（永不过期）。`
       :`✅ 月卡兑换成功：${record.planName}（+${Number(record.durationDays)||30} 天）${record.conversionNote?`\n${record.conversionNote}`:''}\n当前等级：${wallet?.tierLabel||'月卡会员'} · 到期时间：${wallet?.planExpiresLabel||record.planExpiresLabel||'已生效'}（剩余 ${wallet?.remainingDays??30} 天）\n现在可以直接切换对应模型继续使用了。`;
@@ -774,9 +833,23 @@ export class Engine extends EventEmitter {
       }
     };
     if(outcome.inviteeDays>0){
+      if(this.sub2api?.enabled){
+        try{
+          const invitee=this.store.user(outcome.inviteeUserId);
+          const w=this.payments.walletSummary(outcome.inviteeUserId);
+          this.sub2api.syncRedeemMembership(invitee,{tier:w?.tier||'pro',planExpiresAt:w?.planExpiresAt});
+        }catch{}
+      }
       pushNotice(outcome.inviteeUserId,`referral-invitee:${outcome.referralId}`,`🎁 好友邀请新人礼已到账：已为你开通 ${outcome.inviteeDays} 天「标准月卡 Pro」体验（每周 $20 额度，解锁 Luna / Terra / Sol）。发送 /modellist 立即体验！`);
     }
     if(outcome.inviterUsd>0){
+      if(this.sub2api?.enabled){
+        try{
+          const inviter=this.store.user(outcome.inviterUserId);
+          const w=this.payments.walletSummary(outcome.inviterUserId);
+          this.sub2api.syncCreditBalance(inviter,{addUsd:outcome.inviterUsd,refId:`referral-inviter:${outcome.referralId}`,note:`好友邀请奖励（${outcome.inviteeUsername}）`,wallet:w});
+        }catch{}
+      }
       pushNotice(outcome.inviterUserId,`referral-inviter:${outcome.referralId}`,`🎉 邀请奖励已到账：好友 ${outcome.inviteeUsername} 已完成注册并连接微信，为你发放 +${formatUsd(outcome.inviterUsd)} 永久加油包（永不过期）。发送 /invite 查看邀请记录。`);
     }
   }

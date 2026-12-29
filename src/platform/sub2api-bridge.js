@@ -1,0 +1,644 @@
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { AppError } from './store.js';
+import { microToUsd, usdToMicro } from './credits.js';
+
+const nowIso = (ms = Date.now()) => new Date(ms).toISOString();
+const LIVE_CACHE_TTL_MS = 5000;
+
+function sqlStr(value) {
+  if (value === null || value === undefined) return 'NULL';
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+function sqlNum(value, decimals = 8) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '0';
+  return n.toFixed(decimals);
+}
+
+function sqlInt(value) {
+  const n = Math.trunc(Number(value));
+  if (!Number.isFinite(n)) throw new Error(`Invalid integer SQL value: ${value}`);
+  return String(n);
+}
+
+function generateSub2ApiKey() {
+  return `sk-${randomBytes(32).toString('hex')}`;
+}
+
+function maskKey(key) {
+  if (!key || key.length < 12) return key || '';
+  return `${key.slice(0, 8)}…${key.slice(-6)}`;
+}
+
+let cachedPostgresIds = null;
+function getPostgresIds() {
+  if (cachedPostgresIds !== null) return cachedPostgresIds;
+  try {
+    if (typeof process.getuid === 'function' && process.getuid() === 0) {
+      const uid = Number(execFileSync('id', ['-u', 'postgres'], { encoding: 'utf8', timeout: 2000 }).trim());
+      const gid = Number(execFileSync('id', ['-g', 'postgres'], { encoding: 'utf8', timeout: 2000 }).trim());
+      if (Number.isInteger(uid) && Number.isInteger(gid)) {
+        cachedPostgresIds = { uid, gid };
+        return cachedPostgresIds;
+      }
+    }
+  } catch {}
+  cachedPostgresIds = false;
+  return cachedPostgresIds;
+}
+
+function defaultPgRunner(sql, { dbName = 'sub2api', timeoutMs = 10000 } = {}) {
+  const pgIds = getPostgresIds();
+  const baseOpts = { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, input: String(sql || '') };
+  const out = pgIds
+    ? execFileSync('psql', ['-q', '-v', 'ON_ERROR_STOP=1', '-t', '-A', '-d', dbName], { ...baseOpts, uid: pgIds.uid, gid: pgIds.gid })
+    : execFileSync('sudo', ['-u', 'postgres', 'psql', '-q', '-v', 'ON_ERROR_STOP=1', '-t', '-A', '-d', dbName], baseOpts);
+  return String(out || '').trim();
+}
+
+function defaultRedisEvictor(keys = []) {
+  const redisKeys = [...new Set(keys.filter(Boolean).map(k => `apikey:auth:${createHash('sha256').update(String(k)).digest('hex')}`))];
+  if (!redisKeys.length) return;
+  try {
+    execFileSync('redis-cli', ['DEL', ...redisKeys], { encoding: 'utf8', timeout: 2000, stdio: 'ignore' });
+  } catch {}
+}
+
+function parseGroupConfig(env = process.env) {
+  return {
+    freeGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_FREE_GROUP_ID) || 16),
+    proGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_PRO_GROUP_ID) || 17),
+    maxGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_MAX_GROUP_ID) || 18),
+    balanceGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_BALANCE_GROUP_ID) || 8),
+    extProWeeklyCapUsd: Math.max(0, Number(env.PLATFORM_SUB2API_EXT_PRO_WEEKLY_USD ?? 5)),
+    extMaxWeeklyCapUsd: Math.max(0, Number(env.PLATFORM_SUB2API_EXT_MAX_WEEKLY_USD ?? 12)),
+    publicBaseUrl: String(env.PLATFORM_SUB2API_PUBLIC_URL || 'https://sub2api.wakaka007.cn').replace(/\/+$/, ''),
+    dbName: String(env.PLATFORM_SUB2API_DB || 'sub2api').trim() || 'sub2api',
+  };
+}
+
+export class Sub2ApiBridge {
+  constructor(store, { env = process.env, pgRunner = null, redisEvictor = null } = {}) {
+    this.store = store;
+    this.db = store.db;
+    this.env = env;
+    this.pgRunner = pgRunner || defaultPgRunner;
+    this.redisEvictor = redisEvictor || (pgRunner ? () => {} : defaultRedisEvictor);
+    this.liveCache = new Map(); // userId -> { state, fetchedAt }
+    this.initSchema();
+  }
+
+  evictKeys(keys = []) {
+    try {
+      this.redisEvictor(keys);
+    } catch {}
+  }
+
+  get enabled() {
+    const raw = String(this.env.PLATFORM_SUB2API_SYNC || '').trim().toLowerCase();
+    return ['1', 'true', 'yes', 'on'].includes(raw);
+  }
+
+  config() {
+    return parseGroupConfig(this.env);
+  }
+
+  initSchema() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS sub2api_links(
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        sub2api_user_id INTEGER NOT NULL UNIQUE,
+        sub2api_email TEXT NOT NULL,
+        sub_key TEXT NOT NULL,
+        ext_sub_key TEXT NOT NULL,
+        bal_key TEXT NOT NULL,
+        active_tier TEXT NOT NULL DEFAULT 'free',
+        active_group_id INTEGER NOT NULL,
+        synced_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sub2api_sync_ledger(
+        ref_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        sub2api_user_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        amount_usd REAL NOT NULL DEFAULT 0,
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+    `);
+  }
+
+  runSql(sql) {
+    const cfg = this.config();
+    return this.pgRunner(sql, { dbName: cfg.dbName });
+  }
+
+  queryJson(sql) {
+    const raw = this.runSql(sql);
+    if (!raw || raw === 'null') return null;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      // psql may output multiple lines if transaction/notice present; take last JSON line
+      const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (lines[i].startsWith('{') || lines[i].startsWith('[')) {
+          return JSON.parse(lines[i]);
+        }
+      }
+      return null;
+    }
+  }
+
+  getLink(userId) {
+    if (!userId) return null;
+    return this.db.prepare('SELECT * FROM sub2api_links WHERE user_id=?').get(userId) || null;
+  }
+
+  invalidateCache(userId) {
+    if (userId) this.liveCache.delete(userId);
+    else this.liveCache.clear();
+  }
+
+  groupIdForTier(tier) {
+    const cfg = this.config();
+    if (tier === 'max') return cfg.maxGroupId;
+    if (tier === 'pro') return cfg.proGroupId;
+    return cfg.freeGroupId;
+  }
+
+  extWeeklyCapForTier(tier) {
+    const cfg = this.config();
+    if (tier === 'max') return cfg.extMaxWeeklyCapUsd;
+    if (tier === 'pro') return cfg.extProWeeklyCapUsd;
+    return 0;
+  }
+
+  tierForGroupId(groupId) {
+    const cfg = this.config();
+    const id = Number(groupId);
+    if (id === cfg.maxGroupId) return 'max';
+    if (id === cfg.proGroupId) return 'pro';
+    return 'free';
+  }
+
+  summaryCounts() {
+    const row = this.db.prepare('SELECT COUNT(*) AS n FROM sub2api_links').get();
+    return {
+      enabled: this.enabled,
+      linkedUsers: Number(row?.n) || 0,
+      baseUrl: `${this.config().publicBaseUrl}/v1`,
+    };
+  }
+
+  // Ensure a registered wxbot user has a linked sub2api user, 3 managed keys, and active subscription row.
+  ensureUserLinked(wxUser, wallet = null, { forceSync = false } = {}) {
+    if (!this.enabled) return null;
+    if (!wxUser || wxUser.role === 'guest') return null;
+
+    const cfg = this.config();
+    const tier = wallet?.active ? (wallet.tier === 'pro' ? 'pro' : 'max') : 'free';
+    const targetGroupId = this.groupIdForTier(tier);
+    const expiresIso = wallet?.active && wallet.planExpiresAt
+      ? new Date(Number(wallet.planExpiresAt)).toISOString()
+      : new Date(Date.now() + 3650 * 86400000).toISOString();
+
+    const existing = this.getLink(wxUser.id);
+    if (existing && !forceSync && existing.active_tier === tier && existing.active_group_id === targetGroupId) {
+      return existing;
+    }
+
+    let sub2UserId = existing?.sub2api_user_id || null;
+    let sub2Email = existing?.sub2api_email || '';
+
+    // 1. Find or create sub2api user
+    if (!sub2UserId) {
+      const normalizedEmail = typeof wxUser.email === 'string' && wxUser.email.trim()
+        ? wxUser.email.trim().toLowerCase()
+        : '';
+      if (normalizedEmail) {
+        const found = this.queryJson(`
+          SELECT row_to_json(t) FROM (
+            SELECT id, email FROM users WHERE deleted_at IS NULL AND lower(email) = ${sqlStr(normalizedEmail)} LIMIT 1
+          ) t;
+        `);
+        if (found?.id) {
+          // Avoid colliding with another wxbot user already bound to this sub2api user
+          const owner = this.db.prepare('SELECT user_id FROM sub2api_links WHERE sub2api_user_id=?').get(Number(found.id));
+          if (!owner || owner.user_id === wxUser.id) {
+            sub2UserId = Number(found.id);
+            sub2Email = String(found.email);
+          }
+        }
+      }
+      if (!sub2UserId) {
+        const synthEmail = normalizedEmail || `wxbot-${wxUser.id.slice(0, 12)}@wxbot.local`;
+        // Ensure uniqueness if synth email somehow collided
+        const created = this.queryJson(`
+          INSERT INTO users (email, password_hash, role, balance, concurrency, status, username, notes, signup_source, created_at, updated_at)
+          VALUES (
+            ${sqlStr(synthEmail)},
+            ${sqlStr('!wxbot-managed-' + randomUUID())},
+            'user',
+            0,
+            5,
+            'active',
+            ${sqlStr(String(wxUser.username || '').slice(0, 80))},
+            ${sqlStr(`wxbot auto-provisioned user ${wxUser.id}`)},
+            'email',
+            now(),
+            now()
+          )
+          ON CONFLICT (email) WHERE deleted_at IS NULL DO UPDATE SET updated_at = now()
+          RETURNING json_build_object('id', id, 'email', email);
+        `);
+        if (!created?.id) throw new Error('创建 Sub2API 关联账号失败');
+        sub2UserId = Number(created.id);
+        sub2Email = String(created.email);
+      }
+    }
+
+    // 2. Ensure 3 API keys exist in sub2api
+    const subKey = existing?.sub_key || generateSub2ApiKey();
+    const extSubKey = existing?.ext_sub_key || generateSub2ApiKey();
+    const balKey = existing?.bal_key || generateSub2ApiKey();
+    const extStatus = tier === 'free' ? 'inactive' : 'active';
+    const extWeeklyCap = this.extWeeklyCapForTier(tier);
+
+    const allWxGroups = [cfg.freeGroupId, cfg.proGroupId, cfg.maxGroupId];
+    const otherWxGroups = allWxGroups.filter(gid => gid !== targetGroupId);
+
+    this.runSql(`
+      BEGIN;
+
+      -- Grant allowed groups (active subscription group + balance group #8)
+      INSERT INTO user_allowed_groups (user_id, group_id)
+      VALUES (${sqlInt(sub2UserId)}, ${sqlInt(targetGroupId)}), (${sqlInt(sub2UserId)}, ${sqlInt(cfg.balanceGroupId)})
+      ON CONFLICT DO NOTHING;
+
+      -- Deactivate other wxbot tier subscriptions so only the current tier is active
+      UPDATE user_subscriptions
+      SET status = 'expired', updated_at = now()
+      WHERE user_id = ${sqlInt(sub2UserId)}
+        AND group_id IN (${otherWxGroups.map(sqlInt).join(',')})
+        AND deleted_at IS NULL
+        AND status = 'active';
+
+      -- Upsert active subscription for current tier
+      INSERT INTO user_subscriptions (user_id, group_id, starts_at, expires_at, status, notes, assigned_at, created_at, updated_at)
+      VALUES (${sqlInt(sub2UserId)}, ${sqlInt(targetGroupId)}, now(), ${sqlStr(expiresIso)}::timestamptz, 'active', ${sqlStr(`wxbot:${tier}`)}, now(), now(), now())
+      ON CONFLICT (user_id, group_id) WHERE deleted_at IS NULL
+      DO UPDATE SET
+        expires_at = GREATEST(user_subscriptions.expires_at, EXCLUDED.expires_at),
+        status = 'active',
+        notes = EXCLUDED.notes,
+        updated_at = now();
+
+      -- Ensure internal wxbot subscription key
+      INSERT INTO api_keys (user_id, key, name, group_id, status, created_at, updated_at)
+      SELECT ${sqlInt(sub2UserId)}, ${sqlStr(subKey)}, 'wxbot-internal-sub', ${sqlInt(targetGroupId)}, 'active', now(), now()
+      WHERE NOT EXISTS (SELECT 1 FROM api_keys WHERE key = ${sqlStr(subKey)} AND deleted_at IS NULL);
+
+      UPDATE api_keys
+      SET group_id = ${sqlInt(targetGroupId)}, status = 'active', updated_at = now()
+      WHERE key = ${sqlStr(subKey)} AND user_id = ${sqlInt(sub2UserId)} AND deleted_at IS NULL;
+
+      -- Ensure external subscription key (capped weekly for Pro/Max; inactive for Free)
+      INSERT INTO api_keys (user_id, key, name, group_id, status, rate_limit_7d, created_at, updated_at)
+      SELECT ${sqlInt(sub2UserId)}, ${sqlStr(extSubKey)}, 'wxbot-external-sub', ${sqlInt(targetGroupId)}, ${sqlStr(extStatus)}, ${sqlNum(extWeeklyCap, 8)}, now(), now()
+      WHERE NOT EXISTS (SELECT 1 FROM api_keys WHERE key = ${sqlStr(extSubKey)} AND deleted_at IS NULL);
+
+      UPDATE api_keys
+      SET group_id = ${sqlInt(targetGroupId)},
+          status = ${sqlStr(extStatus)},
+          rate_limit_7d = ${sqlNum(extWeeklyCap, 8)},
+          updated_at = now()
+      WHERE key = ${sqlStr(extSubKey)} AND user_id = ${sqlInt(sub2UserId)} AND deleted_at IS NULL;
+
+      -- Ensure permanent balance key (codex group #8, uncapped)
+      INSERT INTO api_keys (user_id, key, name, group_id, status, created_at, updated_at)
+      SELECT ${sqlInt(sub2UserId)}, ${sqlStr(balKey)}, 'wxbot-balance', ${sqlInt(cfg.balanceGroupId)}, 'active', now(), now()
+      WHERE NOT EXISTS (SELECT 1 FROM api_keys WHERE key = ${sqlStr(balKey)} AND deleted_at IS NULL);
+
+      UPDATE api_keys
+      SET group_id = ${sqlInt(cfg.balanceGroupId)}, status = 'active', updated_at = now()
+      WHERE key = ${sqlStr(balKey)} AND user_id = ${sqlInt(sub2UserId)} AND deleted_at IS NULL;
+
+      COMMIT;
+    `);
+
+    const ts = nowIso();
+    this.db.prepare(`
+      INSERT INTO sub2api_links(user_id, sub2api_user_id, sub2api_email, sub_key, ext_sub_key, bal_key, active_tier, active_group_id, synced_at, created_at, updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(user_id) DO UPDATE SET
+        sub2api_user_id=excluded.sub2api_user_id,
+        sub2api_email=excluded.sub2api_email,
+        sub_key=excluded.sub_key,
+        ext_sub_key=excluded.ext_sub_key,
+        bal_key=excluded.bal_key,
+        active_tier=excluded.active_tier,
+        active_group_id=excluded.active_group_id,
+        synced_at=excluded.synced_at,
+        updated_at=excluded.updated_at
+    `).run(wxUser.id, sub2UserId, sub2Email, subKey, extSubKey, balKey, tier, targetGroupId, ts, existing?.created_at || ts, ts);
+
+    // Migrate any pre-existing unspent wxbot local top-up balance once (idempotent)
+    const localTopupUsd = Number(wallet?.topupUsd) || 0;
+    if (localTopupUsd > 0) {
+      this.syncCreditBalance(wxUser, {
+        addUsd: localTopupUsd,
+        refId: `migrate-topup:${wxUser.id}`,
+        note: '迁移 wxbot 存量永久加油包余额至 Sub2API',
+      });
+    }
+
+    this.evictKeys([subKey, extSubKey, balKey]);
+    this.invalidateCache(wxUser.id);
+    return this.getLink(wxUser.id);
+  }
+
+  // Bind a wxbot user to an EXISTING sub2api account by proving ownership with one of its active sk-... keys.
+  bindByExistingApiKey(wxUser, rawApiKey, wallet = null) {
+    if (!this.enabled) throw new AppError(503, 'Sub2API 额度互通尚未启用');
+    if (!wxUser || wxUser.role === 'guest') {
+      throw new AppError(403, '游客账号请先绑定正式账号后再关联 Sub2API', 'GUEST_BIND_REQUIRED');
+    }
+    const key = String(rawApiKey || '').trim();
+    if (!key.startsWith('sk-') || key.length < 20) {
+      throw new AppError(400, '请输入有效的 Sub2API API Key（以 sk- 开头）', 'INVALID_SUB2API_KEY');
+    }
+
+    const found = this.queryJson(`
+      SELECT row_to_json(t) FROM (
+        SELECT u.id AS user_id, u.email, u.status AS user_status, k.status AS key_status
+        FROM api_keys k
+        JOIN users u ON u.id = k.user_id
+        WHERE k.key = ${sqlStr(key)} AND k.deleted_at IS NULL AND u.deleted_at IS NULL
+        LIMIT 1
+      ) t;
+    `);
+    if (!found?.user_id) {
+      throw new AppError(404, '未在 Sub2API 找到该 API Key，请确认复制完整且未删除', 'SUB2API_KEY_NOT_FOUND');
+    }
+    if (found.user_status !== 'active' || found.key_status !== 'active') {
+      throw new AppError(403, '该 Sub2API 账号或 Key 当前未处于启用状态');
+    }
+
+    const targetSub2UserId = Number(found.user_id);
+    const conflict = this.db.prepare('SELECT user_id FROM sub2api_links WHERE sub2api_user_id=?').get(targetSub2UserId);
+    if (conflict && conflict.user_id !== wxUser.id) {
+      throw new AppError(409, '该 Sub2API 账号已绑定到其他 wxbot 账号，如需迁移请联系管理员', 'SUB2API_ALREADY_BOUND');
+    }
+
+    const prev = this.getLink(wxUser.id);
+    // If previously auto-created a synthetic @wxbot.local user, merge any remaining balance cleanly into the real target user
+    if (prev && prev.sub2api_user_id !== targetSub2UserId) {
+      const prevBal = this.queryJson(`SELECT row_to_json(t) FROM (SELECT email, balance FROM users WHERE id = ${sqlInt(prev.sub2api_user_id)} AND deleted_at IS NULL) t;`);
+      const carry = Number(prevBal?.balance) || 0;
+      if (prevBal?.email?.endsWith('@wxbot.local') && carry > 0) {
+        this.runSql(`
+          BEGIN;
+          UPDATE users SET balance = 0, updated_at = now() WHERE id = ${sqlInt(prev.sub2api_user_id)};
+          UPDATE users SET balance = balance + ${sqlNum(carry, 8)}, total_recharged = total_recharged + ${sqlNum(carry, 8)}, updated_at = now() WHERE id = ${sqlInt(targetSub2UserId)};
+          COMMIT;
+        `);
+      }
+      if (prevBal?.email?.endsWith('@wxbot.local')) {
+        this.runSql(`
+          UPDATE api_keys SET status = 'inactive', updated_at = now()
+          WHERE user_id = ${sqlInt(prev.sub2api_user_id)} AND deleted_at IS NULL;
+        `);
+        this.evictKeys([prev.sub_key, prev.ext_sub_key, prev.bal_key]);
+      }
+      // Remove old managed link so ensureUserLinked provisions clean keys on the real targetSub2UserId
+      this.db.prepare('DELETE FROM sub2api_links WHERE user_id=?').run(wxUser.id);
+    }
+
+    // Pre-insert link pointing to targetSub2UserId with fresh managed keys, then run ensureUserLinked(forceSync=true)
+    const ts = nowIso();
+    const cfg = this.config();
+    const tier = wallet?.active ? (wallet.tier === 'pro' ? 'pro' : 'max') : 'free';
+    const targetGroupId = this.groupIdForTier(tier);
+    const existingAfter = this.getLink(wxUser.id);
+    if (!existingAfter) {
+      this.db.prepare(`
+        INSERT INTO sub2api_links(user_id, sub2api_user_id, sub2api_email, sub_key, ext_sub_key, bal_key, active_tier, active_group_id, synced_at, created_at, updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)
+      `).run(
+        wxUser.id,
+        targetSub2UserId,
+        String(found.email || ''),
+        generateSub2ApiKey(),
+        generateSub2ApiKey(),
+        generateSub2ApiKey(),
+        tier,
+        targetGroupId,
+        ts,
+        ts,
+        ts
+      );
+    }
+    this.ensureUserLinked(wxUser, wallet, { forceSync: true });
+    this.store.audit(wxUser.id, 'sub2api-bound', `sub2api_user:${targetSub2UserId}`);
+    return this.getLiveState(wxUser, wallet, { forceRefresh: true });
+  }
+
+  syncRedeemMembership(wxUser, { tier, planExpiresAt }) {
+    if (!this.enabled || !wxUser || wxUser.role === 'guest') return null;
+    const wallet = {
+      active: Boolean(planExpiresAt && Number(planExpiresAt) > Date.now()),
+      tier: tier === 'pro' ? 'pro' : 'max',
+      planExpiresAt: Number(planExpiresAt),
+    };
+    return this.ensureUserLinked(wxUser, wallet, { forceSync: true });
+  }
+
+  syncCreditBalance(wxUser, { addUsd, refId, note = '', wallet = null } = {}) {
+    if (!this.enabled || !wxUser || wxUser.role === 'guest') return { synced: false };
+    const amount = Math.round((Number(addUsd) || 0) * 10000) / 10000;
+    if (amount <= 0) return { synced: false };
+    const ref = String(refId || `credit:${randomUUID()}`);
+
+    const dup = this.db.prepare('SELECT ref_id FROM sub2api_sync_ledger WHERE ref_id=?').get(ref);
+    if (dup) return { synced: false, duplicate: true };
+
+    const link = this.ensureUserLinked(wxUser, wallet);
+    if (!link) return { synced: false };
+
+    this.runSql(`
+      UPDATE users
+      SET balance = balance + ${sqlNum(amount, 8)},
+          total_recharged = total_recharged + ${sqlNum(amount, 8)},
+          updated_at = now()
+      WHERE id = ${sqlInt(link.sub2api_user_id)} AND deleted_at IS NULL;
+    `);
+    this.db.prepare(
+      'INSERT OR IGNORE INTO sub2api_sync_ledger(ref_id, user_id, sub2api_user_id, kind, amount_usd, note, created_at) VALUES(?,?,?,?,?,?,?)'
+    ).run(ref, wxUser.id, link.sub2api_user_id, 'credit_balance', amount, String(note || ''), nowIso());
+
+    this.evictKeys([link.sub_key, link.ext_sub_key, link.bal_key]);
+    this.invalidateCache(wxUser.id);
+    return { synced: true, amountUsd: amount, sub2apiUserId: link.sub2api_user_id };
+  }
+
+  getLiveState(wxUser, wallet = null, { forceRefresh = false } = {}) {
+    const cfg = this.config();
+    if (!this.enabled || !wxUser || wxUser.role === 'guest') {
+      return {
+        enabled: this.enabled,
+        linked: false,
+        baseUrl: `${cfg.publicBaseUrl}/v1`,
+        portalUrl: cfg.publicBaseUrl,
+      };
+    }
+
+    const link = this.getLink(wxUser.id);
+    if (!link) {
+      return {
+        enabled: true,
+        linked: false,
+        baseUrl: `${cfg.publicBaseUrl}/v1`,
+        portalUrl: cfg.publicBaseUrl,
+        extCaps: { proWeeklyUsd: cfg.extProWeeklyCapUsd, maxWeeklyUsd: cfg.extMaxWeeklyCapUsd },
+      };
+    }
+
+    const cached = this.liveCache.get(wxUser.id);
+    if (!forceRefresh && cached && (Date.now() - cached.fetchedAt) < LIVE_CACHE_TTL_MS) {
+      return cached.state;
+    }
+
+    let row = null;
+    try {
+      row = this.queryJson(`
+        SELECT json_build_object(
+          'email', u.email,
+          'balance', u.balance,
+          'status', u.status,
+          'sub', (
+            SELECT json_build_object(
+              'group_id', s.group_id,
+              'status', s.status,
+              'expires_at', s.expires_at,
+              'daily_usage_usd', s.daily_usage_usd,
+              'weekly_usage_usd', s.weekly_usage_usd,
+              'daily_limit_usd', g.daily_limit_usd,
+              'weekly_limit_usd', g.weekly_limit_usd
+            )
+            FROM user_subscriptions s
+            JOIN groups g ON g.id = s.group_id
+            WHERE s.user_id = u.id AND s.group_id = ${sqlInt(link.active_group_id)} AND s.deleted_at IS NULL
+            LIMIT 1
+          ),
+          'ext_key', (
+            SELECT json_build_object(
+              'status', k.status,
+              'rate_limit_7d', k.rate_limit_7d,
+              'usage_7d', k.usage_7d,
+              'group_id', k.group_id
+            )
+            FROM api_keys k
+            WHERE k.key = ${sqlStr(link.ext_sub_key)} AND k.deleted_at IS NULL
+            LIMIT 1
+          )
+        )
+        FROM users u
+        WHERE u.id = ${sqlInt(link.sub2api_user_id)} AND u.deleted_at IS NULL
+        LIMIT 1;
+      `);
+    } catch {
+      row = null;
+    }
+
+    const balanceUsd = Math.max(0, Math.round((Number(row?.balance) || 0) * 10000) / 10000);
+    const sub = row?.sub || null;
+    const isDaily = link.active_tier === 'free';
+    const subUsedUsd = Math.max(0, Number(isDaily ? sub?.daily_usage_usd : sub?.weekly_usage_usd) || 0);
+    const subLimitUsd = Math.max(0, Number(isDaily ? sub?.daily_limit_usd : sub?.weekly_limit_usd) || 0);
+    const extKeyInfo = row?.ext_key || null;
+    const extActive = Boolean(extKeyInfo?.status === 'active' && link.active_tier !== 'free');
+
+    const state = {
+      enabled: true,
+      linked: true,
+      reachable: Boolean(row),
+      sub2apiUserId: link.sub2api_user_id,
+      sub2apiEmail: row?.email || link.sub2api_email,
+      isSyntheticEmail: String(row?.email || link.sub2api_email || '').endsWith('@wxbot.local'),
+      baseUrl: `${cfg.publicBaseUrl}/v1`,
+      portalUrl: cfg.publicBaseUrl,
+      activeTier: link.active_tier,
+      activeGroupId: link.active_group_id,
+      balanceUsd,
+      balanceMicroUsd: usdToMicro(balanceUsd),
+      subscription: {
+        period: isDaily ? 'daily' : 'weekly',
+        usedUsd: Math.round(subUsedUsd * 10000) / 10000,
+        usedMicroUsd: usdToMicro(subUsedUsd),
+        limitUsd: Math.round(subLimitUsd * 100) / 100,
+        expiresAt: sub?.expires_at || null,
+        status: sub?.status || 'active',
+      },
+      balKey: link.bal_key,
+      balKeyMasked: maskKey(link.bal_key),
+      extSubKey: extActive ? link.ext_sub_key : null,
+      extSubKeyMasked: extActive ? maskKey(link.ext_sub_key) : null,
+      extSubKeyActive: extActive,
+      extSubKeyLimit7dUsd: Number(extKeyInfo?.rate_limit_7d) || this.extWeeklyCapForTier(link.active_tier),
+      extSubKeyUsed7dUsd: Math.round((Number(extKeyInfo?.usage_7d) || 0) * 10000) / 10000,
+      extCaps: { proWeeklyUsd: cfg.extProWeeklyCapUsd, maxWeeklyUsd: cfg.extMaxWeeklyCapUsd },
+    };
+
+    this.liveCache.set(wxUser.id, { state, fetchedAt: Date.now() });
+    return state;
+  }
+
+  // Decide which Sub2API key CodexHarness should use for this user's next turn.
+  resolveCodexApiKey(wxUser, wallet = null, quota = null) {
+    if (!this.enabled || !wxUser || wxUser.role === 'guest' || wxUser.role === 'admin') {
+      return null;
+    }
+    let link = this.getLink(wxUser.id);
+    if (!link) {
+      try {
+        link = this.ensureUserLinked(wxUser, wallet);
+      } catch {
+        return null;
+      }
+    }
+    if (!link) return null;
+
+    // Keep tier group in sync if membership changed or expired
+    const desiredTier = wallet?.active ? (wallet.tier === 'pro' ? 'pro' : 'max') : 'free';
+    if (link.active_tier !== desiredTier) {
+      try {
+        link = this.ensureUserLinked(wxUser, wallet, { forceSync: true }) || link;
+      } catch {}
+    }
+
+    const live = this.getLiveState(wxUser, wallet);
+    const periodExhausted = Boolean(
+      (quota && Number(quota.periodRemainingMicroUsd) <= 0)
+      || (live.subscription?.limitUsd > 0 && live.subscription.usedUsd >= live.subscription.limitUsd)
+    );
+    if (periodExhausted && live.balanceUsd > 0) {
+      return {
+        key: link.bal_key,
+        mode: 'balance',
+        groupId: this.config().balanceGroupId,
+        keyHash: createHash('sha256').update(link.bal_key).digest('hex').slice(0, 16),
+      };
+    }
+    return {
+      key: link.sub_key,
+      mode: 'subscription',
+      groupId: link.active_group_id,
+      keyHash: createHash('sha256').update(link.sub_key).digest('hex').slice(0, 16),
+    };
+  }
+}

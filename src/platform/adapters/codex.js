@@ -89,6 +89,7 @@ export class CodexHarness {
     authFile = process.env.PLATFORM_CODEX_AUTH || '/root/.codex/auth.json',
     authSource = process.env.PLATFORM_CODEX_AUTH_SOURCE,
     providerConfigFile = process.env.PLATFORM_CODEX_PROVIDER_CONFIG,
+    apiKeyResolver = null,
     reasoningEffort = process.env.PLATFORM_CODEX_REASONING_EFFORT,
     idleTimeoutMs = parseIdleMs(process.env.PLATFORM_CODEX_IDLE_MS),
     isolated = true,
@@ -102,6 +103,7 @@ export class CodexHarness {
       authFile,
       authSource,
       providerConfigFile,
+      apiKeyResolver,
       reasoningEffort,
       idleTimeoutMs,
       isolated,
@@ -143,14 +145,15 @@ export class CodexHarness {
     this.idleTimer.unref?.();
   }
 
-  async resolveAuthVersion(home, providerConfig, { cleanUnusedAuth = false } = {}) {
+  async resolveAuthVersion(home, providerConfig, { cleanUnusedAuth = false, keyTag = '' } = {}) {
     const targetAuth = join(home, '.codex', 'auth.json');
+    const suffix = keyTag ? `:key:${keyTag}` : '';
     if (providerConfig && !providerConfig.requiresOpenAiAuth) {
       if (cleanUnusedAuth) await rm(targetAuth, { force: true }).catch(() => {});
-      return `provider:${providerConfig.version}`;
+      return `provider:${providerConfig.version}${suffix}`;
     }
     const base = await syncCodexAuth(this.authFile, targetAuth, { sourceFile: this.authSource });
-    return providerConfig ? `${base}:provider:${providerConfig.version}` : base;
+    return providerConfig ? `${base}:provider:${providerConfig.version}${suffix}` : base;
   }
 
   async prepare({ threadId, onThread, ephemeral = false }) {
@@ -160,7 +163,8 @@ export class CodexHarness {
     await mkdir(join(home, '.codex'), { recursive: true, mode: 0o700 });
     await mkdir(workspace, { recursive: true, mode: 0o700 });
     const providerConfig = await loadCodexProviderConfig(this.providerConfigFile);
-    const authVersion = await this.resolveAuthVersion(home, providerConfig);
+    const resolvedKey = typeof this.apiKeyResolver === 'function' ? await this.apiKeyResolver() : null;
+    const authVersion = await this.resolveAuthVersion(home, providerConfig, { keyTag: resolvedKey?.keyHash || '' });
     const threadParams = {
       cwd: this.cwd || '/workspace',
       model: this.model,
@@ -201,7 +205,8 @@ export class CodexHarness {
     await this.close();
     // A closing CLI may have persisted a refresh; reconcile once more before spawn.
     const latestProviderConfig = await loadCodexProviderConfig(this.providerConfigFile);
-    this.authVersion = await this.resolveAuthVersion(home, latestProviderConfig, { cleanUnusedAuth: true });
+    const latestKey = typeof this.apiKeyResolver === 'function' ? await this.apiKeyResolver() : null;
+    this.authVersion = await this.resolveAuthVersion(home, latestProviderConfig, { cleanUnusedAuth: true, keyTag: latestKey?.keyHash || '' });
     this.sendTools = await installSendTools(home, { visibleHome: '/home/assistant', node: process.execPath });
     await installGrokVideoTools(home);
     if (grokImageEnabled()) await installGrokImageTools(home);
@@ -218,7 +223,7 @@ export class CodexHarness {
     await new Promise(resolve => listener.close(resolve));
     await writeFile(
       join(home, '.codex', 'config.toml'),
-      agentConfig(this.model, proxyPort, { providerConfig: latestProviderConfig, reasoningEffort: this.reasoningEffort }),
+      agentConfig(this.model, proxyPort, { providerConfig: latestProviderConfig, reasoningEffort: this.reasoningEffort, apiKeyOverride: latestKey?.key || null }),
       { mode: 0o600 }
     );
     let command = this.command, args = [], cwd = workspace;

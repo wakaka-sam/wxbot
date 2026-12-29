@@ -1,0 +1,272 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { agentConfig, parseCodexProviderToml } from '../../src/platform/adapters/codex-policy.js';
+import { Sub2ApiBridge } from '../../src/platform/sub2api-bridge.js';
+import { fixture, register, create } from './helpers.js';
+
+function createFakeSub2ApiPg() {
+  let nextUserId = 100;
+  const users = new Map(); // id -> { id, email, balance, total_recharged, status, username }
+  const apiKeys = new Map(); // key -> { user_id, key, name, group_id, status, rate_limit_7d, usage_7d }
+  const subs = new Map(); // `${user_id}:${group_id}` -> { user_id, group_id, status, expires_at, daily_usage_usd, weekly_usage_usd }
+  const groups = new Map([
+    [8, { id: 8, daily_limit_usd: null, weekly_limit_usd: null }],
+    [16, { id: 16, daily_limit_usd: 1, weekly_limit_usd: null }],
+    [17, { id: 17, daily_limit_usd: null, weekly_limit_usd: 20 }],
+    [18, { id: 18, daily_limit_usd: null, weekly_limit_usd: 50 }],
+  ]);
+  const calls = [];
+
+  function runner(sql) {
+    calls.push(sql);
+    const s = sql.trim();
+
+    // 1. Lookup user by lower(email)
+    let m = s.match(/lower\(email\)\s*=\s*'([^']+)'/i);
+    if (m && s.includes('FROM users')) {
+      const target = m[1].toLowerCase();
+      for (const u of users.values()) {
+        if (u.email.toLowerCase() === target) {
+          return JSON.stringify({ id: u.id, email: u.email });
+        }
+      }
+      return '';
+    }
+
+    // 2. Lookup api_key for bindByExistingApiKey (not live state query)
+    m = s.match(/WHERE k\.key = '([^']+)'/);
+    if (m && s.includes('FROM api_keys k') && !s.includes('json_build_object')) {
+      const k = apiKeys.get(m[1]);
+      if (!k) return '';
+      const u = users.get(k.user_id);
+      if (!u) return '';
+      return JSON.stringify({ user_id: u.id, email: u.email, user_status: u.status, key_status: k.status });
+    }
+
+    // 3. Insert new user
+    m = s.match(/INSERT INTO users[\s\S]*?VALUES\s*\(\s*'([^']+)'/);
+    if (m) {
+      const email = m[1];
+      for (const u of users.values()) {
+        if (u.email.toLowerCase() === email.toLowerCase()) {
+          return JSON.stringify({ id: u.id, email: u.email });
+        }
+      }
+      const id = nextUserId++;
+      const rec = { id, email, balance: 0, total_recharged: 0, status: 'active' };
+      users.set(id, rec);
+      return JSON.stringify({ id, email });
+    }
+
+    // 4. Read balance of previous synthetic user
+    m = s.match(/SELECT email, balance FROM users WHERE id = (\d+)/);
+    if (m) {
+      const u = users.get(Number(m[1]));
+      return u ? JSON.stringify({ email: u.email, balance: u.balance }) : '';
+    }
+
+    // 5. Credit user balance
+    m = s.match(/UPDATE users\s+SET balance = balance \+ ([0-9.]+)[\s\S]*?WHERE id = (\d+)/);
+    if (m) {
+      const u = users.get(Number(m[2]));
+      if (u) {
+        u.balance += Number(m[1]);
+        u.total_recharged += Number(m[1]);
+      }
+      return '';
+    }
+
+    // 6. Live state query
+    m = s.match(/WHERE u\.id = (\d+) AND u\.deleted_at IS NULL/);
+    if (m && s.includes('json_build_object')) {
+      const uid = Number(m[1]);
+      const u = users.get(uid);
+      if (!u) return '';
+      const gm = s.match(/s\.group_id = (\d+)/);
+      const gid = gm ? Number(gm[1]) : 16;
+      const sub = subs.get(`${uid}:${gid}`) || null;
+      const g = groups.get(gid) || {};
+      const km = s.match(/k\.key = '([^']+)'/);
+      const extK = km ? apiKeys.get(km[1]) : null;
+      return JSON.stringify({
+        email: u.email,
+        balance: u.balance,
+        status: u.status,
+        sub: sub ? {
+          group_id: sub.group_id,
+          status: sub.status,
+          expires_at: sub.expires_at,
+          daily_usage_usd: sub.daily_usage_usd,
+          weekly_usage_usd: sub.weekly_usage_usd,
+          daily_limit_usd: g.daily_limit_usd,
+          weekly_limit_usd: g.weekly_limit_usd,
+        } : null,
+        ext_key: extK ? {
+          status: extK.status,
+          rate_limit_7d: extK.rate_limit_7d,
+          usage_7d: extK.usage_7d,
+          group_id: extK.group_id,
+        } : null,
+      });
+    }
+
+    // 7. Provision transaction block (subscriptions + 3 api keys)
+    if (s.startsWith('BEGIN;')) {
+      const subM = s.match(/INSERT INTO user_subscriptions[\s\S]*?VALUES \((\d+), (\d+), now\(\), '([^']+)'::timestamptz, 'active'/);
+      if (subM) {
+        const uid = Number(subM[1]);
+        const gid = Number(subM[2]);
+        const exp = subM[3];
+        // Deactivate others
+        for (const [k, v] of subs.entries()) {
+          if (v.user_id === uid && v.group_id !== gid) v.status = 'expired';
+        }
+        const cur = subs.get(`${uid}:${gid}`);
+        subs.set(`${uid}:${gid}`, {
+          user_id: uid,
+          group_id: gid,
+          status: 'active',
+          expires_at: exp,
+          daily_usage_usd: cur?.daily_usage_usd || 0,
+          weekly_usage_usd: cur?.weekly_usage_usd || 0,
+        });
+      }
+
+      const keyRe = /SELECT (\d+), '(sk-[a-f0-9]+)', '([^']+)', (\d+), '([^']+)'(?:, ([0-9.]+))?/g;
+      let km;
+      while ((km = keyRe.exec(s)) !== null) {
+        const [, uidStr, key, name, gidStr, status, limit7d] = km;
+        if (!apiKeys.has(key)) {
+          apiKeys.set(key, {
+            user_id: Number(uidStr),
+            key,
+            name,
+            group_id: Number(gidStr),
+            status,
+            rate_limit_7d: Number(limit7d || 0),
+            usage_7d: 0,
+          });
+        }
+      }
+      const updRe = /UPDATE api_keys\s+SET group_id = (\d+),\s*status = '([^']+)'(?:,\s*rate_limit_7d = ([0-9.]+))?[\s\S]*?WHERE key = '(sk-[a-f0-9]+)'/g;
+      let um;
+      while ((um = updRe.exec(s)) !== null) {
+        const [, gidStr, status, limit7d, key] = um;
+        const rec = apiKeys.get(key);
+        if (rec) {
+          rec.group_id = Number(gidStr);
+          rec.status = status;
+          if (limit7d != null) rec.rate_limit_7d = Number(limit7d);
+        }
+      }
+      return '';
+    }
+
+    return '';
+  }
+
+  return { users, apiKeys, subs, calls, runner };
+}
+
+test('agentConfig apiKeyOverride 精确替换 experimental_bearer_token 且保留其他 provider 配置', () => {
+  const providerConfig = parseCodexProviderToml(`
+model_provider = "OpenAI"
+model = "gpt-6-luna"
+
+[model_providers.OpenAI]
+name = "OpenAI"
+base_url = "https://sub2api.wakaka007.cn/v1"
+requires_openai_auth = false
+experimental_bearer_token = "sk-shared-global-key"
+`);
+  const out = agentConfig('gpt-6-luna', 41234, { providerConfig, apiKeyOverride: 'sk-user-personal-key-999' });
+  assert.match(out, /experimental_bearer_token = "sk-user-personal-key-999"/);
+  assert.doesNotMatch(out, /sk-shared-global-key/);
+  assert.match(out, /base_url = "https:\/\/sub2api\.wakaka007\.cn\/v1"/);
+});
+
+test('Sub2ApiBridge 完整生命周期：自动建号、升级切组与外部周限、幂等充余额、超额自动切余额 Key 及已有 Key 合并', async () => {
+  const f = await fixture();
+  try {
+    const fakePg = createFakeSub2ApiPg();
+    // Seed an existing sub2api user with $30 balance (e.g. 咔咔词元卡)
+    fakePg.users.set(42, { id: 42, email: 'kaka@example.com', balance: 30, total_recharged: 30, status: 'active' });
+    fakePg.apiKeys.set('sk-existing-kaka-key-1234567890abcdef', {
+      user_id: 42,
+      key: 'sk-existing-kaka-key-1234567890abcdef',
+      name: 'my-cli',
+      group_id: 8,
+      status: 'active',
+      rate_limit_7d: 0,
+      usage_7d: 0,
+    });
+
+    const bridge = new Sub2ApiBridge(f.app.store, {
+      env: { PLATFORM_SUB2API_SYNC: '1' },
+      pgRunner: fakePg.runner,
+    });
+
+    const alice = await register(f, 'alice');
+    await create(alice, '爱丽丝助手');
+    const aliceUser = f.app.store.userByName('alice');
+
+    // 1. Free auto-provision: linked to wxbot-free (#16), ext key inactive
+    const link1 = bridge.ensureUserLinked(aliceUser, { active: false, tier: 'free', topupUsd: 0 });
+    assert.equal(link1.active_tier, 'free');
+    assert.equal(link1.active_group_id, 16);
+    const liveFree = bridge.getLiveState(aliceUser, null, { forceRefresh: true });
+    assert.equal(liveFree.linked, true);
+    assert.equal(liveFree.extSubKeyActive, false);
+    assert.equal(liveFree.extSubKey, null);
+    assert.ok(liveFree.balKey.startsWith('sk-'));
+
+    // 2. Upgrade to Pro ($20/wk internal, $5/wk external cap)
+    bridge.syncRedeemMembership(aliceUser, { tier: 'pro', planExpiresAt: Date.now() + 30 * 86400000 });
+    const livePro = bridge.getLiveState(aliceUser, null, { forceRefresh: true });
+    assert.equal(livePro.activeTier, 'pro');
+    assert.equal(livePro.activeGroupId, 17);
+    assert.equal(livePro.extSubKeyActive, true);
+    assert.equal(livePro.extSubKeyLimit7dUsd, 5);
+
+    // 3. Credit $15 permanent top-up (idempotent by refId)
+    const c1 = bridge.syncCreditBalance(aliceUser, { addUsd: 15, refId: 'redeem:r1', note: 'pack_15' });
+    const c2 = bridge.syncCreditBalance(aliceUser, { addUsd: 15, refId: 'redeem:r1', note: 'pack_15' });
+    assert.equal(c1.synced, true);
+    assert.equal(c2.duplicate, true);
+    const liveAfterTopup = bridge.getLiveState(aliceUser, null, { forceRefresh: true });
+    assert.equal(liveAfterTopup.balanceUsd, 15);
+
+    // 4. resolveCodexApiKey uses sub_key when period remaining > 0, switches to bal_key on overflow
+    const kSub = bridge.resolveCodexApiKey(aliceUser, { active: true, tier: 'pro' }, { periodRemainingMicroUsd: 5_000_000 });
+    assert.equal(kSub.mode, 'subscription');
+    const kBal = bridge.resolveCodexApiKey(aliceUser, { active: true, tier: 'pro' }, { periodRemainingMicroUsd: 0 });
+    assert.equal(kBal.mode, 'balance');
+    assert.equal(kBal.key, liveAfterTopup.balKey);
+
+    // 5. Upgrade to Max ($50/wk internal, $12/wk external cap)
+    bridge.syncRedeemMembership(aliceUser, { tier: 'max', planExpiresAt: Date.now() + 30 * 86400000 });
+    const liveMax = bridge.getLiveState(aliceUser, null, { forceRefresh: true });
+    assert.equal(liveMax.activeGroupId, 18);
+    assert.equal(liveMax.extSubKeyLimit7dUsd, 12);
+
+    // 6. Bind to existing Sub2API account (#42 with $30 balance) using its API key
+    const bob = await register(f, 'bob');
+    await create(bob, '鲍勃助手');
+    const bobUser = f.app.store.userByName('bob');
+    const bound = bridge.bindByExistingApiKey(bobUser, 'sk-existing-kaka-key-1234567890abcdef', { active: false, tier: 'free', topupUsd: 0 });
+    assert.equal(bound.sub2apiUserId, 42);
+    assert.equal(bound.sub2apiEmail, 'kaka@example.com');
+    assert.equal(bound.balanceUsd, 30);
+
+    // Another user cannot hijack #42
+    const carol = await register(f, 'carol');
+    await create(carol, '卡罗尔助手');
+    const carolUser = f.app.store.userByName('carol');
+    assert.throws(
+      () => bridge.bindByExistingApiKey(carolUser, 'sk-existing-kaka-key-1234567890abcdef', { active: false, tier: 'free', topupUsd: 0 }),
+      err => err.code === 'SUB2API_ALREADY_BOUND'
+    );
+  } finally {
+    await f.close();
+  }
+});

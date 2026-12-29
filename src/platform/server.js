@@ -288,6 +288,37 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     });
     return send(result.duplicate?200:201,result);
    }
+   // Internal BotMux unified billing sync API (authenticated by dedicated Bearer token).
+   if(url.pathname.startsWith('/api/internal/botmux/')){
+    const ip=req.socket.remoteAddress||'unknown';
+    auth.rate(`botmux-sync:${ip}`,240,60000);
+    let rawToken='';
+    if(typeof req.headers['x-botmux-sync-token']==='string'&&req.headers['x-botmux-sync-token'].trim())rawToken=req.headers['x-botmux-sync-token'].trim();
+    else if(typeof req.headers.authorization==='string'&&/^Bearer\s+(.+)$/i.test(req.headers.authorization.trim())){
+     rawToken=req.headers.authorization.trim().replace(/^Bearer\s+/i,'').trim();
+    }
+    if(!engine.botmuxBilling.syncToken())throw new AppError(503,'BotMux 同步接口尚未配置 PLATFORM_BOTMUX_SYNC_TOKEN','BOTMUX_SYNC_NOT_CONFIGURED');
+    if(!engine.botmuxBilling.verifySyncToken(rawToken))throw new AppError(401,'BotMux 同步接口鉴权失败','BOTMUX_SYNC_UNAUTHORIZED');
+    if(url.pathname==='/api/internal/botmux/quota-states'){
+     if(req.method!=='GET')return send(405,{error:'仅支持 GET 请求'});
+     return send(200,engine.botmuxBilling.quotaStates(url.searchParams.get('larkAppId')||''));
+    }
+    if(url.pathname==='/api/internal/botmux/usage'){
+     if(req.method!=='POST')return send(405,{error:'仅支持 POST 请求'});
+     const rawBuf=await readLimitedBody(req,512*1024,'请求体过大');
+     let payload={};
+     if(rawBuf.length){try{payload=JSON.parse(rawBuf.toString('utf8'));}catch{throw new AppError(400,'请求体 JSON 无效');}}
+     return send(200,engine.botmuxBilling.ingestUsage({larkAppId:payload.larkAppId,events:payload.events}));
+    }
+    if(url.pathname==='/api/internal/botmux/billing-link'){
+     if(req.method!=='POST')return send(405,{error:'仅支持 POST 请求'});
+     const rawBuf=await readLimitedBody(req,32*1024,'请求体过大');
+     let payload={};
+     if(rawBuf.length){try{payload=JSON.parse(rawBuf.toString('utf8'));}catch{throw new AppError(400,'请求体 JSON 无效');}}
+     return send(200,engine.botmuxBilling.createBillingLink({larkAppId:payload.larkAppId,callerOpenId:payload.callerOpenId}));
+    }
+    return send(404,{error:'接口不存在'});
+   }
    // External links may load the public shell. Never exempt API requests or writes.
    const publicGet=req.method==='GET'&&(Object.hasOwn(publicFiles,url.pathname)||isAppRoute(url.pathname));
    if(!publicGet){
@@ -404,6 +435,9 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
      if(!registeredUser?.id)return;
      if(inviteCode)try{engine.referrals.recordPendingReferral(registeredUser.id,inviteCode);}catch{}
      try{engine.referrals.tryFulfillReferral(engine,registeredUser.id);}catch{}
+     if(engine.sub2api?.enabled&&registeredUser.role!=='guest'){
+      try{engine.sub2api.ensureUserLinked(registeredUser,engine.payments.walletSummary(registeredUser.id));}catch{}
+     }
     };
     const requireEmail=resolveEmailRegisterRequired();
     const useEmail=requireEmail||Boolean(typeof body.email==='string'&&body.email.trim());
@@ -494,6 +528,7 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
      return u;
     });
     try{engine.referrals.tryFulfillReferral(engine,user.id);}catch{}
+    if(engine.sub2api?.enabled){try{engine.sub2api.ensureUserLinked(updated,engine.payments.walletSummary(user.id));}catch{}}
     return send(200,{ok:true,user:updated});
    }
    if(path==='/api/account/email/unbind'&&req.method==='POST'){
@@ -516,7 +551,34 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
    }
    if(path==='/api/payments/summary'){
     if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
-    return send(200,await engine.payments.userBillingOverview(user.id));
+    const overview=await engine.payments.userBillingOverview(user.id);
+    const sub2api=engine.sub2api.getLiveState(user,overview.wallet);
+    if(sub2api?.linked&&sub2api.reachable&&overview.wallet){
+     overview.wallet={...overview.wallet,topupUsd:sub2api.balanceUsd,topupMicroUsd:sub2api.balanceMicroUsd,sub2apiLinked:true};
+    }
+    return send(200,{...overview,sub2api});
+   }
+   if(path==='/api/payments/sub2api'){
+    if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
+    const wallet=engine.payments.walletSummary(user.id);
+    return send(200,{sub2api:engine.sub2api.getLiveState(user,wallet,{forceRefresh:url.searchParams.get('refresh')==='1'})});
+   }
+   if(path==='/api/payments/sub2api/provision'){
+    if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
+    if(user.role==='guest')throw new AppError(403,'游客账号请先绑定正式账号后再开通 Sub2API 互通','GUEST_BIND_REQUIRED');
+    if(!engine.sub2api.enabled)throw new AppError(503,'Sub2API 额度互通尚未启用');
+    auth.rate(`sub2api-provision:${user.id}`,10,60000);
+    const wallet=engine.payments.walletSummary(user.id);
+    engine.sub2api.ensureUserLinked(user,wallet,{forceSync:true});
+    return send(200,{ok:true,sub2api:engine.sub2api.getLiveState(user,wallet,{forceRefresh:true})});
+   }
+   if(path==='/api/payments/sub2api/bind-key'){
+    if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
+    auth.rate(`sub2api-bind:${user.id}`,10,3600000);
+    const wallet=engine.payments.walletSummary(user.id);
+    const sub2api=engine.sub2api.bindByExistingApiKey(user,body.apiKey,wallet);
+    for(const a of store.assistants(user.id))engine.publish(a.id,'assistant',engine.snapshot(a.id));
+    return send(200,{ok:true,sub2api});
    }
    if(path==='/api/payments/orders'){
     if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
@@ -634,8 +696,28 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     if(walletAdjMatch){
      if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
      const result=engine.payments.adminAdjustWallet(user,walletAdjMatch[1],body);
+     if(engine.sub2api?.enabled){
+      try{
+       const targetU=store.user(walletAdjMatch[1]);
+       if(targetU&&targetU.role!=='guest'){
+        engine.sub2api.ensureUserLinked(targetU,result.wallet,{forceSync:true});
+        const deltaTopup=Number(body.topupUsd)||0;
+        if(deltaTopup>0){
+         engine.sub2api.syncCreditBalance(targetU,{addUsd:deltaTopup,refId:`admin-adj:${Date.now()}:${targetU.id}`,note:body.note||'管理员赠送余额',wallet:result.wallet});
+        }
+       }
+      }catch{}
+     }
      for(const a of store.assistants(walletAdjMatch[1]))engine.publish(a.id,'assistant',engine.snapshot(a.id));
      return send(200,result);
+    }
+    if(path==='/api/admin/botmux/bindings'){
+     if(req.method==='GET')return send(200,{bindings:engine.botmuxBilling.listBindings(url.searchParams.get('larkAppId')||null)});
+     if(req.method==='POST'){
+      if(body.action==='delete')return send(200,engine.botmuxBilling.deleteBinding({larkAppId:body.larkAppId,callerOpenId:body.callerOpenId}));
+      return send(200,{binding:engine.botmuxBilling.upsertBinding({larkAppId:body.larkAppId,callerOpenId:body.callerOpenId,userId:body.userId,username:body.username,displayName:body.displayName,enabled:body.enabled!==false})});
+     }
+     throw new AppError(405,'请求方法不支持');
     }
     if(req.method!=='GET')throw new AppError(405,'管理员视图只读');
     if(path==='/api/admin/users')return send(200,{users:engine.adminUsers()});

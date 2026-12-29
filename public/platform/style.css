@@ -432,6 +432,19 @@ dialog{width:min(440px,calc(100vw - 32px));max-height:90dvh;overflow:auto;border
 .billing-xianyu-head strong{font-size:13.5px;color:#8a4f08}
 .billing-xianyu-card p{margin:0;font-size:12px;line-height:1.5}
 .billing-xianyu-actions{display:flex;gap:8px;flex-wrap:wrap}
+.billing-sub2api-card{margin-top:12px;padding:12px 14px;border-radius:12px;border:1px solid #cfe2d5;background:#f5fbf7;display:grid;gap:8px}
+.billing-sub2api-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.billing-sub2api-head strong{font-size:13.5px;color:#176848}
+.billing-sub2api-card p{margin:0;font-size:12px;line-height:1.5}
+.billing-sub2api-actions{display:flex;gap:8px;flex-wrap:wrap}
+.billing-sub2api-key-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:8px;background:#fff;border:1px solid #e2ece5}
+.billing-sub2api-key-row > div{display:grid;gap:2px;min-width:0}
+.billing-sub2api-key-row strong{font-size:12.5px;color:#242724}
+.billing-sub2api-key-row small{font-size:11.5px;overflow-wrap:anywhere}
+.billing-sub2api-bind{margin-top:2px;font-size:12px}
+.billing-sub2api-bind summary{cursor:pointer;color:#176848;font-weight:550;margin-bottom:6px}
+.billing-sub2api-bind .input-row{display:flex;gap:8px;align-items:center}
+.billing-sub2api-bind input{flex:1;min-width:0;font-size:12px}
 .billing-admin-panel{margin-top:18px;border:1px solid #dfe5db;border-radius:12px;padding:10px 14px;background:#faf9f5}
 .billing-admin-panel summary{cursor:pointer;font-size:13.5px;font-weight:650;color:#242724}
 .billing-admin-body{margin-top:12px;display:grid;gap:12px}

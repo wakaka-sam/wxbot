@@ -468,6 +468,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onOpenOps, on
       addKv(comKv, '近 7 / 30 日 API 消耗（按拆包约折合成本）', `$${Number(rev.apiBurn7dUsd || 0).toFixed(2)}（≈¥${Number(rev.estUpstreamCost7dCny || 0).toFixed(0)}） / $${Number(rev.apiBurn30dUsd || 0).toFixed(2)}（≈¥${Number(rev.estUpstreamCost30dCny || 0).toFixed(0)}）`);
       addKv(comKv, '永久加油包持有人 / 未兑付负债', `${liab.topupHolders || 0} 人 · $${Number(liab.unspentTopupUsd || 0).toFixed(2)}（已消耗 $${Number(liab.totalTopupSpentUsd || 0).toFixed(2)}）`);
       addKv(comKv, '老带新裂变（/invite）', `邀请 ${ref.totalInvited || 0} · 已发奖 ${ref.rewardedCount || 0} · 发放 $${Number(ref.totalRewardUsd || 0).toFixed(2)} + ${ref.totalTrialDays || 0} 天体验`);
+      addKv(comKv, 'Sub2API 额度互通', com.sub2api?.enabled ? `已启用 · 已打通 ${com.sub2api.linkedUsers || 0} 位用户` : '未启用');
       addKv(comKv, '留存邮件累计触达', `${rem.totalSent || 0} 封（到期 ${(rem.byKind?.expiry_3d?.count || 0) + (rem.byKind?.expiry_1d?.count || 0)} · 周报 ${rem.byKind?.weekly_digest?.count || 0} · 召回 ${rem.byKind?.inactive_7d?.count || 0}）`);
       comCard.append(comHead, comKv);
 

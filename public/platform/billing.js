@@ -11,6 +11,7 @@ export function createBillingManager({ api, toast, onPaid }) {
   const redeemSubmit = $('#billing-redeem-submit');
   const redeemStatus = $('#billing-redeem-status');
   const xianyuCard = $('#billing-xianyu-card');
+  const sub2apiCard = $('#billing-sub2api-card');
   const plansBox = $('#billing-plans');
   const checkoutBox = $('#billing-checkout');
   const ordersSection = $('#billing-orders-section');
@@ -211,6 +212,147 @@ export function createBillingManager({ api, toast, onPaid }) {
       actions.append(link);
     }
     xianyuCard.replaceChildren(head, hint, ...(actions.childNodes.length ? [actions] : []));
+  }
+
+  function renderSub2ApiCard() {
+    if (!sub2apiCard) return;
+    const s2 = overview?.sub2api;
+    if (!s2?.enabled || activeToken || overview?.role === 'guest') {
+      sub2apiCard.hidden = true;
+      sub2apiCard.replaceChildren();
+      return;
+    }
+    sub2apiCard.hidden = false;
+
+    const head = document.createElement('div');
+    head.className = 'billing-sub2api-head';
+    const title = document.createElement('strong');
+    title.textContent = 'Sub2API 额度互通与外部 API Key';
+    const badge = document.createElement('span');
+    badge.className = `billing-order-status ${s2.linked ? 'is-completed' : 'is-pending'}`;
+    badge.textContent = s2.linked ? '已打通' : '未开通';
+    head.append(title, badge);
+
+    const children = [head];
+
+    if (!s2.linked) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = '开通后，你的永久加油包余额与 Sub2API（咔咔词元）100% 互通；Pro/Max 月卡用户还可获赠外部 CLI/IDE 体验 Key（与 wxbot 共用周额度池）。';
+      const acts = document.createElement('div');
+      acts.className = 'billing-sub2api-actions';
+      const provBtn = document.createElement('button');
+      provBtn.type = 'button';
+      provBtn.className = 'primary';
+      provBtn.textContent = '一键开通 Sub2API 互通';
+      provBtn.onclick = async () => {
+        provBtn.disabled = true;
+        try {
+          await api('/payments/sub2api/provision', {});
+          toast('已开通 Sub2API 额度互通');
+          await refresh({ keepActive: true });
+        } catch (err) {
+          setError(err.message || '开通失败');
+        } finally {
+          provBtn.disabled = false;
+        }
+      };
+      acts.append(provBtn);
+      children.push(p, acts);
+    } else {
+      const meta = document.createElement('p');
+      meta.className = 'muted';
+      const acctTxt = s2.isSyntheticEmail ? `自动关联号 #${s2.sub2apiUserId}` : `${s2.sub2apiEmail} (#${s2.sub2apiUserId})`;
+      meta.textContent = `关联账号：${acctTxt} · 共享永久余额：${fmtUsd(s2.balanceUsd)}（与咔咔词元卡、wxbot 永久加油包实时同步）`;
+      children.push(meta);
+
+      const urlRow = document.createElement('div');
+      urlRow.className = 'billing-sub2api-key-row';
+      const urlInfo = document.createElement('div');
+      urlInfo.innerHTML = `<strong>Base URL</strong><small class="muted">${s2.baseUrl}</small>`;
+      const urlCopy = document.createElement('button');
+      urlCopy.type = 'button';
+      urlCopy.className = 'secondary';
+      urlCopy.textContent = '复制地址';
+      urlCopy.onclick = async () => {
+        if (await copyClipboard(s2.baseUrl)) toast('已复制 Sub2API Base URL');
+      };
+      urlRow.append(urlInfo, urlCopy);
+      children.push(urlRow);
+
+      // Permanent balance key (uncapped)
+      const balRow = document.createElement('div');
+      balRow.className = 'billing-sub2api-key-row';
+      const balInfo = document.createElement('div');
+      balInfo.innerHTML = `<strong>永久余额 Key（codex 分组 · 不限周额）</strong><small class="muted">${s2.balKeyMasked || ''} · 余额 ${fmtUsd(s2.balanceUsd)}</small>`;
+      const balCopy = document.createElement('button');
+      balCopy.type = 'button';
+      balCopy.className = 'secondary';
+      balCopy.textContent = '复制 Key';
+      balCopy.onclick = async () => {
+        if (s2.balKey && await copyClipboard(s2.balKey)) toast('已复制永久余额 API Key，请妥善保管');
+      };
+      balRow.append(balInfo, balCopy);
+      children.push(balRow);
+
+      // External monthly subscription key (for Pro/Max)
+      const subRow = document.createElement('div');
+      subRow.className = 'billing-sub2api-key-row';
+      const subInfo = document.createElement('div');
+      if (s2.extSubKeyActive && s2.extSubKey) {
+        subInfo.innerHTML = `<strong>月卡外部直连 Key（周限 ${fmtUsd(s2.extSubKeyLimit7dUsd)} · 共用周池）</strong><small class="muted">${s2.extSubKeyMasked} · 本周外部已用 ${fmtUsd(s2.extSubKeyUsed7dUsd)}</small>`;
+        const subCopy = document.createElement('button');
+        subCopy.type = 'button';
+        subCopy.className = 'secondary';
+        subCopy.textContent = '复制 Key';
+        subCopy.onclick = async () => {
+          if (await copyClipboard(s2.extSubKey)) toast('已复制月卡外部体验 Key（与 wxbot 共用每周总额度）');
+        };
+        subRow.append(subInfo, subCopy);
+      } else {
+        subInfo.innerHTML = `<strong>月卡外部直连 Key</strong><small class="muted">升级 Pro（外部限 $${s2.extCaps?.proWeeklyUsd ?? 5}/周）或 Max（限 $${s2.extCaps?.maxWeeklyUsd ?? 12}/周）后自动解锁</small>`;
+        subRow.append(subInfo);
+      }
+      children.push(subRow);
+    }
+
+    // Collapsible merge/bind existing Sub2API account via existing API Key
+    const bindDetails = document.createElement('details');
+    bindDetails.className = 'billing-sub2api-bind';
+    const bindSum = document.createElement('summary');
+    bindSum.textContent = s2.linked ? '换绑到已有的 Sub2API 账号（粘贴原 Key 校验）' : '已有 Sub2API 账号？粘贴现有 API Key 直接合并余额';
+    const bindForm = document.createElement('form');
+    bindForm.className = 'input-row';
+    const bindInput = document.createElement('input');
+    bindInput.type = 'password';
+    bindInput.autocomplete = 'off';
+    bindInput.placeholder = '粘贴你在 sub2api.wakaka007.cn 的任意有效 sk-... Key';
+    const bindBtn = document.createElement('button');
+    bindBtn.type = 'submit';
+    bindBtn.className = 'secondary';
+    bindBtn.textContent = '校验并绑定';
+    bindForm.onsubmit = async e => {
+      e.preventDefault();
+      const rawKey = bindInput.value.trim();
+      if (!rawKey) return;
+      bindBtn.disabled = true;
+      setError('');
+      try {
+        await api('/payments/sub2api/bind-key', { apiKey: rawKey });
+        bindInput.value = '';
+        toast('已成功绑定到你的 Sub2API 账号，余额实时同步');
+        await refresh({ keepActive: true });
+      } catch (err) {
+        setError(err.message || '绑定失败');
+      } finally {
+        bindBtn.disabled = false;
+      }
+    };
+    bindForm.append(bindInput, bindBtn);
+    bindDetails.append(bindSum, bindForm);
+    children.push(bindDetails);
+
+    sub2apiCard.replaceChildren(...children);
   }
 
   function renderPlans() {
@@ -586,6 +728,7 @@ export function createBillingManager({ api, toast, onPaid }) {
       overview = data;
       renderHeader();
       renderXianyuCard();
+      renderSub2ApiCard();
       renderPlans();
       renderOrders();
       if (keepActive && activeOrder) {
