@@ -188,7 +188,7 @@ export class Engine extends EventEmitter {
     if(this.sub2api?.enabled&&user.role!=='guest'&&!access.exempt){
       const live=this.sub2api.getLiveState(user);
       if(live?.linked&&live.reachable){
-        const usedMicro=Math.max(base.usedMicroUsd,live.subscription?.usedMicroUsd||0);
+        const usedMicro=Math.max(0,Number(live.subscription?.usedMicroUsd)||0);
         const topupMicro=Math.max(0,Number(live.balanceMicroUsd)||0);
         const limitMicro=base.limitMicroUsd;
         const periodRemMicro=Math.max(0,limitMicro-usedMicro);

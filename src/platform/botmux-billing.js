@@ -309,6 +309,17 @@ export class BotmuxBilling {
       }
       ingested += 1;
       ingestedMicroUsd += costMicroUsd;
+      if (this.engine.sub2api?.enabled && costMicroUsd > 0) {
+        try {
+          const wallet = this.engine.payments.walletSummary(user.id, now);
+          this.engine.sub2api.syncExternalUsage(user, {
+            costUsd: costMicroUsd / 1e6,
+            refId: `botmux:${recordId}`,
+            note: `botmux:${model}`,
+            wallet,
+          });
+        } catch {}
+      }
       if (outcome.usageSeq) {
         this.engine.settleTurnQuota(assistant.id, user, {
           usageSeq: outcome.usageSeq,

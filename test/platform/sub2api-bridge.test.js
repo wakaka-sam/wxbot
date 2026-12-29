@@ -76,6 +76,33 @@ function createFakeSub2ApiPg() {
       return '';
     }
 
+    // 5b. syncExternalUsage CTE (subscription first, then balance overflow)
+    if (s.startsWith('WITH day_bound AS')) {
+      const uid = Number(s.match(/WHERE s\.user_id = (\d+)/)?.[1]);
+      const gid = Number(s.match(/AND s\.group_id = (\d+)/)?.[1]);
+      const amt = Number(s.match(/LEAST\(([0-9.]+)::numeric/)?.[1]);
+      const isDaily = s.includes('(daily_limit - cur_daily)');
+      const u = users.get(uid);
+      const sub = subs.get(`${uid}:${gid}`);
+      const g = groups.get(gid) || {};
+      if (!u || !sub) return '';
+      const limit = Number(isDaily ? g.daily_limit_usd : g.weekly_limit_usd) || 0;
+      const curUsed = Number(isDaily ? sub.daily_usage_usd : sub.weekly_usage_usd) || 0;
+      const subCharge = Math.min(amt, Math.max(0, limit - curUsed));
+      const overflow = Math.max(0, amt - subCharge);
+      const balCharge = Math.min(Math.max(0, u.balance), overflow);
+      sub.daily_usage_usd = Number((sub.daily_usage_usd + subCharge).toFixed(8));
+      sub.weekly_usage_usd = Number((sub.weekly_usage_usd + subCharge).toFixed(8));
+      u.balance = Number(Math.max(0, u.balance - balCharge).toFixed(8));
+      return JSON.stringify({
+        sub_charge: subCharge,
+        bal_charge: balCharge,
+        balance_after: u.balance,
+        daily_usage_usd: sub.daily_usage_usd,
+        weekly_usage_usd: sub.weekly_usage_usd,
+      });
+    }
+
     // 6. Live state query
     m = s.match(/WHERE u\.id = (\d+) AND u\.deleted_at IS NULL/);
     if (m && s.includes('json_build_object')) {
@@ -266,6 +293,24 @@ test('Sub2ApiBridge 完整生命周期：自动建号、升级切组与外部周
       () => bridge.bindByExistingApiKey(carolUser, 'sk-existing-kaka-key-1234567890abcdef', { active: false, tier: 'free', topupUsd: 0 }),
       err => err.code === 'SUB2API_ALREADY_BOUND'
     );
+
+    // 7. syncExternalUsage (e.g. botmux): deducts subscription first, overflows to balance, idempotent by refId
+    const e1 = bridge.syncExternalUsage(bobUser, { costUsd: 0.6, refId: 'botmux:rec-1', note: 'botmux:gpt-6.3-astra' });
+    assert.equal(e1.synced, true);
+    assert.equal(e1.subChargeUsd, 0.6);
+    assert.equal(e1.balChargeUsd, 0);
+    // Duplicate refId is ignored
+    const e1Dup = bridge.syncExternalUsage(bobUser, { costUsd: 0.6, refId: 'botmux:rec-1', note: 'botmux:gpt-6.3-astra' });
+    assert.equal(e1Dup.duplicate, true);
+    // Second event of $0.75 consumes remaining $0.40 of $1.00 Free daily sub, and overflows $0.35 to $30.00 balance -> $29.65
+    const e2 = bridge.syncExternalUsage(bobUser, { costUsd: 0.75, refId: 'botmux:rec-2', note: 'botmux:gpt-6.3-astra' });
+    assert.equal(e2.synced, true);
+    assert.equal(e2.subChargeUsd, 0.4);
+    assert.equal(e2.balChargeUsd, 0.35);
+    assert.equal(e2.balanceAfterUsd, 29.65);
+    const liveBobAfter = bridge.getLiveState(bobUser, null, { forceRefresh: true });
+    assert.equal(liveBobAfter.subscription.usedUsd, 1);
+    assert.equal(liveBobAfter.balanceUsd, 29.65);
   } finally {
     await f.close();
   }

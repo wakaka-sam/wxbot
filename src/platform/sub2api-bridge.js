@@ -486,6 +486,112 @@ export class Sub2ApiBridge {
     return { synced: true, amountUsd: amount, sub2apiUserId: link.sub2api_user_id };
   }
 
+  // Record external usage (e.g. from botmux / Feishu) directly into Sub2API's unified ledger:
+  // consumes active subscription period quota first, then overflows into users.balance atomically and idempotently.
+  syncExternalUsage(wxUser, { costUsd, refId, note = '', wallet = null } = {}) {
+    if (!this.enabled || !wxUser || wxUser.role === 'guest' || wxUser.role === 'admin') {
+      return { synced: false };
+    }
+    const amount = Math.round((Number(costUsd) || 0) * 1e6) / 1e6;
+    if (amount <= 0) return { synced: false };
+    const ref = String(refId || `ext-usage:${randomUUID()}`);
+
+    const dup = this.db.prepare('SELECT ref_id FROM sub2api_sync_ledger WHERE ref_id=?').get(ref);
+    if (dup) return { synced: false, duplicate: true };
+
+    const link = this.ensureUserLinked(wxUser, wallet);
+    if (!link) return { synced: false };
+
+    const isDaily = link.active_tier === 'free';
+    const res = this.queryJson(`
+      WITH day_bound AS (
+        SELECT (date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai') AS day_start
+      ),
+      sub_state AS (
+        SELECT
+          s.id AS sub_id,
+          s.user_id,
+          CASE WHEN s.daily_window_start IS NULL OR s.daily_window_start < (SELECT day_start FROM day_bound)
+               THEN 0::numeric ELSE s.daily_usage_usd END AS cur_daily,
+          CASE WHEN s.weekly_window_start IS NULL OR s.weekly_window_start + interval '7 days' <= now()
+               THEN 0::numeric ELSE s.weekly_usage_usd END AS cur_weekly,
+          CASE WHEN s.weekly_window_start IS NULL OR s.weekly_window_start + interval '7 days' <= now()
+               THEN now() ELSE s.weekly_window_start END AS next_weekly_start,
+          COALESCE(g.daily_limit_usd, 0)::numeric AS daily_limit,
+          COALESCE(g.weekly_limit_usd, 0)::numeric AS weekly_limit,
+          u.balance::numeric AS cur_balance
+        FROM user_subscriptions s
+        JOIN groups g ON g.id = s.group_id
+        JOIN users u ON u.id = s.user_id
+        WHERE s.user_id = ${sqlInt(link.sub2api_user_id)}
+          AND s.group_id = ${sqlInt(link.active_group_id)}
+          AND s.deleted_at IS NULL
+        LIMIT 1
+        FOR UPDATE OF s, u
+      ),
+      calc AS (
+        SELECT
+          sub_id,
+          user_id,
+          cur_daily,
+          cur_weekly,
+          next_weekly_start,
+          cur_balance,
+          LEAST(${sqlNum(amount, 8)}::numeric,
+                GREATEST(0::numeric, ${isDaily ? '(daily_limit - cur_daily)' : '(weekly_limit - cur_weekly)'})) AS sub_charge,
+          GREATEST(0::numeric,
+                   ${sqlNum(amount, 8)}::numeric - LEAST(${sqlNum(amount, 8)}::numeric,
+                     GREATEST(0::numeric, ${isDaily ? '(daily_limit - cur_daily)' : '(weekly_limit - cur_weekly)'}))) AS overflow_amt
+        FROM sub_state
+      ),
+      upd_sub AS (
+        UPDATE user_subscriptions s
+        SET daily_usage_usd = c.cur_daily + c.sub_charge,
+            weekly_usage_usd = c.cur_weekly + c.sub_charge,
+            daily_window_start = (SELECT day_start FROM day_bound),
+            weekly_window_start = c.next_weekly_start,
+            updated_at = now()
+        FROM calc c
+        WHERE s.id = c.sub_id
+        RETURNING s.daily_usage_usd, s.weekly_usage_usd
+      ),
+      upd_usr AS (
+        UPDATE users u
+        SET balance = GREATEST(0::numeric, u.balance - LEAST(GREATEST(0::numeric, u.balance), c.overflow_amt)),
+            updated_at = now()
+        FROM calc c
+        WHERE u.id = c.user_id AND c.overflow_amt > 0
+        RETURNING u.balance
+      )
+      SELECT json_build_object(
+        'sub_charge', c.sub_charge,
+        'bal_charge', LEAST(GREATEST(0::numeric, c.cur_balance), c.overflow_amt),
+        'balance_after', COALESCE((SELECT balance FROM upd_usr), c.cur_balance),
+        'daily_usage_usd', (SELECT daily_usage_usd FROM upd_sub),
+        'weekly_usage_usd', (SELECT weekly_usage_usd FROM upd_sub)
+      )
+      FROM calc c;
+    `);
+
+    const subChargeUsd = Math.round((Number(res?.sub_charge) || 0) * 1e6) / 1e6;
+    const balChargeUsd = Math.round((Number(res?.bal_charge) || 0) * 1e6) / 1e6;
+    const detailNote = `${String(note || '').trim()} (sub:$${subChargeUsd} bal:$${balChargeUsd})`.trim();
+    this.db.prepare(
+      'INSERT OR IGNORE INTO sub2api_sync_ledger(ref_id, user_id, sub2api_user_id, kind, amount_usd, note, created_at) VALUES(?,?,?,?,?,?,?)'
+    ).run(ref, wxUser.id, link.sub2api_user_id, 'external_usage', amount, detailNote, nowIso());
+
+    this.evictKeys([link.sub_key, link.ext_sub_key, link.bal_key]);
+    this.invalidateCache(wxUser.id);
+    return {
+      synced: true,
+      sub2apiUserId: link.sub2api_user_id,
+      amountUsd: amount,
+      subChargeUsd,
+      balChargeUsd,
+      balanceAfterUsd: Math.round((Number(res?.balance_after) || 0) * 10000) / 10000,
+    };
+  }
+
   getLiveState(wxUser, wallet = null, { forceRefresh = false } = {}) {
     const cfg = this.config();
     if (!this.enabled || !wxUser || wxUser.role === 'guest') {
@@ -525,8 +631,8 @@ export class Sub2ApiBridge {
               'group_id', s.group_id,
               'status', s.status,
               'expires_at', s.expires_at,
-              'daily_usage_usd', s.daily_usage_usd,
-              'weekly_usage_usd', s.weekly_usage_usd,
+              'daily_usage_usd', CASE WHEN s.daily_window_start IS NOT NULL AND s.daily_window_start < (date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai') THEN 0 ELSE s.daily_usage_usd END,
+              'weekly_usage_usd', CASE WHEN s.weekly_window_start IS NOT NULL AND s.weekly_window_start + interval '7 days' <= now() THEN 0 ELSE s.weekly_usage_usd END,
               'daily_limit_usd', g.daily_limit_usd,
               'weekly_limit_usd', g.weekly_limit_usd
             )
