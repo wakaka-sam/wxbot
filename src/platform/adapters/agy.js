@@ -208,6 +208,7 @@ export class AgyHarness {
       PLAYWRIGHT_BROWSERS_PATH: '/opt/wxbot-agent-tools/browsers',
       WXBOT_MANAGED_BROWSER: '1',
       TMPDIR: '/home/assistant/.cache/wxbot-browser/tmp',
+      SSH_CONNECTION: process.env.SSH_CONNECTION || '1',
       ...(this.goMemLimit ? { GOMEMLIMIT: String(this.goMemLimit) } : {}),
       ...(this.goGc ? { GOGC: String(this.goGc) } : {}),
     };
@@ -237,7 +238,8 @@ export class AgyHarness {
         '--bind', home, '/home/assistant',
         '--bind', workspace, '/workspace',
         '--chdir', '/workspace',
-        '--setenv', 'HOME', '/home/assistant'
+        '--setenv', 'HOME', '/home/assistant',
+        '--setenv', 'SSH_CONNECTION', '1'
       );
       if (this.goMemLimit) args.push('--setenv', 'GOMEMLIMIT', String(this.goMemLimit));
       if (this.goGc) args.push('--setenv', 'GOGC', String(this.goGc));

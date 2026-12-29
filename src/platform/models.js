@@ -354,6 +354,7 @@ async function fetchAgyModels(runtime) {
   const env = {
     ...process.env,
     ...(derivedHome ? { HOME: derivedHome } : {}),
+    SSH_CONNECTION: process.env.SSH_CONNECTION || '1',
     ...(process.env.PLATFORM_AGY_GOMEMLIMIT ? { GOMEMLIMIT: process.env.PLATFORM_AGY_GOMEMLIMIT } : {}),
     ...(process.env.PLATFORM_AGY_GOGC ? { GOGC: process.env.PLATFORM_AGY_GOGC } : {}),
   };
