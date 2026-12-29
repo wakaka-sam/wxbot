@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, readFile, stat, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, stat, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { syncAgyAuth } from '../../src/platform/adapters/agy-auth.js';
+import { syncAgyAuth, syncAgyAuthDir, resolveAgyAuthFile, deriveAgyHomeFromAuth } from '../../src/platform/adapters/agy-auth.js';
 import { AgyClient, parseUpstreamWarning } from '../../src/agy-client.js';
 import { AgyHarness } from '../../src/platform/adapters/agy.js';
 import { PlatformStore } from '../../src/platform/store.js';
@@ -97,6 +98,40 @@ test('syncAgyAuth 同步同账号更新凭据，拒绝不同账号替换，无 r
       syncAgyAuth(root, target, { now: Date.parse('2026-11-25T11:00:00Z') }),
       e => e.message.includes('已过期') && !e.message.includes('tok-')
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('syncAgyAuthDir 自动兼容 unified 新文件名、清理旧凭据并同步 credential-user-scope', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wxbot-agy-unified-'));
+  try {
+    const hostHome = join(dir, 'host');
+    const hostAgy = join(hostHome, '.gemini', 'antigravity-cli');
+    const hostCfg = join(hostHome, '.config', 'antigravity');
+    const asstHome = join(dir, 'asst');
+    const asstAgy = join(asstHome, '.gemini', 'antigravity-cli');
+    await mkdir(hostAgy, { recursive: true });
+    await mkdir(hostCfg, { recursive: true });
+    await mkdir(asstAgy, { recursive: true });
+
+    const unifiedToken = agyAuth('2026-12-30T10:00:00Z', { email: 'new@example.com' });
+    const oldToken = agyAuth('2026-12-29T10:00:00Z', { email: 'old@example.com' });
+    await writeFile(join(hostAgy, 'antigravity-oauth-token-unified'), unifiedToken);
+    await writeFile(join(hostAgy, 'antigravity-oauth-token-unified-session'), '');
+    await writeFile(join(hostCfg, 'credential-user-scope'), 'u1234567890abcdef');
+    await writeFile(join(asstAgy, 'antigravity-oauth-token'), oldToken);
+
+    // Configured with legacy path still auto-resolves to unified sibling
+    const legacyCfgPath = join(hostAgy, 'antigravity-oauth-token');
+    assert.equal(resolveAgyAuthFile(legacyCfgPath).filename, 'antigravity-oauth-token-unified');
+    assert.equal(deriveAgyHomeFromAuth(join(hostAgy, 'antigravity-oauth-token-unified')), hostHome);
+
+    await syncAgyAuthDir(legacyCfgPath, asstAgy, { now: Date.parse('2026-12-29T12:00:00Z') });
+    assert.equal(existsSync(join(asstAgy, 'antigravity-oauth-token')), false);
+    assert.equal(await readFile(join(asstAgy, 'antigravity-oauth-token-unified'), 'utf8'), unifiedToken);
+    assert.equal(existsSync(join(asstAgy, 'antigravity-oauth-token-unified-session')), true);
+    assert.equal(await readFile(join(asstHome, '.config', 'antigravity', 'credential-user-scope'), 'utf8'), 'u1234567890abcdef');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

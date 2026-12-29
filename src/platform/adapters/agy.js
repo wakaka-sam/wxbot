@@ -15,7 +15,7 @@ import { RUNTIME_LIMITS } from '../runtime-limits.js';
 import { AgyClient } from '../../agy-client.js';
 import { createSendRelay } from '../../send-relay.js';
 import { installSendTools } from '../../send-tools.js';
-import { syncAgyAuth } from './agy-auth.js';
+import { syncAgyAuthDir, resolveAgyAuthFile } from './agy-auth.js';
 import { installGrokVideoTools } from '../../grok-video-tools.js';
 import { createVideoRelay } from '../../grok-video-relay.js';
 import { installGrokImageTools, imageTurnHint } from '../../grok-image-tools.js';
@@ -57,7 +57,7 @@ export class AgyHarness {
     userId,
     model = process.env.PLATFORM_AGY_MODEL || 'gemini-4-neon-high',
     command = process.env.PLATFORM_AGY_BIN || '/root/.local/bin/agy',
-    authFile = process.env.PLATFORM_AGY_AUTH || '/root/.gemini/antigravity-cli/antigravity-oauth-token',
+    authFile = process.env.PLATFORM_AGY_AUTH || resolveAgyAuthFile('/root/.gemini/antigravity-cli/antigravity-oauth-token-unified').path,
     authSource = process.env.PLATFORM_AGY_AUTH_SOURCE,
     isolated = true,
     idleTimeoutMs = parseIdleMs(process.env.PLATFORM_AGY_IDLE_MS),
@@ -128,8 +128,7 @@ export class AgyHarness {
     const agyDir = join(home, '.gemini', 'antigravity-cli');
     await mkdir(agyDir, { recursive: true, mode: 0o700 });
     await mkdir(workspace, { recursive: true, mode: 0o700 });
-    const targetAuth = join(agyDir, 'antigravity-oauth-token');
-    const authVersion = await syncAgyAuth(this.authFile, targetAuth, { sourceFile: this.authSource });
+    const authVersion = await syncAgyAuthDir(this.authFile, agyDir, { sourceFile: this.authSource });
     if (this.client && !this.client.dead && this.authVersion === authVersion) {
       await this.prepareScheduleTools(home);
       if (ephemeral) {
@@ -172,7 +171,7 @@ export class AgyHarness {
     }
     await this.close();
     // A closing CLI may have persisted a refreshed OAuth token; reconcile once more before spawn.
-    this.authVersion = await syncAgyAuth(this.authFile, targetAuth, { sourceFile: this.authSource });
+    this.authVersion = await syncAgyAuthDir(this.authFile, agyDir, { sourceFile: this.authSource });
     this.sendTools = await installSendTools(home, { visibleHome: '/home/assistant', node: process.execPath });
     await installGrokVideoTools(home);
     if (grokImageEnabled()) await installGrokImageTools(home);
@@ -473,9 +472,9 @@ export class AgyHarness {
     await closing;
     // Propagate any refreshed OAuth token back to the canonical host file.
     if (this.dir && this.authFile) {
-      const targetAuth = join(this.dir, 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
-      if (existsSync(targetAuth)) {
-        await syncAgyAuth(this.authFile, targetAuth, { sourceFile: this.authSource }).catch(() => {});
+      const agyDir = join(this.dir, 'home', '.gemini', 'antigravity-cli');
+      if (existsSync(agyDir)) {
+        await syncAgyAuthDir(this.authFile, agyDir, { sourceFile: this.authSource }).catch(() => {});
       }
     }
     await this.sendRelay?.close(); this.sendRelay = null;

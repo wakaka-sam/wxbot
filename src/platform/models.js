@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { AppError } from './store.js';
 import { CodexClient } from '../codex-client.js';
 import { catalogConfig, loadCodexProviderConfig } from './adapters/codex-policy.js';
+import { deriveAgyHomeFromAuth, resolveAgyAuthFile } from './adapters/agy-auth.js';
 import { submitCommand } from './commands.js';
 import { canTierUseModel, modelPricing, PLAN_TIER_LABELS } from './credits.js';
 
@@ -342,18 +343,13 @@ export function parseAgyModelsOutput(output) {
 }
 
 function deriveAgyHome(authFile) {
-  if (!authFile) return null;
-  const suffix = join('.gemini', 'antigravity-cli', 'antigravity-oauth-token');
-  if (authFile.endsWith(suffix)) {
-    const root = authFile.slice(0, -suffix.length).replace(/\/+$/, '');
-    return root || '/';
-  }
-  return null;
+  return deriveAgyHomeFromAuth(authFile);
 }
 
 async function fetchAgyModels(runtime) {
   const bin = runtime?.harness?.command || process.env.PLATFORM_AGY_BIN || '/root/.local/bin/agy';
-  const authFile = runtime?.harness?.authFile || process.env.PLATFORM_AGY_AUTH || '/root/.gemini/antigravity-cli/antigravity-oauth-token';
+  const configuredAuth = runtime?.harness?.authFile || process.env.PLATFORM_AGY_AUTH || '/root/.gemini/antigravity-cli/antigravity-oauth-token-unified';
+  const authFile = resolveAgyAuthFile(configuredAuth).path;
   const derivedHome = deriveAgyHome(authFile);
   const env = {
     ...process.env,
