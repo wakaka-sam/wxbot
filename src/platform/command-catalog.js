@@ -4,12 +4,13 @@
 export const COMMANDS=[
  {name:'new',summary:'开启新对话（清空上下文）',usage:'/new',example:'/new'},
  {name:'stop',summary:'停止当前回复并取消排队消息',usage:'/stop',example:'/stop'},
- {name:'usage',displayName:'quota',summary:'查看每周额度与点数用量',usage:'/quota 或 /usage',example:'/quota'},
+ {name:'usage',displayName:'quota',summary:'查看美元额度、加油包余额与用量',usage:'/quota 或 /usage',example:'/quota'},
  {name:'model',summary:'查看或切换当前对话模型',usage:'/model；/model <模型ID或编号>；/model default',example:'/model default',restricted:'model-switch'},
- {name:'modellist',summary:'查看可选模型与点数倍率',usage:'/modellist [refresh]',example:'/modellist'},
+ {name:'modellist',summary:'查看可选模型、单价与解锁档位',usage:'/modellist [refresh]',example:'/modellist'},
  {name:'effort',summary:'切换思考强度（低/中/高/极高）',usage:'/effort；/effort <low|medium|high|xhigh|default>',example:'/effort low',restricted:'model-switch'},
- {name:'pay',summary:'查看月卡状态与闲鱼购码入口',usage:'/pay',example:'/pay'},
- {name:'redeem',summary:'输入月卡兑换码开通或续期',usage:'/redeem <兑换码>',example:'/redeem WX-A3K9-M7Q2-8N4P'},
+ {name:'pay',summary:'查看月卡套餐、永久加油包与闲鱼购码',usage:'/pay',example:'/pay'},
+ {name:'redeem',summary:'输入月卡或加油包兑换码秒到账',usage:'/redeem <兑换码>',example:'/redeem WX-A3K9-M7Q2-8N4P'},
+ {name:'invite',summary:'获取专属邀请链接，好友入驻双方得奖励',usage:'/invite',example:'/invite'},
  {name:'remind',summary:'创建定时提醒',usage:'/remind <30m|2h|1d> <内容>；或 /remind daily <HH:mm> <内容>',example:'/remind 30m 该喝水了'},
  {name:'tasks',summary:'查看我的定时任务',usage:'/tasks [页码]',example:'/tasks'},
  {name:'status',summary:'查看连接、运行与额度状态',usage:'/status',example:'/status'},
@@ -32,7 +33,7 @@ export const COMMANDS=[
  {name:'templates',summary:'查看可用任务模板',usage:'/templates',example:'/templates',hidden:true},
  {name:'template',summary:'预览或创建模板任务',usage:'/template 模板ID preview|create HH:mm 主题',example:'/template morning preview 09:00 科技动态',hidden:true},
 ];
-export const COMMAND_ALIASES={config:'settings',schedule:'tasks',models:'modellist',think:'effort',reasoning:'effort',fb:'feedback',webhooks:'webhook',credits:'usage',quota:'usage',recharge:'pay',billing:'pay',topup:'pay',code:'redeem',cdk:'redeem',duihuan:'redeem','?':'help'};
+export const COMMAND_ALIASES={config:'settings',schedule:'tasks',models:'modellist',think:'effort',reasoning:'effort',fb:'feedback',webhooks:'webhook',credits:'usage',quota:'usage',recharge:'pay',billing:'pay',topup:'pay',code:'redeem',cdk:'redeem',duihuan:'redeem',ref:'invite',referral:'invite',yaoqing:'invite','?':'help'};
 export function parseCommand(text){
  if(typeof text!=='string')return null;
  const match=text.trim().match(/^\/([a-z][a-z0-9_-]*|\?)(?:\s+([\s\S]*))?$/i);

@@ -24,10 +24,15 @@ export function createBillingManager({ api, toast, onPaid }) {
   const adminPanel = $('#billing-admin-panel');
   const modeSummary = $('#billing-mode-summary');
   const modeBetaBtn = $('#billing-mode-beta');
+  const policyForm = $('#billing-policy-form');
+  const policyFreeDaily = $('#policy-free-daily');
+  const policyProWeekly = $('#policy-pro-weekly');
+  const policyMaxWeekly = $('#policy-max-weekly');
   const xyForm = $('#billing-xianyu-form');
   const xyUrlInput = $('#billing-xy-url');
   const xyCopyInput = $('#billing-xy-copy');
   const xyHintInput = $('#billing-xy-hint');
+  const xyPlanFields = $('#billing-xy-plan-fields');
   const batchForm = $('#billing-batch-form');
   const batchPlanSelect = $('#billing-batch-plan');
   const batchCountInput = $('#billing-batch-count');
@@ -52,6 +57,7 @@ export function createBillingManager({ api, toast, onPaid }) {
   const isWechatUa = () => /MicroMessenger/i.test(navigator.userAgent || '');
   const isMobileUa = () => /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '') || matchMedia('(max-width: 800px)').matches;
   const fmtNum = v => Number(v || 0).toLocaleString('zh-CN');
+  const fmtUsd = v => `$${Number(v || 0).toFixed(2)}`;
   const fmtTime = iso => iso ? new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(iso)) : '';
 
   const statusLabels = {
@@ -125,23 +131,28 @@ export function createBillingManager({ api, toast, onPaid }) {
 
   function renderHeader() {
     const w = overview?.wallet;
+    const pol = overview?.quotaPolicy || { freeDailyUsd: 1, proWeeklyUsd: 20, maxWeeklyUsd: 50 };
     if (!w) return;
     if (balanceVal && balanceUnit) {
       if (w.exempt) {
         balanceVal.textContent = '永久有效';
-        balanceUnit.textContent = '（白名单）';
+        balanceUnit.textContent = '（白名单 / 管理员）';
       } else if (w.active) {
-        balanceVal.textContent = `剩余 ${fmtNum(w.remainingDays)}`;
-        balanceUnit.textContent = '天';
+        balanceVal.textContent = `${w.tierLabel || '月卡会员'} · 剩 ${fmtNum(w.remainingDays)} 天`;
+        balanceUnit.textContent = w.topupUsd > 0 ? ` · 加油包 ${fmtUsd(w.topupUsd)}` : '';
       } else {
-        balanceVal.textContent = w.expired ? '已到期' : '未开通';
+        balanceVal.textContent = w.topupUsd > 0 ? `免费版 · 加油包 ${fmtUsd(w.topupUsd)}` : (w.expired ? '免费版（原月卡已到期）' : '免费版');
         balanceUnit.textContent = '';
       }
     }
     if (modeBadge) {
-      modeBadge.textContent = w.enforced
-        ? (w.exempt ? '白名单免月卡' : '月卡制已启用')
-        : (w.exempt ? '白名单不限额' : (w.active ? '月卡会员 · 20万/周' : '免费用户 · 2万/周'));
+      modeBadge.textContent = w.exempt
+        ? '白名单不限额'
+        : w.tier === 'max'
+          ? `旗舰 Max · ${fmtUsd(pol.maxWeeklyUsd)}/周`
+          : w.tier === 'pro'
+            ? `标准 Pro · ${fmtUsd(pol.proWeeklyUsd)}/周`
+            : `免费版 · ${fmtUsd(pol.freeDailyUsd)}/天`;
       modeBadge.classList.toggle('is-enforced', Boolean(w.enforced && !w.exempt));
     }
     if (accountHint) {
@@ -149,9 +160,9 @@ export function createBillingManager({ api, toast, onPaid }) {
       if (overview.username) parts.push(`当前账号：${overview.username}`);
       if (w.alipaySandbox) parts.push('支付宝沙箱环境');
       if (w.active && w.planExpiresLabel) parts.push(`到期时间：${w.planExpiresLabel}`);
-      else if (w.expired && w.planExpiresLabel) parts.push(`已于 ${w.planExpiresLabel} 到期`);
-      else if (w.blocked) parts.push('¥60 / 月，月卡周额度 200,000 点/周（普通用户的 200 倍），输入兑换码后立即开通 30 天');
-      else parts.push('¥60 / 月，闲鱼可购码兑换，月卡周额度 200,000 点/周（普通用户的 200 倍，暂不支持季卡和年卡）');
+      else if (w.expired && w.planExpiresLabel) parts.push(`原月卡已于 ${w.planExpiresLabel} 到期`);
+      if (w.topupUsd > 0) parts.push(`永久加油包余额：${fmtUsd(w.topupUsd)}`);
+      if (!w.active) parts.push(`免费每日 ${fmtUsd(pol.freeDailyUsd)}（仅 Luna）· 升级月卡解锁 Terra/Sol/Astra`);
       accountHint.textContent = parts.join(' · ');
     }
     const isGuest = overview?.role === 'guest';
@@ -224,7 +235,9 @@ export function createBillingManager({ api, toast, onPaid }) {
       }
       const price = document.createElement('div');
       price.className = 'billing-plan-price';
-      price.innerHTML = `<span>¥</span><strong>${plan.priceYuan}</strong><small>/ ${fmtNum(plan.durationDays || plan.credits)} 天</small>`;
+      price.innerHTML = plan.kind === 'topup'
+        ? `<span>¥</span><strong>${plan.priceYuan}</strong><small>/ +${fmtUsd(plan.topupUsd)} 永不过期</small>`
+        : `<span>¥</span><strong>${plan.priceYuan}</strong><small>/ ${fmtNum(plan.durationDays || plan.credits)} 天</small>`;
       const note = document.createElement('p');
       note.className = 'billing-plan-note';
       note.textContent = plan.note || '';
@@ -387,8 +400,17 @@ export function createBillingManager({ api, toast, onPaid }) {
         row.className = 'billing-order-row';
         const left = document.createElement('div');
         const strong = document.createElement('strong');
-        const sign = Number(item.delta) > 0 ? '+' : '';
-        strong.textContent = `${item.kind === 'redeem' ? '月卡兑换' : item.kind === 'admin_adjust' ? '管理员调整' : '有效期变动'} · ${sign}${fmtNum(item.delta)} 天`;
+        const isMicro = item.meta?.unit === 'micro_usd' || ['redeem_topup', 'topup_pack', 'topup_spend', 'admin_topup', 'referral_reward'].includes(item.kind);
+        if (isMicro) {
+          const usd = Number(item.delta || 0) / 1_000_000;
+          const sign = usd > 0 ? '+' : '-';
+          const label = item.kind === 'topup_spend' ? '加油包抵扣' : item.kind === 'referral_reward' ? '邀请奖励' : '永久加油包';
+          strong.textContent = `${label} · ${sign}${fmtUsd(Math.abs(usd))}`;
+        } else {
+          const sign = Number(item.delta) > 0 ? '+' : '';
+          const label = item.kind === 'redeem' ? '月卡兑换' : item.kind === 'referral_bonus' ? '邀请新人礼' : item.kind === 'admin_adjust' ? '管理员调整' : '有效期变动';
+          strong.textContent = `${label} · ${sign}${fmtNum(item.delta)} 天`;
+        }
         const meta = document.createElement('small');
         meta.textContent = `${fmtTime(item.created_at || item.createdAt)}${item.note ? ` · ${item.note}` : ''}`;
         left.append(strong, meta);
@@ -441,22 +463,52 @@ export function createBillingManager({ api, toast, onPaid }) {
     if (!isAdmin || !adminData) return;
 
     const enforced = adminData.billingMode === 'enforced';
+    const pol = adminData.quotaPolicy || { freeDailyUsd: 1, proWeeklyUsd: 20, maxWeeklyUsd: 50 };
+    const liab = adminData.liability || {};
     if (modeSummary) {
       modeSummary.textContent = enforced
-        ? '月卡强拦截已开启（非月卡用户不可对话）'
-        : '免费用户 1,000 点/周 · 月卡会员 200,000 点/周';
+        ? `月卡强拦截 · 未兑付加油包 ${fmtUsd(liab.unspentTopupUsd)}`
+        : `免费 ${fmtUsd(pol.freeDailyUsd)}/天 · Pro ${fmtUsd(pol.proWeeklyUsd)}/周 · Max ${fmtUsd(pol.maxWeeklyUsd)}/周 · 加油包负债 ${fmtUsd(liab.unspentTopupUsd)}`;
     }
     if (modeBetaBtn) modeBetaBtn.hidden = !enforced;
+
+    if (policyFreeDaily && document.activeElement !== policyFreeDaily) policyFreeDaily.value = String(pol.freeDailyUsd);
+    if (policyProWeekly && document.activeElement !== policyProWeekly) policyProWeekly.value = String(pol.proWeeklyUsd);
+    if (policyMaxWeekly && document.activeElement !== policyMaxWeekly) policyMaxWeekly.value = String(pol.maxWeeklyUsd);
 
     if (xyUrlInput && document.activeElement !== xyUrlInput) xyUrlInput.value = adminData.xianyu?.storeUrl || '';
     if (xyCopyInput && document.activeElement !== xyCopyInput) xyCopyInput.value = adminData.xianyu?.copyText || '';
     if (xyHintInput && document.activeElement !== xyHintInput) xyHintInput.value = adminData.xianyu?.hint || '';
 
+    if (xyPlanFields && !xyPlanFields.childNodes.length && adminData.plans?.length) {
+      const planLinks = adminData.xianyu?.planLinks || {};
+      xyPlanFields.replaceChildren(...adminData.plans.map(p => {
+        const box = document.createElement('div');
+        box.className = 'billing-xy-plan-item';
+        const lbl = document.createElement('strong');
+        lbl.textContent = `${p.name}（${p.id} · ¥${p.priceYuan}）`;
+        const copyIn = document.createElement('input');
+        copyIn.type = 'text';
+        copyIn.dataset.planCopy = p.id;
+        copyIn.placeholder = `可选：${p.name} 专属闲鱼口令`;
+        copyIn.value = planLinks[p.id]?.copyText || '';
+        const urlIn = document.createElement('input');
+        urlIn.type = 'url';
+        urlIn.dataset.planUrl = p.id;
+        urlIn.placeholder = `可选：${p.name} 专属闲鱼链接 https://...`;
+        urlIn.value = planLinks[p.id]?.url || '';
+        box.append(lbl, copyIn, urlIn);
+        return box;
+      }));
+    }
+
     if (batchPlanSelect && !batchPlanSelect.options.length) {
       batchPlanSelect.replaceChildren(...(adminData.plans || []).map(p => {
         const opt = document.createElement('option');
         opt.value = p.id;
-        opt.textContent = `${p.name}（¥${p.priceYuan} · ${fmtNum(p.durationDays || p.credits)} 天）`;
+        opt.textContent = p.kind === 'topup'
+          ? `${p.name}（¥${p.priceYuan} · +${fmtUsd(p.topupUsd)}）`
+          : `${p.name}（¥${p.priceYuan} · ${fmtNum(p.durationDays)} 天）`;
         return opt;
       }));
     }
@@ -478,7 +530,9 @@ export function createBillingManager({ api, toast, onPaid }) {
           row.className = 'billing-order-row';
           const left = document.createElement('div');
           const strong = document.createElement('strong');
-          strong.textContent = `${c.codePreview} · ${c.planName}（${fmtNum(c.durationDays || c.credits)} 天）`;
+          strong.textContent = c.kind === 'topup'
+            ? `${c.codePreview} · ${c.planName}（+${fmtUsd(c.topupUsd)}）`
+            : `${c.codePreview} · ${c.planName}（${fmtNum(c.durationDays || c.credits)} 天）`;
           const meta = document.createElement('small');
           const parts = [fmtTime(c.createdAt), c.channel];
           if (c.externalOrderId) parts.push(`单号 ${c.externalOrderId}`);
@@ -569,8 +623,13 @@ export function createBillingManager({ api, toast, onPaid }) {
       if (redeemInput) redeemInput.value = '';
       if (overview && data.wallet) overview.wallet = data.wallet;
       renderHeader();
-      setRedeemStatus(`兑换成功！已续期 ${fmtNum(data.redeemed.durationDays)} 天（${data.redeemed.planName}），到期时间 ${data.wallet.planExpiresLabel || ''}（剩余 ${fmtNum(data.wallet.remainingDays)} 天）。`);
-      toast(`兑换成功，已续期 ${fmtNum(data.redeemed.durationDays)} 天`);
+      if (data.redeemed.kind === 'topup') {
+        setRedeemStatus(`兑换成功！已到账永久加油包 +${fmtUsd(data.redeemed.topupUsd)}，当前加油包余额 ${fmtUsd(data.wallet.topupUsd)}（永不过期）。`);
+        toast(`兑换成功，永久加油包 +${fmtUsd(data.redeemed.topupUsd)}`);
+      } else {
+        setRedeemStatus(`兑换成功！已开通 ${data.redeemed.planName}（+${fmtNum(data.redeemed.durationDays)} 天）${data.redeemed.conversionNote || ''}，到期时间 ${data.wallet.planExpiresLabel || ''}（剩余 ${fmtNum(data.wallet.remainingDays)} 天）。`);
+        toast(`兑换成功，已续期 ${fmtNum(data.redeemed.durationDays)} 天`);
+      }
       onPaid?.(data);
       await refresh({ keepActive: true });
     } catch (error) {
@@ -658,9 +717,26 @@ export function createBillingManager({ api, toast, onPaid }) {
       adminData = await api('/admin/payments/config', { billingMode: mode });
       renderAdminPanel();
       await refresh({ keepActive: true });
-      toast(mode === 'enforced' ? '已开启月卡到期拦截模式' : '已切换为分级额度模式（免费 2 万/周 · 月卡 20 万/周）');
+      toast(mode === 'enforced' ? '已开启月卡到期拦截模式' : '已切换为美元分级额度模式');
     } catch (error) {
       setError(error.message || '切换计费模式失败');
+    }
+  }
+
+  async function saveQuotaPolicy(e) {
+    e.preventDefault();
+    setError('');
+    try {
+      adminData = await api('/admin/payments/config', {
+        freeDailyUsd: Number(policyFreeDaily?.value ?? 1),
+        proWeeklyUsd: Number(policyProWeekly?.value ?? 20),
+        maxWeeklyUsd: Number(policyMaxWeekly?.value ?? 50),
+      });
+      renderAdminPanel();
+      await refresh({ keepActive: true });
+      toast('美元额度上限已更新并立即生效');
+    } catch (error) {
+      setError(error.message || '保存额度配置失败');
     }
   }
 
@@ -671,8 +747,17 @@ export function createBillingManager({ api, toast, onPaid }) {
       const storeUrl = (xyUrlInput?.value || '').trim();
       const copyText = (xyCopyInput?.value || '').trim();
       const hint = (xyHintInput?.value || '').trim();
-      await api('/admin/payments/xianyu', { enabled: Boolean(storeUrl || copyText), storeUrl, copyText, hint });
-      toast('闲鱼购码配置已保存');
+      const planLinks = {};
+      if (xyPlanFields) {
+        for (const p of adminData?.plans || []) {
+          const c = xyPlanFields.querySelector(`[data-plan-copy="${p.id}"]`)?.value?.trim() || '';
+          const u = xyPlanFields.querySelector(`[data-plan-url="${p.id}"]`)?.value?.trim() || '';
+          planLinks[p.id] = { copyText: c, url: u };
+        }
+      }
+      const hasAny = Boolean(storeUrl || copyText || Object.values(planLinks).some(v => v.copyText || v.url));
+      await api('/admin/payments/xianyu', { enabled: hasAny, storeUrl, copyText, hint, planLinks });
+      toast('闲鱼多 SKU 购码配置已保存');
       await refresh({ keepActive: true });
     } catch (error) {
       setError(error.message || '保存闲鱼配置失败');
@@ -721,6 +806,7 @@ export function createBillingManager({ api, toast, onPaid }) {
 
   if (redeemForm) redeemForm.onsubmit = e => void submitRedeem(e);
   if (modeBetaBtn) modeBetaBtn.onclick = () => void switchBillingMode('beta_free');
+  if (policyForm) policyForm.onsubmit = e => void saveQuotaPolicy(e);
   if (xyForm) xyForm.onsubmit = e => void saveXianyuConfig(e);
   if (batchForm) batchForm.onsubmit = e => void generateBatch(e);
   if (copyCodesBtn) copyCodesBtn.onclick = async () => {

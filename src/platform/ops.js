@@ -201,11 +201,13 @@ export class Operations {
     }
   }
 
-  payloadHash({ scope, targetUserId, title, content, onlyConnected, imageIds = [] }) {
+  payloadHash({ scope, targetUserId, segment = 'all', sendEmail = false, title, content, onlyConnected, imageIds = [] }) {
     return createHash('sha256')
       .update(JSON.stringify({
         scope,
         targetUserId: targetUserId || null,
+        segment: segment || 'all',
+        sendEmail: Boolean(sendEmail),
         title,
         content,
         onlyConnected: Boolean(onlyConnected),
@@ -295,11 +297,18 @@ export class Operations {
     if (!adminUser || adminUser.role !== 'admin') throw new AppError(403, '需要管理员权限');
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new AppError(400, '请求格式无效');
 
-    const allowed = ['requestId', 'scope', 'targetUserId', 'title', 'content', 'onlyConnected', 'imageIds'];
+    const allowed = ['requestId', 'scope', 'targetUserId', 'segment', 'sendEmail', 'title', 'content', 'onlyConnected', 'imageIds'];
     if (Object.keys(request).some(k => !allowed.includes(k))) throw new AppError(400, '请求包含不支持的字段');
 
     const scope = request.scope;
     if (!['user', 'all'].includes(scope)) throw new AppError(400, '发送范围须为 user（单个用户）或 all（全部用户）');
+
+    const validSegments = ['all', 'free', 'member', 'expiring_soon', 'unbound_email', 'inactive_7d'];
+    const segment = request.segment == null || request.segment === '' ? 'all' : String(request.segment).trim();
+    if (!validSegments.includes(segment)) {
+      throw new AppError(400, `人群筛选不支持「${segment}」`);
+    }
+    const sendEmail = Boolean(request.sendEmail);
 
     const title = request.title == null ? '' : String(request.title).trim();
     if (title.length > 80) throw new AppError(400, '标题最多 80 个字符');
@@ -337,13 +346,15 @@ export class Operations {
       throw new AppError(400, 'requestId 须为 8–100 位字母、数字、下划线或连字符');
     }
 
-    const incomingHash = this.payloadHash({ scope, targetUserId, title, content, onlyConnected, imageIds });
+    const incomingHash = this.payloadHash({ scope, targetUserId, segment, sendEmail, title, content, onlyConnected, imageIds });
     const prior = this.db.prepare('SELECT * FROM admin_notices WHERE request_id=?').get(requestId);
     if (prior) {
       const priorImages = JSON.parse(prior.images || '[]').map(i => i.id);
       const priorHash = this.payloadHash({
         scope: prior.scope,
         targetUserId: prior.target_user_id,
+        segment,
+        sendEmail,
         title: prior.title,
         content: prior.content,
         onlyConnected: Boolean(prior.only_connected),
@@ -366,9 +377,23 @@ export class Operations {
       if (!target) throw new AppError(404, '目标用户不存在');
       users = [target];
     } else {
-      users = this.store.users();
+      const allUsers = this.store.users();
+      const walletsByUser = engine.payments?.walletSummariesByUser ? engine.payments.walletSummariesByUser(allUsers, nowMs) : new Map();
+      users = allUsers.filter(u => {
+        if (segment === 'all') return true;
+        const w = walletsByUser.get(u.id);
+        const asst = assistantsByUser.get(u.id);
+        const lastUsedAt = statsByAssistant.get(asst?.id)?.lastUsedAt;
+        if (segment === 'free') return u.role !== 'admin' && !w?.active;
+        if (segment === 'member') return Boolean(w?.active);
+        if (segment === 'expiring_soon') return Boolean(w?.expiringSoon);
+        if (segment === 'unbound_email') return u.role === 'user' && !u.email;
+        if (segment === 'inactive_7d') return u.role === 'user' && Boolean(lastUsedAt) && (nowMs - Date.parse(lastUsedAt)) >= 7 * 86400000;
+        return true;
+      });
     }
 
+    const emailTargets = [];
     const plan = users.map(u => {
       const assistant = assistantsByUser.get(u.id) || null;
       const runtime = assistant ? engine.runtimes.get(assistant.id) : null;
@@ -381,6 +406,9 @@ export class Operations {
         connection?.replyBudget?.lastInboundAt
       );
       const active24h = isActiveUser(lastActiveAt, nowMs);
+      if (sendEmail && u.email && engine.mailer?.configured) {
+        emailTargets.push({ user: u, email: u.email });
+      }
 
       if (!assistant) {
         return { user: u, assistant: null, status: 'skipped', reason: '用户尚无助手' };
@@ -392,7 +420,7 @@ export class Operations {
         return { user: u, assistant, status: 'skipped', reason: '未绑定微信' };
       }
       if (!active24h) {
-        return { user: u, assistant, status: 'skipped', reason: '近 24 小时未发过消息（非活跃用户）' };
+        return { user: u, assistant, status: 'skipped', reason: sendEmail && u.email ? '近 24h 非活跃（已改走邮件触达）' : '近 24 小时未发过消息（非活跃用户）' };
       }
       if (onlyConnected && !connected) {
         return { user: u, assistant, status: 'skipped', reason: '当前微信未在线' };
@@ -407,11 +435,11 @@ export class Operations {
     });
 
     const queuedPlan = plan.filter(item => item.status === 'queued');
-    if (scope === 'user' && !queuedPlan.length) {
+    if (scope === 'user' && !queuedPlan.length && !emailTargets.length) {
       throw new AppError(409, `无法发送：${plan[0]?.reason || '该用户暂不可投递'}`);
     }
-    if (scope === 'all' && !queuedPlan.length) {
-      throw new AppError(409, onlyConnected ? '当前没有微信在线的近 24 小时活跃用户' : '当前没有已绑定微信的近 24 小时活跃用户');
+    if (scope === 'all' && !queuedPlan.length && !emailTargets.length) {
+      throw new AppError(409, sendEmail ? '所选人群中既没有 24h 活跃微信用户，也没有已绑邮箱用户' : (onlyConnected ? '当前没有微信在线的近 24 小时活跃用户' : '当前没有已绑定微信的近 24 小时活跃用户'));
     }
 
     const noticeId = randomUUID();
@@ -518,7 +546,27 @@ export class Operations {
       engine.deliver(entry.assistantId);
     }
 
+    if (sendEmail && emailTargets.length && engine.mailer?.configured) {
+      const subject = title ? `【ClawBot】${title}` : '【ClawBot】系统通知';
+      const ctaUrl = engine.publicUrl ? `${engine.publicUrl.replace(/\/+$/, '')}/` : '';
+      void (async () => {
+        for (const item of emailTargets) {
+          try {
+            await engine.mailer.sendBrandedEmail({
+              to: item.email,
+              subject,
+              heading: title || 'ClawBot 系统通知',
+              bodyText: content || title,
+              ctaText: ctaUrl ? '打开 ClawBot 工作台' : '',
+              ctaUrl,
+              footer: '此通知由管理员通过 ClawBot 运营平台发送。',
+            });
+          } catch {}
+        }
+      })();
+    }
+
     const saved = this.db.prepare('SELECT * FROM admin_notices WHERE request_id=?').get(requestId);
-    return { notice: this.summarizeNotice(saved, { includeRecipients: true }), duplicate: saved.id !== noticeId };
+    return { notice: this.summarizeNotice(saved, { includeRecipients: true }), duplicate: saved.id !== noticeId, emailQueued: emailTargets.length };
   }
 }

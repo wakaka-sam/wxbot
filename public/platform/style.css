@@ -444,3 +444,13 @@ dialog{width:min(440px,calc(100vw - 32px));max-height:90dvh;overflow:auto;border
 @media(max-width:680px){.billing-batch-grid{grid-template-columns:1fr}}
 .billing-batch-output{display:grid;gap:8px;padding:10px;border-radius:10px;border:1px solid #cfe2d5;background:#f7fbf8}
 .billing-batch-output textarea{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+.starter-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;width:100%;max-width:620px;margin-top:16px;text-align:left}
+.starter-card{display:flex;flex-direction:column;gap:4px;padding:12px 14px;border:1px solid var(--border,#e4e1da);border-radius:12px;background:var(--surface,#fff);cursor:pointer;text-align:left;transition:border-color .15s,transform .15s}
+.starter-card:hover{border-color:var(--accent,#176848);transform:translateY(-1px)}
+.starter-card strong{font-size:13px;color:var(--ink,#242724)}
+.starter-card span{font-size:12px;color:var(--muted,#6e706c);line-height:1.45}
+.billing-xy-plan-fields{display:flex;flex-direction:column;gap:10px;margin:10px 0}
+.billing-xy-plan-item{display:flex;flex-direction:column;gap:6px;padding:10px;border:1px dashed var(--border,#dcd8ce);border-radius:10px;background:rgba(0,0,0,.015)}
+.billing-xy-plan-item strong{font-size:12px;color:var(--ink,#242724)}
+.ops-segment-row{display:flex;flex-direction:column;gap:6px;margin-bottom:10px}
+.invite-dialog #invite-url-preview{word-break:break-all;font-size:12px;margin:8px 0 0}

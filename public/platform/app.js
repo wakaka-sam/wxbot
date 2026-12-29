@@ -103,8 +103,17 @@ $('#history-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(s
 $('#notifications-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'notifications'});});};
 $('#webhooks-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'webhooks'});});};
 $('#billing-open').onclick=()=>{setSidebar(false);if(!user){void navigate({view:'auth',tab:'login'});return;}void navigate({view:'workspace',dialog:'billing'});};
+$('#invite-open').onclick=()=>{setSidebar(false);if(!user||user.role==='guest'){toast('绑定正式账号后即可获取专属邀请链接');void navigate({view:'auth',tab:'register'});return;}void openInviteDialog();};
 $('#billing-limit-topup').onclick=()=>{void navigate({view:'workspace',dialog:'billing'});};
 $('#quota-limit-view').onclick=()=>{void openUsageDialog();};
+for(const card of document.querySelectorAll('.starter-card')){
+ card.onclick=()=>{
+  const p=card.dataset.prompt||'';
+  if(!p)return;
+  if(!canChat()){$('#chat-input').value=p;void navigate({view:'workspace',dialog:'pair'});return;}
+  $('#chat-input').value=p;$('#chat-input').focus();renderChat();
+ };
+}
 $('#usage-open-billing').onclick=()=>{autoCloseDialogs.add($('#usage-dialog'));$('#usage-dialog').close();void navigate({view:'workspace',dialog:'billing'});};
 $('#todos-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'todos'});});};
 $('#collections-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'collections'});});};
@@ -188,8 +197,13 @@ $('#auth-form').onsubmit=async e=>{
   const payload=useEmailReg
    ?{email:$('#reg-email').value.trim(),code:$('#reg-code').value.trim(),password:$('#password').value}
    :{username:$('#username').value.trim(),password:$('#password').value};
-  if(authMode==='register'){if(activeBindToken)payload.bindToken=activeBindToken;else if(user?.role==='guest')payload.bindGuest=true;}
+  if(authMode==='register'){
+   if(activeBindToken)payload.bindToken=activeBindToken;else if(user?.role==='guest')payload.bindGuest=true;
+   const refCode=new URLSearchParams(location.search).get('ref')||sessionStorage.getItem('wxbot_ref')||'';
+   if(refCode.trim())payload.inviteCode=refCode.trim();
+  }
   const d=await api(authMode==='login'?'/login':'/register',payload);
+  if(authMode==='register')try{sessionStorage.removeItem('wxbot_ref');}catch{}
   const wasTokenBind=Boolean(authMode==='register'&&activeBindToken);
   activeBindToken=null;activeBindInfo=null;
   $('#reg-email').value='';$('#reg-code').value='';$('#reg-code-status').hidden=true;
@@ -203,6 +217,7 @@ function visitorId(){
  catch{return newRequestId().replace(/-/g,'');}
 }
 function reportVisit(){
+ try{const ref=new URLSearchParams(location.search).get('ref');if(ref&&ref.trim())sessionStorage.setItem('wxbot_ref',ref.trim());}catch{}
  if(visitReported)return;
  visitReported=true;
  void api('/visit',{visitorId:visitorId(),path:location.pathname,mobile:mobile.matches}).catch(()=>{});
@@ -356,7 +371,7 @@ function render(){renderList();renderChat();}
 const canChat=()=>Boolean(selected?.active&&selected.connection?.phase==='connected'&&selected.connection?.account?.userId);
 function renderChat(){
  uploads.render();commandMenu.refresh();
- for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#billing-open','#todos-open','#collections-open'])$(s).hidden=!selected||readOnly||mode!=='workspace';
+ for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#billing-open','#invite-open','#todos-open','#collections-open'])$(s).hidden=!selected||readOnly||mode!=='workspace';
  renderAdminDetail();renderUsageCard();$('#files-open').hidden=!selected;const empty=!selected;$('#chat-empty').hidden=!empty;$('#chat-content').hidden=empty;
  if(mode==='dashboard'){$('#chat-title').textContent='数据看板';$('#chat-subtitle').textContent='仅管理员可见 · 运营与运行监控';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;$('#quota-limit-gate').hidden=true;updateGuestBanner(null);return;}
  if(mode==='ops'){$('#chat-title').textContent='运营平台';$('#chat-subtitle').textContent='仅管理员可见 · 微信站内信发送与投递追踪';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;$('#quota-limit-gate').hidden=true;updateGuestBanner(null);return;}
@@ -388,7 +403,7 @@ function renderChat(){
  $('#guest-limit-gate').hidden=disabled||!limitReached;
  $('#billing-limit-gate').hidden=disabled||limitReached||!billingBlocked;
  $('#quota-limit-gate').hidden=disabled||limitReached||billingBlocked||!quotaBlocked;
- if(quotaBlocked&&$('#quota-limit-detail')){const upStr=!wq.member&&Number(wq.memberLimit||0)>Number(wq.limit||0)?`开通月卡可提升至 ${Number(wq.memberLimit).toLocaleString('zh-CN')} 点/周；`:'';$('#quota-limit-detail').textContent=`本周已用 ${Number(wq.used||0).toLocaleString('zh-CN')} / ${Number(wq.limit||0).toLocaleString('zh-CN')} 点，将于 ${wq.weekResetLabel}（北京时间）自动重置；${upStr}仍可发送 /quota 查看明细。`;}
+ if(quotaBlocked&&$('#quota-limit-detail')){const pLabel=wq.period==='daily'?'今日免费额度':'本周额度';const upStr=wq.tier==='free'?`升级标准月卡（¥29/月，每周 $${Number(wq.proWeeklyUsd||20).toFixed(0)}）或购买 ¥15=$15 永久加油包可立即继续；`:'购买 ¥15=$15 永久加油包可立即继续；';$('#quota-limit-detail').textContent=`${pLabel}已用 $${Number(wq.usedUsd||0).toFixed(2)} / $${Number(wq.limitUsd||1).toFixed(2)}，将于 ${wq.resetLabel||wq.weekResetLabel}（北京时间）自动重置；${upStr}仍可发送 /quota 查看明细。`;}
  updateGuestBanner(gt);
  const inputText=pendingSend?.text||$('#chat-input').value,isCmd=Boolean(parseCommand(inputText));
  $('#chat-input').disabled=disabled;$('#send').disabled=disabled||((limitReached||billingBlocked||quotaBlocked)&&!isCmd)||(!connected&&!isCmd)||sending||uploads.busy();$('#commands-open').disabled=disabled||sending||Boolean(pendingSend);
@@ -419,12 +434,20 @@ function renderModelControls(){
  }
  const cur=selected.model||'';
  const curPricing=selected.modelPricing||null;
- const list=modelOptions.length?modelOptions:(cur?[{id:cur,name:cur,rateLabel:curPricing?.rateLabel}]:[]);
- const items=cur&&!list.some(m=>m.id===cur)?[{id:cur,name:cur,rateLabel:curPricing?.rateLabel},...list]:list;
- const fp=items.map(m=>`${m.id}:${m.name}:${m.rateLabel||''}`).join('|');
+ const list=modelOptions.length?modelOptions:(cur?[{id:cur,name:cur,priceLabel:curPricing?.priceLabel,locked:false}]:[]);
+ const items=cur&&!list.some(m=>m.id===cur)?[{id:cur,name:cur,priceLabel:curPricing?.priceLabel,locked:false},...list]:list;
+ const fp=items.map(m=>`${m.id}:${m.name}:${m.priceLabel||''}:${m.locked?m.requiredTierLabel:''}`).join('|');
  if(sel.dataset.fp!==fp){
   sel.dataset.fp=fp;
-  sel.replaceChildren(...items.map(m=>{const o=document.createElement('option');o.value=m.id;const base=m.name&&m.name!==m.id?`${m.name} (${m.id})`:m.id;o.textContent=m.rateLabel?`${base} · ${m.rateLabel}`:base;return o;}));
+  sel.replaceChildren(...items.map(m=>{
+   const o=document.createElement('option');
+   o.value=m.id;
+   const base=m.name&&m.name!==m.id?`${m.name} (${m.id})`:m.id;
+   const lockTag=m.locked?` 🔒${m.requiredTierLabel||'月卡'}`:'';
+   const priceTag=m.priceLabel?` · ${m.priceLabel}`:'';
+   o.textContent=`${base}${priceTag}${lockTag}`;
+   return o;
+  }));
  }
  if(cur)sel.value=cur;
  sel.disabled=modelSwitching||!items.length;
@@ -440,56 +463,92 @@ function renderModelControls(){
   effSel.disabled=effortSwitching;
  }
 }
+function fmtUsdShort(v){
+ const n=Math.max(0,Number(v)||0);
+ if(n===0)return '$0.00';
+ if(n<0.01)return `$${n.toFixed(4).replace(/0+$/,'').replace(/\.$/,'')}`;
+ return `$${n.toFixed(2)}`;
+}
 function renderUsageCard(){
  const card=$('#usage-card');
  if(!card)return;
  if(!selected||readOnly||mode!=='workspace'){card.hidden=true;return;}
- const u=selected.usageSummary,p=selected.modelPricing,wq=selected.weeklyQuota,wallet=selected.wallet;
+ const p=selected.modelPricing,q=selected.quota||selected.weeklyQuota,wallet=selected.wallet;
  card.hidden=false;
- card.classList.toggle('is-exceeded',Boolean(wq?.exceeded));
+ card.classList.toggle('is-exceeded',Boolean(q?.exceeded));
+ if($('#usage-period-title'))$('#usage-period-title').textContent=q?.period==='weekly'?'每周算力额度':'今日免费额度';
  const mb=$('#usage-member-badge');
  if(mb){
   const active=Boolean(wallet?.active);
   mb.hidden=!active;
-  if(active)mb.textContent=wallet.remainingDays>0?`月卡 · 剩${wallet.remainingDays}天`:'月卡';
+  if(active)mb.textContent=`${wallet.tier==='pro'?'Pro':'Max'} · 剩${wallet.remainingDays}天`;
  }
- const weekUsed=wq?.used??u?.weekCredits??0;
- if($('#usage-week'))$('#usage-week').textContent=Number(weekUsed||0).toLocaleString('zh-CN');
+ if($('#usage-week'))$('#usage-week').textContent=fmtUsdShort(q?.usedUsd||0);
  const limitWrap=$('#usage-limit-wrap');
  if(limitWrap){
-  if(wq?.enabled&&!wq.exempt){
+  if(q?.enabled&&!q.exempt){
    limitWrap.hidden=false;
-   limitWrap.innerHTML=`上限 <strong id="usage-limit">${Number(wq.limit||0).toLocaleString('zh-CN')}</strong> 点`;
-  }else if(wq?.exempt){
+   limitWrap.innerHTML=`上限 <strong id="usage-limit">$${Number(q.limitUsd||0).toFixed(2)}</strong>`;
+  }else if(q?.exempt){
    limitWrap.hidden=false;
    limitWrap.innerHTML='<strong>不限额</strong>';
   }else{
    limitWrap.hidden=true;
   }
  }
- const rate=p?`${p.tierLabel} ${p.rateLabel}`:'1x';
- const sub=wq?.enabled?(wq.exempt?`当前模型 ${rate}`:wq.exceeded?`已达上限 · ${wq.weekResetLabel} 重置`:`剩 ${Number(wq.remaining||0).toLocaleString('zh-CN')} 点 · ${rate}`):`当前模型 ${rate}`;
+ const priceStr=p?.priceLabel?`${p.tierLabel} ${p.priceLabel}`:'OpenRouter 美元计价';
+ const topupStr=q?.topupUsd>0?` · 加油包 $${Number(q.topupUsd).toFixed(2)}`:'';
+ const sub=q?.enabled?(q.exempt?priceStr:q.exceeded?`已用完 · ${q.resetLabel} 重置`:`剩 ${fmtUsdShort(q.periodRemainingUsd)}${topupStr}`):priceStr;
  $('#usage-rate').textContent=`${sub} · 点击查看明细`;
+}
+async function openInviteDialog(){
+ const dlg=$('#invite-dialog'),codeEl=$('#invite-code'),statsEl=$('#invite-stats'),urlEl=$('#invite-url-preview'),recentEl=$('#invite-recent'),copyBtn=$('#invite-copy-link');
+ if(!dlg)return;
+ codeEl.textContent='加载中…';statsEl.textContent='';urlEl.textContent='';recentEl.replaceChildren();
+ if(!dlg.open)dlg.showModal();
+ try{
+  const data=await api('/referrals/summary');
+  if(!data.eligible){codeEl.textContent='请先绑定正式账号';return;}
+  codeEl.textContent=data.code;
+  statsEl.textContent=`已邀请 ${data.totalInvited} 人 · 已发奖 ${data.rewardedCount} 人 · 累计获赠 $${Number(data.totalRewardUsd||0).toFixed(2)}（本月 ${data.monthRewardedCount}/${data.monthlyCap}）`;
+  urlEl.textContent=`专属链接：${data.inviteUrl}`;
+  copyBtn.onclick=async()=>{
+   if(await copyText(data.inviteUrl))toast('已复制专属邀请链接，快发给好友体验吧');
+  };
+  if(!data.recent?.length){
+   const empty=document.createElement('p');empty.className='muted';empty.textContent='还没有邀请记录，复制上方链接分享给好友吧。';recentEl.replaceChildren(empty);
+  }else{
+   recentEl.replaceChildren(...data.recent.map(r=>{
+    const row=document.createElement('div');row.className='usage-model-row';
+    const left=document.createElement('div');
+    const title=document.createElement('strong');title.textContent=r.username;
+    const tag=document.createElement('span');tag.className='usage-rate-pill';tag.textContent=r.status==='rewarded'?'已发奖':r.status==='pending'?'待连微信':'已跳过';
+    left.append(title,tag);
+    const right=document.createElement('span');right.className='usage-model-val';right.textContent=r.status==='rewarded'?`+$${Number(r.rewardUsd||0).toFixed(2)}`:'未发奖';
+    row.append(left,right);return row;
+   }));
+  }
+ }catch(error){codeEl.textContent=error.message||'读取邀请信息失败';}
 }
 async function openUsageDialog(){
  if(!selected)return;
  setSidebar(false);
  const dlg=$('#usage-dialog'),kpis=$('#usage-dialog-kpis'),modelsBox=$('#usage-dialog-models'),modelLine=$('#usage-dialog-model'),note=$('#usage-dialog-note');
- modelLine.textContent='正在读取点数明细…';
+ modelLine.textContent='正在读取美元用量明细…';
  kpis.replaceChildren();modelsBox.replaceChildren();note.textContent='';
  if(!dlg.open)dlg.showModal();
  try{
   const data=await api(`/assistants/${selected.id}/usage`);
-  const u=data.usage,cp=data.currentPricing,wq=data.weeklyQuota;
-  modelLine.textContent=`当前模型：${data.currentModel||'默认'}${cp?` [${cp.tierLabel}·${cp.rateLabel}${cp.priceLabel?` · ${cp.priceLabel}`:''}]`:''}`;
-  const makeKpi=(label,val,sub)=>{const box=document.createElement('div');box.className='usage-kpi';const l=document.createElement('span');l.textContent=label;const s=document.createElement('strong');s.textContent=`${Number(val||0).toLocaleString('zh-CN')} 点`;const m=document.createElement('small');m.textContent=sub;box.append(l,s,m);return box;};
-  const weekSub=wq?.enabled?(wq.exempt?`${u.week?.turns||0} 轮 · 不限额`:`上限 ${Number(wq.limit).toLocaleString('zh-CN')} · 剩 ${Number(wq.remaining).toLocaleString('zh-CN')}`):`${u.week?.turns||0} 轮`;
-  const weekLabel=u.weekEffectiveSinceLabel?`本周（${u.weekEffectiveSinceLabel} 起）`:`本周（${u.weekRangeLabel||'本周'}）`;
+  const u=data.usage,cp=data.currentPricing,q=data.quota||data.weeklyQuota;
+  modelLine.textContent=`当前模型：${data.currentModel||'默认'}${cp?` [${cp.tierLabel} · ${cp.priceLabel}/1M]`:''} · 当前套餐：${q?.exempt?'白名单':(q?.tierLabel||'免费版')}`;
+  const makeKpi=(label,usdVal,sub)=>{const box=document.createElement('div');box.className='usage-kpi';const l=document.createElement('span');l.textContent=label;const s=document.createElement('strong');s.textContent=fmtUsdShort(usdVal);const m=document.createElement('small');m.textContent=sub;box.append(l,s,m);return box;};
+  const periodSub=q?.enabled?(q.exempt?`${q.turns||0} 轮 · 不限额`:`上限 $${Number(q.limitUsd||0).toFixed(2)} · 剩 ${fmtUsdShort(q.periodRemainingUsd)}`):`${u.today.turns} 轮`;
+  const periodTitle=q?.period==='weekly'?(u.weekEffectiveSinceLabel?`本周（${u.weekEffectiveSinceLabel} 起）`:`本周（${u.weekRangeLabel||'本周'}）`):`今日免费额度（${u.todayKey}）`;
   kpis.replaceChildren(
-   makeKpi(weekLabel,wq?.used??u.week?.credits??0,weekSub),
-   makeKpi('今日已用',u.today.credits,`${u.today.turns} 轮`),
-   makeKpi(`本月（${u.monthKey}）`,u.month.credits,`${u.month.turns} 轮`),
-   makeKpi('累计已用',u.total.credits,`${u.total.turns} 轮`)
+   makeKpi(periodTitle,q?.usedUsd??u.today.costUsd,periodSub),
+   makeKpi('永久加油包余额',q?.topupUsd||0,q?.topupUsd>0?'永不过期 · 自动顺延抵扣':'¥15 可购 $15 永不过期'),
+   makeKpi(`本月（${u.monthKey}）`,u.month.costUsd,`${u.month.turns} 轮`),
+   makeKpi('累计用量',u.total.costUsd,`${u.total.turns} 轮`)
   );
   if(!u.monthByModel?.length){
    const empty=document.createElement('p');empty.className='muted';empty.textContent='本月还没有模型消耗记录。';modelsBox.replaceChildren(empty);
@@ -498,16 +557,17 @@ async function openUsageDialog(){
     const row=document.createElement('div');row.className='usage-model-row';
     const left=document.createElement('div');
     const title=document.createElement('strong');title.textContent=item.model;
-    const tag=document.createElement('span');tag.className='usage-rate-pill';tag.textContent=`${item.tierLabel}·${item.rateLabel}`;
+    const tag=document.createElement('span');tag.className='usage-rate-pill';tag.textContent=`${item.priceLabel}/1M`;
     left.append(title,tag);
-    const right=document.createElement('span');right.className='usage-model-val';right.textContent=`${Number(item.credits||0).toLocaleString('zh-CN')} 点 · ${item.turns} 轮`;
+    const right=document.createElement('span');right.className='usage-model-val';right.textContent=`${fmtUsdShort(item.costUsd)} · ${item.turns} 轮`;
     row.append(left,right);return row;
    }));
   }
-  const upNote=!wq?.member&&Number(wq?.memberLimit||0)>Number(wq?.limit||0)?`开通月卡可提升至 ${Number(wq.memberLimit).toLocaleString('zh-CN')} 点/周；`:'';
-  note.textContent=wq?.enabled?(wq.exempt?`管理员/白名单免周限额；每周一 00:00（北京时间）刷新统计。`:`${wq.member?'月卡专享每周额度上限':'每周额度上限'} ${Number(wq.limit).toLocaleString('zh-CN')} 点，将于 ${wq.weekResetLabel}（北京时间）自动重置；${upNote}发送 /quota 可随时查询。`):'发送 /modellist 查看全部模型倍率。';
+  const resetNote=q?.period==='weekly'?`每周一 00:00（北京时间）重置`:`每日 00:00（北京时间）重置`;
+  const upNote=q?.tier==='free'?`升级标准月卡 Pro（¥29/月，每周 $${Number(q.proWeeklyUsd||20).toFixed(0)}）可解锁 Terra / Sol；`:'';
+  note.textContent=q?.enabled?(q.exempt?'管理员/白名单免额度限制，按 OpenRouter 官方美元实时单价统计。':`${q.tierLabel}额度 $${Number(q.limitUsd||0).toFixed(2)}，${resetNote}（下次：${q.resetLabel}）；${upNote}发送 /quota 可随时查询。`):'按 OpenRouter 官方美元实时单价统计。';
  }catch(error){
-  modelLine.textContent=error.message||'读取点数明细失败';
+  modelLine.textContent=error.message||'读取美元用量明细失败';
  }
 }
 $('#usage-card').onclick=()=>{void openUsageDialog();};
@@ -533,6 +593,7 @@ $('#model-select').onchange=async()=>{
   toast(`已切换模型：${data.model}`);
  }catch(error){
   toast(error.message);
+  if(error.code==='MODEL_TIER_REQUIRED'){void navigate({view:'workspace',dialog:'billing'});}
   renderModelControls();
  }finally{modelSwitching=false;renderModelControls();}
 };
@@ -680,15 +741,17 @@ function memberBadge(u,{detailed=false}={}){
  b.title=u.wallet.planExpiresLabel?`月卡有效，剩余 ${days} 天（到期：${u.wallet.planExpiresLabel}）`:`月卡有效，剩余 ${days} 天`;
  return b;
 }
-function formatUserWeeklyQuota(wq){
- const used=Number(wq?.used||0).toLocaleString('zh-CN');
- if(wq?.exempt)return `已用 ${used} 点（不限额）`;
- if(wq?.enabled){
-  const limit=Number(wq.limit||0).toLocaleString('zh-CN');
-  const rem=Number(wq.remaining||0).toLocaleString('zh-CN');
-  return wq.exceeded?`${used} / ${limit} 点（已达上限）`:`${used} / ${limit} 点（剩 ${rem} 点）`;
+function formatUserWeeklyQuota(q){
+ const used=fmtUsdShort(q?.usedUsd||0);
+ const prefix=q?.period==='daily'?'日':'周';
+ const topup=q?.topupUsd>0?` + 包$${Number(q.topupUsd).toFixed(2)}`:'';
+ if(q?.exempt)return `${prefix}已用 ${used}（不限额）`;
+ if(q?.enabled){
+  const limit=`$${Number(q.limitUsd||0).toFixed(2)}`;
+  const rem=fmtUsdShort(q.periodRemainingUsd||0);
+  return q.exceeded?`${prefix} ${used}/${limit}（已用完）`:`${prefix} ${used}/${limit}（剩 ${rem}${topup}）`;
  }
- return `已用 ${used} 点`;
+ return `已用 ${used}`;
 }
 function renderAdminDetail(){
  const u=adminUsers.find(u=>u.id===adminScope),el=$('#admin-user-detail');el.hidden=mode!=='admin'||!u||!selected;
@@ -723,13 +786,13 @@ function renderAdminDetail(){
    }
   };
   harnessWrap.append(harnessLabel,harnessSel);
-  const usageBtn=node('button','secondary admin-send-notice','点数明细');usageBtn.type='button';
+  const usageBtn=node('button','secondary admin-send-notice','用量明细');usageBtn.type='button';
   usageBtn.onclick=()=>void openUsageDialog();
   const sendBtn=node('button','secondary admin-send-notice',u.active24h?'发站内信':'仅活跃可发');sendBtn.type='button';
   sendBtn.disabled=!u.active24h;
   sendBtn.title=u.active24h?'在运营平台向该活跃用户发送微信站内信':'该用户近 24 小时未发过消息，运营平台不可发送';
   sendBtn.onclick=()=>void navigate({view:'ops',userId:u.id});
-  const quotaSpan=node('span','admin-detail-credits'+(wq?.exceeded?' is-exceeded':''),`周额度：${formatUserWeeklyQuota(wq)}`);
+  const quotaSpan=node('span','admin-detail-credits'+(wq?.exceeded?' is-exceeded':''),`额度：${formatUserWeeklyQuota(wq)}`);
   el.replaceChildren(
    activityBadge(u),
    ...(mb?[mb]:[]),
@@ -767,8 +830,8 @@ function renderAdminUsers(){
    const mb=memberBadge(u);if(mb)head.append(mb);
    if(u.harnessOverride)head.append(node('small',`dash-pill harness-${u.harness}`,u.harness));
    if(['admin','guest'].includes(u.role))head.append(node('small','admin-role',u.role==='guest'?'游客':'管理员'));
-   const wq=u.weeklyQuota;
-   const creditLine=node('span','admin-user-credits'+(wq?.exceeded?' is-exceeded':Number(wq?.used||0)>0?' has-credits':''),`周额度：${formatUserWeeklyQuota(wq)}`);
+   const wq=u.quota||u.weeklyQuota;
+   const creditLine=node('span','admin-user-credits'+(wq?.exceeded?' is-exceeded':Number(wq?.usedUsd||0)>0?' has-credits':''),`额度：${formatUserWeeklyQuota(wq)}`);
    b.append(head,wechatBadge(u),creditLine,node('span','admin-user-time',`创建：${adminTime(u.created_at)}`),node('span','admin-user-time',`最近使用：${adminTime(u.lastUsedAt)}`),node('span','admin-user-footer',`${u.messageCount} 条消息${u.running?' · 正在回复':''}`));b.onclick=()=>void navigate({view:'admin',userId:u.id,dialog:null});return b;
   }));
   $('#admin-users').scrollTop=scroll;if(focused)[...$('#admin-users').children].find(el=>el.dataset.id===focused)?.focus({preventScroll:true});

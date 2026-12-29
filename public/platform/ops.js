@@ -61,6 +61,8 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
 
   let draft = {
     scope: 'user',
+    segment: 'all',
+    sendEmail: false,
     targetUserId: '',
     userQuery: '',
     onlyConnected: false,
@@ -475,7 +477,45 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
       };
       checkLabel.append(check, document.createTextNode('仅发送给当前微信在线的 24h 活跃用户（不给离线活跃用户入队）'));
 
-      allBox.append(bar, legend, checkLabel);
+      const segWrap = el('div', 'ops-segment-row');
+      segWrap.append(el('label', 'ops-label', '人群筛选'));
+      const segSel = el('select', 'ops-input');
+      for (const [val, txt] of [
+        ['all', '全部用户'],
+        ['free', '免费版用户'],
+        ['member', '活跃月卡会员'],
+        ['expiring_soon', '3 天内即将到期月卡'],
+        ['unbound_email', '尚未绑定邮箱的正式用户'],
+        ['inactive_7d', '近 7 天沉默用户（建议勾选邮件）'],
+      ]) {
+        const opt = el('option', '', txt);
+        opt.value = val;
+        segSel.append(opt);
+      }
+      segSel.value = draft.segment || 'all';
+      segSel.disabled = sending;
+      segSel.onchange = () => {
+        draft.segment = segSel.value;
+        draft.error = '';
+        resetRequestId();
+        render();
+      };
+      segWrap.append(segSel);
+
+      const emailLabel = el('label', 'check-label ops-online-toggle');
+      const emailCheck = el('input');
+      emailCheck.type = 'checkbox';
+      emailCheck.checked = Boolean(draft.sendEmail);
+      emailCheck.disabled = sending;
+      emailCheck.onchange = () => {
+        draft.sendEmail = emailCheck.checked;
+        draft.error = '';
+        resetRequestId();
+        render();
+      };
+      emailLabel.append(emailCheck, document.createTextNode('同时发送邮件给所选人群中已绑定邮箱的用户（可触达 24h 非活跃用户）'));
+
+      allBox.append(segWrap, bar, legend, checkLabel, emailLabel);
       form.append(allBox);
     }
 
@@ -657,14 +697,15 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
       }
       if (draft.scope === 'all') {
         const reach = draft.onlyConnected ? counts.activeConnected : counts.activeLinked;
-        if (!reach) {
+        if (!reach && !draft.sendEmail) {
           draft.error = draft.onlyConnected ? '当前没有微信在线的近 24 小时活跃用户' : '当前没有已绑定微信的近 24 小时活跃用户';
           errEl.textContent = draft.error;
           errEl.hidden = false;
           return;
         }
         const mediaNote = imageIds.length ? `（含 ${imageIds.length} 张图片）` : '';
-        if (!confirm(`确定要向 ${reach} 位近 24 小时活跃用户群发微信站内信${mediaNote}吗？发出后无法撤回。`)) return;
+        const emailNote = draft.sendEmail ? ' + 邮件触达' : '';
+        if (!confirm(`确定要向所选人群发送通知${mediaNote}${emailNote}吗？发出后无法撤回。`)) return;
       }
 
       sending = true;
@@ -677,7 +718,7 @@ export function createAdminOps({ container, api, toast, newRequestId, onOpenUser
           title,
           content,
           ...(imageIds.length ? { imageIds } : {}),
-          ...(draft.scope === 'user' ? { targetUserId: draft.targetUserId } : { onlyConnected: draft.onlyConnected }),
+          ...(draft.scope === 'user' ? { targetUserId: draft.targetUserId } : { onlyConnected: draft.onlyConnected, segment: draft.segment || 'all', sendEmail: Boolean(draft.sendEmail) }),
         };
         const res = await api('/admin/notices', payload);
         draft.title = '';

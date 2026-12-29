@@ -3,6 +3,17 @@ import { readFileSync } from 'node:fs';
 import QRCode from 'qrcode';
 import { AppError } from './store.js';
 import { AlipayClient, loadAlipayConfigFromEnv, formatFenToYuan } from './alipay.js';
+import {
+  DEFAULT_FREE_DAILY_USD,
+  DEFAULT_MAX_WEEKLY_USD,
+  DEFAULT_PRO_WEEKLY_USD,
+  MICRO_USD_PER_USD,
+  PLAN_TIER_LABELS,
+  formatUsd,
+  microToUsd,
+  resolveQuotaPolicy,
+  usdToMicro,
+} from './credits.js';
 
 export const DEFAULT_FREE_TRIAL_DAYS = 0;
 export const DEFAULT_ORDER_TTL_MS = 30 * 60 * 1000;
@@ -12,14 +23,49 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 export const DEFAULT_RECHARGE_PLANS = Object.freeze([
   {
-    id: 'month_1',
-    name: '月卡（30 天）',
+    id: 'pro_month',
+    kind: 'membership',
+    tier: 'pro',
+    name: '标准月卡 Pro（30 天）',
+    priceFen: 2900,
+    priceYuan: '29.00',
+    durationDays: 30,
+    weeklyUsd: DEFAULT_PRO_WEEKLY_USD,
+    topupUsd: 0,
+    topupMicroUsd: 0,
+    credits: 30,
+    badge: '推荐',
+    note: '¥29 / 月 · 每周 $20.00 额度（周一 00:00 重置）· 解锁 Luna / Terra / Sol',
+  },
+  {
+    id: 'max_month',
+    kind: 'membership',
+    tier: 'max',
+    name: '旗舰月卡 Max（30 天）',
     priceFen: 6000,
     priceYuan: '60.00',
     durationDays: 30,
+    weeklyUsd: DEFAULT_MAX_WEEKLY_USD,
+    topupUsd: 0,
+    topupMicroUsd: 0,
     credits: 30,
-    badge: '推荐',
-    note: '¥60 / 月，闲鱼可购码兑换；月卡周额度 200,000 点/周（普通用户的 200 倍），多张可顺延叠加（暂不支持季卡和年卡）',
+    badge: '旗舰',
+    note: '¥60 / 月 · 每周 $50.00 额度（周一 00:00 重置）· 全模型含旗舰 Astra',
+  },
+  {
+    id: 'pack_15',
+    kind: 'topup',
+    tier: null,
+    name: '永久加油包（$15）',
+    priceFen: 1500,
+    priceYuan: '15.00',
+    durationDays: 0,
+    weeklyUsd: 0,
+    topupUsd: 15,
+    topupMicroUsd: 15 * MICRO_USD_PER_USD,
+    credits: 15,
+    badge: '永不过期',
+    note: '¥15 / 份 · +$15.00 永久额度 · 周期额度用尽后自动顺延抵扣（模型权限跟随当前套餐）',
   },
 ]);
 
@@ -63,8 +109,11 @@ export function previewRedeemCode(code) {
   return `${code.slice(0, 7)}…${code.slice(-4)}`;
 }
 
-export function formatXianyuDeliveryLine(code, { planName, durationDays }) {
-  return `您的月卡兑换码：${code}（${planName} · ${Number(durationDays || 30)} 天），请回到助手发送 /redeem ${code}，或在充值页粘贴兑换即可续期。`;
+export function formatXianyuDeliveryLine(code, { planName, kind, durationDays, topupUsd }) {
+  if (kind === 'topup') {
+    return `您的永久加油包兑换码：${code}（${planName} · +${formatUsd(topupUsd)} 永不过期），请回到助手发送 /redeem ${code}，或在充值页粘贴兑换即可秒到账。`;
+  }
+  return `您的月卡兑换码：${code}（${planName} · ${Number(durationDays || 30)} 天），请回到助手发送 /redeem ${code}，或在充值页粘贴兑换即可立即生效。`;
 }
 
 function readTokenInput(inlineValue, filePath) {
@@ -109,15 +158,25 @@ export function loadRechargePlans(raw = process.env.PLATFORM_PAYMENT_PLANS) {
       const id = String(item?.id || '').trim();
       const name = String(item?.name || '').trim();
       const priceFen = Number(item?.priceFen);
-      const durationDays = Number(item?.durationDays ?? item?.days ?? item?.credits);
-      if (!id || !name || !Number.isInteger(priceFen) || priceFen <= 0 || !Number.isInteger(durationDays) || durationDays <= 0) continue;
+      const kind = item?.kind === 'topup' || Number(item?.topupUsd) > 0 ? 'topup' : 'membership';
+      const tier = kind === 'membership' ? (item?.tier === 'pro' ? 'pro' : 'max') : null;
+      const durationDays = kind === 'membership' ? Number(item?.durationDays ?? item?.days ?? item?.credits ?? 30) : 0;
+      const topupUsd = kind === 'topup' ? Number(item?.topupUsd ?? item?.usd ?? 0) : 0;
+      if (!id || !name || !Number.isInteger(priceFen) || priceFen <= 0) continue;
+      if (kind === 'membership' && (!Number.isInteger(durationDays) || durationDays <= 0)) continue;
+      if (kind === 'topup' && (!Number.isFinite(topupUsd) || topupUsd <= 0)) continue;
       plans.push({
         id,
+        kind,
+        tier,
         name,
         priceFen,
         priceYuan: formatFenToYuan(priceFen),
         durationDays,
-        credits: durationDays,
+        weeklyUsd: Number(item?.weeklyUsd) || (tier === 'pro' ? DEFAULT_PRO_WEEKLY_USD : tier === 'max' ? DEFAULT_MAX_WEEKLY_USD : 0),
+        topupUsd,
+        topupMicroUsd: usdToMicro(topupUsd),
+        credits: kind === 'topup' ? Math.round(topupUsd) : durationDays,
         badge: item.badge ? String(item.badge).trim() : '',
         note: item.note ? String(item.note).trim() : '',
       });
@@ -126,6 +185,12 @@ export function loadRechargePlans(raw = process.env.PLATFORM_PAYMENT_PLANS) {
   } catch {
     return DEFAULT_RECHARGE_PLANS;
   }
+}
+
+function normalizePlanAlias(planId) {
+  const id = String(planId || '').trim();
+  if (id === 'month_1') return 'max_month';
+  return id;
 }
 
 export class Payments {
@@ -151,7 +216,11 @@ export class Payments {
         total_spent INTEGER NOT NULL DEFAULT 0,
         grant_received INTEGER NOT NULL DEFAULT 0,
         plan_expires_at INTEGER,
+        plan_tier TEXT NOT NULL DEFAULT 'free',
         total_days_added INTEGER NOT NULL DEFAULT 0,
+        topup_micro_usd INTEGER NOT NULL DEFAULT 0,
+        total_topup_micro_usd INTEGER NOT NULL DEFAULT 0,
+        total_topup_spent_micro_usd INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS credit_ledger(
@@ -174,10 +243,13 @@ export class Payments {
         assistant_id TEXT REFERENCES assistants(id),
         provider TEXT NOT NULL DEFAULT 'alipay',
         plan_id TEXT NOT NULL,
+        plan_kind TEXT NOT NULL DEFAULT 'membership',
+        plan_tier TEXT,
         plan_name TEXT NOT NULL,
         amount_fen INTEGER NOT NULL,
         credits INTEGER NOT NULL,
         duration_days INTEGER NOT NULL DEFAULT 30,
+        topup_micro_usd INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL,
         pay_mode TEXT,
         qr_code TEXT,
@@ -207,9 +279,12 @@ export class Payments {
         hash TEXT UNIQUE NOT NULL,
         code_preview TEXT NOT NULL,
         plan_id TEXT,
+        plan_kind TEXT NOT NULL DEFAULT 'membership',
+        plan_tier TEXT,
         plan_name TEXT NOT NULL,
         credits INTEGER NOT NULL,
         duration_days INTEGER NOT NULL DEFAULT 30,
+        topup_micro_usd INTEGER NOT NULL DEFAULT 0,
         batch_id TEXT NOT NULL,
         channel TEXT NOT NULL DEFAULT 'xianyu',
         external_order_id TEXT,
@@ -227,17 +302,64 @@ export class Payments {
       CREATE UNIQUE INDEX IF NOT EXISTS redeem_codes_external_order ON redeem_codes(channel, external_order_id) WHERE external_order_id IS NOT NULL AND external_order_id != '';
     `);
 
-    // Backwards-compatible migrations for existing databases created before monthly pass mode.
+    // Backwards-compatible migrations for existing databases
     for (const [table, cols] of Object.entries({
-      wallets: { plan_expires_at: 'INTEGER', total_days_added: 'INTEGER NOT NULL DEFAULT 0' },
-      payment_orders: { duration_days: 'INTEGER NOT NULL DEFAULT 30' },
-      redeem_codes: { duration_days: 'INTEGER NOT NULL DEFAULT 30' },
+      wallets: {
+        plan_expires_at: 'INTEGER',
+        plan_tier: "TEXT NOT NULL DEFAULT 'free'",
+        total_days_added: 'INTEGER NOT NULL DEFAULT 0',
+        topup_micro_usd: 'INTEGER NOT NULL DEFAULT 0',
+        total_topup_micro_usd: 'INTEGER NOT NULL DEFAULT 0',
+        total_topup_spent_micro_usd: 'INTEGER NOT NULL DEFAULT 0',
+      },
+      payment_orders: {
+        duration_days: 'INTEGER NOT NULL DEFAULT 30',
+        plan_kind: "TEXT NOT NULL DEFAULT 'membership'",
+        plan_tier: 'TEXT',
+        topup_micro_usd: 'INTEGER NOT NULL DEFAULT 0',
+      },
+      redeem_codes: {
+        duration_days: 'INTEGER NOT NULL DEFAULT 30',
+        plan_kind: "TEXT NOT NULL DEFAULT 'membership'",
+        plan_tier: 'TEXT',
+        topup_micro_usd: 'INTEGER NOT NULL DEFAULT 0',
+      },
     })) {
       const existing = new Set(this.db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name));
       for (const [col, def] of Object.entries(cols)) {
         if (!existing.has(col)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
       }
     }
+
+    // Smoothly migrate existing active legacy monthly-pass members to Flagship Max
+    this.db.prepare(
+      "UPDATE wallets SET plan_tier='max' WHERE plan_expires_at IS NOT NULL AND plan_expires_at > ? AND (plan_tier IS NULL OR plan_tier='' OR plan_tier='free')"
+    ).run(Date.now());
+  }
+
+  quotaPolicy() {
+    return resolveQuotaPolicy(this.store, this.env);
+  }
+
+  plansWithPolicy() {
+    const pol = this.quotaPolicy();
+    return this.plans.map(p => {
+      if (p.kind === 'membership' && p.tier === 'pro') {
+        return {
+          ...p,
+          weeklyUsd: pol.proWeeklyUsd,
+          note: `¥${p.priceYuan.replace(/\.00$/, '')} / ${p.durationDays} 天 · 每周 ${formatUsd(pol.proWeeklyUsd)} 额度（周一 00:00 重置）· 解锁 Luna / Terra / Sol`,
+        };
+      }
+      if (p.kind === 'membership' && p.tier === 'max') {
+        return {
+          ...p,
+          weeklyUsd: pol.maxWeeklyUsd,
+          note: `¥${p.priceYuan.replace(/\.00$/, '')} / ${p.durationDays} 天 · 每周 ${formatUsd(pol.maxWeeklyUsd)} 额度（周一 00:00 重置）· 全模型含旗舰 Astra`,
+        };
+      }
+      return p;
+    });
   }
 
   billingMode() {
@@ -277,61 +399,187 @@ export class Payments {
       const trialDays = this.freeTrialDays();
       const ts = nowIso();
       const expiresAt = trialDays > 0 ? Date.now() + trialDays * DAY_MS : null;
+      const tier = trialDays > 0 ? 'pro' : 'free';
       this.db.prepare(
-        'INSERT INTO wallets(user_id,balance,total_recharged,total_spent,grant_received,plan_expires_at,total_days_added,updated_at) VALUES(?,0,0,0,0,?,?,?)'
-      ).run(userId, expiresAt, trialDays, ts);
+        'INSERT INTO wallets(user_id,balance,total_recharged,total_spent,grant_received,plan_expires_at,plan_tier,total_days_added,topup_micro_usd,total_topup_micro_usd,total_topup_spent_micro_usd,updated_at) VALUES(?,0,0,0,0,?,?,?,0,0,0,?)'
+      ).run(userId, expiresAt, tier, trialDays, ts);
       if (trialDays > 0) {
         this.db.prepare(
           'INSERT OR IGNORE INTO credit_ledger(id,user_id,delta,balance_after,kind,ref_id,note,meta,created_at) VALUES(?,?,?,?,?,?,?,?,?)'
-        ).run(randomUUID(), userId, trialDays, trialDays, 'grant', `trial:${userId}`, `新用户赠送 ${trialDays} 天体验月卡`, JSON.stringify({ expiresAt }), ts);
+        ).run(randomUUID(), userId, trialDays, trialDays, 'grant', `trial:${userId}`, `新用户赠送 ${trialDays} 天标准月卡 Pro 体验`, JSON.stringify({ expiresAt, tier }), ts);
       }
       return this.db.prepare('SELECT * FROM wallets WHERE user_id=?').get(userId);
     });
   }
 
-  extendMembershipInTx(userId, days, { kind, refId, note, meta = {}, now = Date.now() }) {
+  activeTierOf(wallet, now = Date.now()) {
+    const expiresAt = Number(wallet?.plan_expires_at) || 0;
+    if (!expiresAt || expiresAt <= now) return 'free';
+    return wallet.plan_tier === 'pro' ? 'pro' : 'max';
+  }
+
+  applyMembershipInTx(userId, days, { tier = 'max', kind, refId, note, meta = {}, now = Date.now() }) {
     const wallet = this.ensureWallet(userId);
+    const targetTier = tier === 'pro' ? 'pro' : 'max';
     const currentExp = Number(wallet.plan_expires_at) || 0;
-    const base = days >= 0 ? Math.max(now, currentExp) : Math.max(now, currentExp);
-    let nextExp = base + days * DAY_MS;
-    if (days < 0 && nextExp <= now) nextExp = null;
-    const nextTotalDays = Math.max(0, (Number(wallet.total_days_added) || 0) + (days > 0 ? days : 0));
+    const currentActive = currentExp > now;
+    const currentTier = this.activeTierOf(wallet, now);
+
+    let nextTier = targetTier;
+    let nextExp;
+    let effectiveDaysAdded = days;
+    let conversionNote = '';
+
+    if (days < 0) {
+      const base = Math.max(now, currentExp);
+      nextExp = base + days * DAY_MS;
+      if (nextExp <= now) {
+        nextExp = null;
+        nextTier = 'free';
+      } else {
+        nextTier = currentTier === 'free' ? targetTier : currentTier;
+      }
+    } else if (!currentActive || currentTier === targetTier) {
+      const base = Math.max(now, currentExp);
+      nextExp = base + days * DAY_MS;
+      nextTier = targetTier;
+    } else if (currentTier === 'pro' && targetTier === 'max') {
+      // Upgrade Pro -> Max: remaining Pro days convert at 2:1 (rounded up) + new Max days
+      const remainingProDays = Math.ceil((currentExp - now) / DAY_MS);
+      const convertedMaxDays = Math.ceil(remainingProDays / 2);
+      nextExp = now + (convertedMaxDays + days) * DAY_MS;
+      nextTier = 'max';
+      effectiveDaysAdded = days;
+      conversionNote = `（原剩余 ${remainingProDays} 天标准月卡按 2:1 折算为 ${convertedMaxDays} 天旗舰并合并）`;
+    } else {
+      // Active Max user redeems Pro: convert Pro days at 2:1 (rounded up) to extend Max without downgrading
+      const convertedMaxDays = Math.ceil(days / 2);
+      nextExp = currentExp + convertedMaxDays * DAY_MS;
+      nextTier = 'max';
+      effectiveDaysAdded = convertedMaxDays;
+      conversionNote = `（当前为旗舰月卡，${days} 天标准月卡已按 2:1 折算顺延 ${convertedMaxDays} 天旗舰）`;
+    }
+
+    const nextTotalDays = Math.max(0, (Number(wallet.total_days_added) || 0) + (effectiveDaysAdded > 0 ? effectiveDaysAdded : 0));
     const remainingDays = nextExp && nextExp > now ? Math.ceil((nextExp - now) / DAY_MS) : 0;
     const ts = nowIso();
     this.db.prepare(
-      'UPDATE wallets SET plan_expires_at=?,total_days_added=?,updated_at=? WHERE user_id=?'
-    ).run(nextExp, nextTotalDays, ts, userId);
+      'UPDATE wallets SET plan_expires_at=?,plan_tier=?,total_days_added=?,updated_at=? WHERE user_id=?'
+    ).run(nextExp, nextTier, nextTotalDays, ts, userId);
+
+    const finalNote = `${note}${conversionNote}`;
     this.db.prepare(
       'INSERT OR IGNORE INTO credit_ledger(id,user_id,delta,balance_after,kind,ref_id,note,meta,created_at) VALUES(?,?,?,?,?,?,?,?,?)'
     ).run(
       randomUUID(),
       userId,
-      days,
+      effectiveDaysAdded,
       remainingDays,
       kind,
       refId,
-      note,
-      JSON.stringify({ ...meta, expiresAt: nextExp, days }),
+      finalNote,
+      JSON.stringify({ ...meta, expiresAt: nextExp, days: effectiveDaysAdded, tier: nextTier, conversionNote }),
       ts
     );
+
     return {
+      planTier: nextTier,
       planExpiresAt: nextExp,
       remainingDays,
       totalDaysAdded: nextTotalDays,
+      effectiveDaysAdded,
+      conversionNote,
     };
+  }
+
+  // Legacy alias
+  extendMembershipInTx(userId, days, opts = {}) {
+    return this.applyMembershipInTx(userId, days, { tier: opts.tier || 'max', ...opts });
+  }
+
+  applyTopupInTx(userId, microUsd, { kind = 'topup_pack', refId, note, meta = {} }) {
+    const amount = Math.round(Number(microUsd) || 0);
+    if (!amount) throw new AppError(400, '加油包金额无效');
+    const wallet = this.ensureWallet(userId);
+    const cur = Math.max(0, Number(wallet.topup_micro_usd) || 0);
+    const next = Math.max(0, cur + amount);
+    const nextTotal = Math.max(0, (Number(wallet.total_topup_micro_usd) || 0) + (amount > 0 ? amount : 0));
+    const ts = nowIso();
+    this.db.prepare(
+      'UPDATE wallets SET topup_micro_usd=?,total_topup_micro_usd=?,updated_at=? WHERE user_id=?'
+    ).run(next, nextTotal, ts, userId);
+    this.db.prepare(
+      'INSERT OR IGNORE INTO credit_ledger(id,user_id,delta,balance_after,kind,ref_id,note,meta,created_at) VALUES(?,?,?,?,?,?,?,?,?)'
+    ).run(
+      randomUUID(),
+      userId,
+      amount,
+      next,
+      kind,
+      refId,
+      note,
+      JSON.stringify({ ...meta, unit: 'micro_usd', usd: microToUsd(amount, 4), balanceUsd: microToUsd(next, 4) }),
+      ts
+    );
+    return {
+      topupMicroUsd: next,
+      topupUsd: microToUsd(next, 4),
+      addedMicroUsd: amount,
+      addedUsd: microToUsd(amount, 4),
+    };
+  }
+
+  deductTopupOverflow(userId, { usageSeq, overflowMicroUsd, model = '', harness = '', jobId = null } = {}) {
+    const overflow = Math.max(0, Math.round(Number(overflowMicroUsd) || 0));
+    if (!userId || !overflow || !usageSeq) return { deducted: false, amountMicroUsd: 0 };
+    const refId = `usage:${usageSeq}`;
+    return this.store.tx(() => {
+      const exists = this.db.prepare('SELECT id FROM credit_ledger WHERE kind=? AND ref_id=?').get('topup_spend', refId);
+      if (exists) return { deducted: false, amountMicroUsd: 0, duplicate: true };
+      const wallet = this.ensureWallet(userId);
+      const cur = Math.max(0, Number(wallet.topup_micro_usd) || 0);
+      if (cur <= 0) return { deducted: false, amountMicroUsd: 0, reason: 'empty_topup' };
+      const take = Math.min(cur, overflow);
+      const next = cur - take;
+      const nextSpent = (Number(wallet.total_topup_spent_micro_usd) || 0) + take;
+      const ts = nowIso();
+      this.db.prepare(
+        'UPDATE wallets SET topup_micro_usd=?,total_topup_spent_micro_usd=?,updated_at=? WHERE user_id=?'
+      ).run(next, nextSpent, ts, userId);
+      this.db.prepare(
+        'INSERT INTO credit_ledger(id,user_id,delta,balance_after,kind,ref_id,note,meta,created_at) VALUES(?,?,?,?,?,?,?,?,?)'
+      ).run(
+        randomUUID(),
+        userId,
+        -take,
+        next,
+        'topup_spend',
+        refId,
+        `加油包抵扣：${model || '模型对话'}（-${formatUsd(microToUsd(take, 4), { smallPrecision: true })}）`,
+        JSON.stringify({ unit: 'micro_usd', model, harness, jobId, usd: microToUsd(take, 4) }),
+        ts
+      );
+      return { deducted: true, amountMicroUsd: take, balanceMicroUsd: next };
+    });
+  }
+
+  deductUsage() {
+    return { deducted: false, amount: 0, reason: 'tiered_quota' };
   }
 
   checkAccess(user, now = Date.now()) {
     const billingMode = this.billingMode();
     const enforced = billingMode === 'enforced';
-    if (!user) return { allowed: true, billingMode, enforced, exempt: false, active: true, remainingDays: 0, planExpiresAt: null };
+    if (!user) return { allowed: true, billingMode, enforced, exempt: false, active: true, tier: 'max', remainingDays: 0, planExpiresAt: null, topupMicroUsd: 0 };
     const exempt = this.isExempt(user);
     const wallet = this.ensureWallet(user.id);
     const expiresAt = Number(wallet.plan_expires_at) || null;
     const active = Boolean(expiresAt && expiresAt > now);
+    const tier = exempt ? 'max' : (active ? this.activeTierOf(wallet, now) : 'free');
     const remainingDays = active ? Math.ceil((expiresAt - now) / DAY_MS) : 0;
-    const allowed = !enforced || exempt || active;
-    return { allowed, billingMode, enforced, exempt, active, remainingDays, planExpiresAt: expiresAt };
+    const topupMicroUsd = Math.max(0, Number(wallet.topup_micro_usd) || 0);
+    const allowed = !enforced || exempt || active || topupMicroUsd > 0;
+    return { allowed, billingMode, enforced, exempt, active, tier, remainingDays, planExpiresAt: expiresAt, topupMicroUsd };
   }
 
   formatWalletSummary(user, wallet, now, { billingMode, enforced, alipayConfigured, alipaySandbox }) {
@@ -339,11 +587,13 @@ export class Payments {
     const planExpiresAt = Number(wallet.plan_expires_at) || null;
     const active = Boolean(planExpiresAt && planExpiresAt > now);
     const expired = Boolean(planExpiresAt && planExpiresAt <= now);
+    const tier = exempt ? 'max' : (active ? this.activeTierOf(wallet, now) : 'free');
     const remainingDays = active ? Math.ceil((planExpiresAt - now) / DAY_MS) : 0;
-    const blocked = Boolean(enforced && !exempt && !active);
+    const topupMicroUsd = Math.max(0, Number(wallet.topup_micro_usd) || 0);
+    const blocked = Boolean(enforced && !exempt && !active && topupMicroUsd <= 0);
     const expiringSoon = Boolean(active && remainingDays <= 3);
     return {
-      planType: 'monthly_pass',
+      planType: 'tiered_usd',
       billingMode,
       enforced,
       exempt,
@@ -351,11 +601,17 @@ export class Payments {
       expired,
       blocked,
       expiringSoon,
+      tier,
+      tierLabel: exempt ? '白名单 / 管理员' : PLAN_TIER_LABELS[tier],
       planExpiresAt,
       planExpiresLabel: planExpiresAt ? formatShanghaiExpiry(planExpiresAt) : null,
       remainingDays,
       totalDaysAdded: Number(wallet.total_days_added) || 0,
-      // Kept for backwards compatibility with older UI fields
+      topupMicroUsd,
+      topupUsd: microToUsd(topupMicroUsd, 4),
+      totalTopupUsd: microToUsd(Number(wallet.total_topup_micro_usd) || 0, 2),
+      totalTopupSpentUsd: microToUsd(Number(wallet.total_topup_spent_micro_usd) || 0, 2),
+      // Backwards-compatible fields
       balance: remainingDays,
       totalRecharged: Number(wallet.total_days_added) || 0,
       alipayConfigured,
@@ -390,11 +646,6 @@ export class Payments {
       out.set(u.id, this.formatWalletSummary(u, wallet, now, ctx));
     }
     return out;
-  }
-
-  // Monthly pass mode does not block/deduct per token; token_usage stays metered in credits.js for admin observability.
-  deductUsage() {
-    return { deducted: false, amount: 0, reason: 'monthly_pass' };
   }
 
   issueBillingToken(userId, assistantId, ttlMs = DEFAULT_BILLING_TOKEN_TTL_MS) {
@@ -448,18 +699,23 @@ export class Payments {
         qrDataUrl = null;
       }
     }
-    const durationDays = Number(row.duration_days) || Number(row.credits) || 30;
+    const planKind = row.plan_kind === 'topup' ? 'topup' : 'membership';
+    const durationDays = planKind === 'topup' ? 0 : (Number(row.duration_days) || Number(row.credits) || 30);
+    const topupMicroUsd = Number(row.topup_micro_usd) || 0;
     return {
       id: row.id,
       userId: row.user_id,
       assistantId: row.assistant_id,
       provider: row.provider,
       planId: row.plan_id,
+      planKind,
+      planTier: row.plan_tier || (planKind === 'membership' ? 'max' : null),
       planName: row.plan_name,
       amountFen: row.amount_fen,
       amountYuan: formatFenToYuan(row.amount_fen),
       durationDays,
-      credits: durationDays,
+      topupUsd: microToUsd(topupMicroUsd, 2),
+      credits: planKind === 'topup' ? Math.round(microToUsd(topupMicroUsd, 0)) : durationDays,
       status: row.status,
       payMode: row.pay_mode,
       qrCode: row.status === 'PENDING' ? row.qr_code : null,
@@ -484,16 +740,21 @@ export class Payments {
   listUserLedger(userId, { limit = 30 } = {}) {
     const n = Math.max(1, Math.min(100, Number(limit) || 30));
     return this.db.prepare(
-      'SELECT id,delta,balance_after,kind,ref_id,note,created_at FROM credit_ledger WHERE user_id=? ORDER BY seq DESC LIMIT ?'
-    ).all(userId, n).map(r => ({
-      id: r.id,
-      delta: r.delta,
-      balanceAfter: r.balance_after,
-      kind: r.kind,
-      refId: r.ref_id,
-      note: r.note,
-      createdAt: r.created_at,
-    }));
+      'SELECT id,delta,balance_after,kind,ref_id,note,meta,created_at FROM credit_ledger WHERE user_id=? ORDER BY seq DESC LIMIT ?'
+    ).all(userId, n).map(r => {
+      let meta = {};
+      try { meta = JSON.parse(r.meta || '{}'); } catch {}
+      return {
+        id: r.id,
+        delta: r.delta,
+        balanceAfter: r.balance_after,
+        kind: r.kind,
+        refId: r.ref_id,
+        note: r.note,
+        meta,
+        createdAt: r.created_at,
+      };
+    });
   }
 
   xianyuConfig() {
@@ -529,11 +790,12 @@ export class Payments {
       if (url || copyText) cleanPlanLinks[planId] = { url, copyText };
     }
     const hasAnyGuide = Boolean(merged.storeUrl || merged.copyText || Object.keys(cleanPlanLinks).length);
+    const pol = this.quotaPolicy();
     return {
       enabled: merged.enabled || hasAnyGuide,
       storeUrl: merged.storeUrl,
       copyText: merged.copyText.slice(0, 400),
-      hint: merged.hint.slice(0, 500) || '在闲鱼拍下 ¥60 月卡（周额度 200,000 点/周，普通用户的 200 倍，暂不支持季卡和年卡），自动发货收到兑换码后，粘贴到上方兑换或在微信发送 /redeem 兑换码即可立即生效。',
+      hint: merged.hint.slice(0, 500) || `在闲鱼拍下对应套餐（标准月卡 ¥29/每周 ${formatUsd(pol.proWeeklyUsd)} · 旗舰月卡 ¥60/每周 ${formatUsd(pol.maxWeeklyUsd)} · 永久加油包 ¥15/$15），自动发货后粘贴兑换码或在微信发送 /redeem 兑换码即可秒到账。`,
       planLinks: cleanPlanLinks,
     };
   }
@@ -581,29 +843,62 @@ export class Payments {
     return a.length === b.length && timingSafeEqual(a, b);
   }
 
-  resolveRedeemTarget({ planId, durationDays, days, credits, planName } = {}) {
+  findPlan(rawPlanId) {
+    const id = normalizePlanAlias(rawPlanId);
+    return this.plans.find(p => p.id === id) || null;
+  }
+
+  resolveRedeemTarget({ planId, kind, tier, durationDays, days, topupUsd, credits, planName } = {}) {
     if (planId) {
-      const plan = this.plans.find(p => p.id === String(planId).trim());
+      const plan = this.findPlan(planId);
       if (!plan) throw new AppError(400, `未找到套餐 ${planId}`, 'INVALID_PLAN');
-      return { planId: plan.id, planName: plan.name, durationDays: plan.durationDays };
+      return {
+        planId: plan.id,
+        kind: plan.kind,
+        tier: plan.tier,
+        planName: plan.name,
+        durationDays: plan.durationDays,
+        topupUsd: plan.topupUsd || 0,
+        topupMicroUsd: plan.topupMicroUsd || 0,
+      };
+    }
+    if (kind === 'topup' || (topupUsd != null && Number(topupUsd) > 0)) {
+      const usd = Number(topupUsd);
+      if (!Number.isFinite(usd) || usd <= 0 || usd > 10000) {
+        throw new AppError(400, '加油包金额须为 0.01–10000 美元');
+      }
+      return {
+        planId: null,
+        kind: 'topup',
+        tier: null,
+        planName: String(planName || '').trim().slice(0, 60) || `永久加油包（${formatUsd(usd)}）`,
+        durationDays: 0,
+        topupUsd: Math.round(usd * 100) / 100,
+        topupMicroUsd: usdToMicro(usd),
+      };
     }
     const n = Number(durationDays ?? days ?? credits);
     if (!Number.isInteger(n) || n < 1 || n > 3650) {
-      throw new AppError(400, '请指定有效的 planId 或天数（1–3650 整数）');
+      throw new AppError(400, '请指定有效的 planId、加油包金额或天数（1–3650 整数）');
     }
+    const resolvedTier = tier === 'pro' ? 'pro' : 'max';
     return {
       planId: null,
-      planName: String(planName || '').trim().slice(0, 60) || `自定义 ${n} 天卡密`,
+      kind: 'membership',
+      tier: resolvedTier,
+      planName: String(planName || '').trim().slice(0, 60) || `自定义 ${n} 天${resolvedTier === 'pro' ? '标准月卡 Pro' : '旗舰月卡 Max'}`,
       durationDays: n,
+      topupUsd: 0,
+      topupMicroUsd: 0,
     };
   }
 
-  adminGenerateRedeemBatch(adminUser, { planId, durationDays, days, credits, planName, count = 20, channel = 'xianyu', note = '', expiresInDays = null } = {}) {
-    const qty = Number(count);
+  adminGenerateRedeemBatch(adminUser, { planId, kind, tier, durationDays, days, topupUsd, credits, planName, count, quantity, channel = 'xianyu', note = '', expiresInDays = null } = {}) {
+    const qty = Number(count ?? quantity ?? 20);
     if (!Number.isInteger(qty) || qty < 1 || qty > 500) {
       throw new AppError(400, '单次生成数量须为 1–500 的整数');
     }
-    const target = this.resolveRedeemTarget({ planId, durationDays, days, credits, planName });
+    const target = this.resolveRedeemTarget({ planId, kind, tier, durationDays, days, topupUsd, credits, planName });
     const cleanChannel = String(channel || 'xianyu').trim().toLowerCase().slice(0, 32) || 'xianyu';
     const cleanNote = String(note || '').trim().slice(0, 200);
     let expiresAt = null;
@@ -618,9 +913,10 @@ export class Payments {
 
     this.store.tx(() => {
       const stmt = this.db.prepare(`
-        INSERT INTO redeem_codes(id,hash,code_preview,plan_id,plan_name,credits,duration_days,batch_id,channel,external_order_id,note,status,created_by,expires_at,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,NULL,?,'ACTIVE',?,?,?,?)
+        INSERT INTO redeem_codes(id,hash,code_preview,plan_id,plan_kind,plan_tier,plan_name,credits,duration_days,topup_micro_usd,batch_id,channel,external_order_id,note,status,created_by,expires_at,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,'ACTIVE',?,?,?,?)
       `);
+      const legacyCredits = target.kind === 'topup' ? Math.round(target.topupUsd) : target.durationDays;
       for (let i = 0; i < qty; i += 1) {
         const code = generateRedeemCode();
         stmt.run(
@@ -628,9 +924,12 @@ export class Payments {
           hashRedeemCode(code),
           previewRedeemCode(code),
           target.planId,
+          target.kind,
+          target.tier,
           target.planName,
+          legacyCredits,
           target.durationDays,
-          target.durationDays,
+          target.topupMicroUsd,
           batchId,
           cleanChannel,
           cleanNote,
@@ -641,16 +940,20 @@ export class Payments {
         );
         codes.push(code);
       }
-      this.store.audit(adminUser.id, 'redeem-batch-created', `${batchId}:${qty}x${target.durationDays}d:${cleanChannel}`);
+      const desc = target.kind === 'topup' ? `$${target.topupUsd}` : `${target.tier}:${target.durationDays}d`;
+      this.store.audit(adminUser.id, 'redeem-batch-created', `${batchId}:${qty}x${desc}:${cleanChannel}`);
     });
 
     return {
       batchId,
       channel: cleanChannel,
       planId: target.planId,
+      kind: target.kind,
+      tier: target.tier,
       planName: target.planName,
       durationDays: target.durationDays,
-      credits: target.durationDays,
+      topupUsd: target.topupUsd,
+      credits: target.kind === 'topup' ? Math.round(target.topupUsd) : target.durationDays,
       count: codes.length,
       expiresAt,
       codes,
@@ -659,11 +962,11 @@ export class Payments {
     };
   }
 
-  issueFulfillRedeemCode({ externalOrderId, planId, durationDays, days, credits, planName, channel = 'xianyu', note = '', expiresInDays = null } = {}) {
+  issueFulfillRedeemCode({ externalOrderId, planId, kind, tier, durationDays, days, topupUsd, credits, planName, channel = 'xianyu', note = '', expiresInDays = null } = {}) {
     const extId = String(externalOrderId || '').trim().slice(0, 128);
     if (!extId) throw new AppError(400, '缺少 externalOrderId（闲鱼/外部订单号，用于防重出码）');
     const cleanChannel = String(channel || 'xianyu').trim().toLowerCase().slice(0, 32) || 'xianyu';
-    const target = this.resolveRedeemTarget({ planId, durationDays, days, credits, planName });
+    const target = this.resolveRedeemTarget({ planId, kind, tier, durationDays, days, topupUsd, credits, planName });
     const cleanNote = String(note || '').trim().slice(0, 200);
     let expiresAt = null;
     if (expiresInDays !== null && expiresInDays !== undefined && String(expiresInDays).trim() !== '') {
@@ -675,16 +978,21 @@ export class Payments {
     return this.store.tx(() => {
       const existing = this.db.prepare('SELECT * FROM redeem_codes WHERE channel=? AND external_order_id=?').get(cleanChannel, extId);
       if (existing) {
-        const d = Number(existing.duration_days) || Number(existing.credits) || 30;
+        const isTopup = existing.plan_kind === 'topup';
+        const d = isTopup ? 0 : (Number(existing.duration_days) || Number(existing.credits) || 30);
+        const tUsd = microToUsd(Number(existing.topup_micro_usd) || 0, 2);
         return {
           duplicate: true,
           alreadyIssued: true,
           id: existing.id,
           codePreview: existing.code_preview,
           planId: existing.plan_id,
+          kind: existing.plan_kind || 'membership',
+          tier: existing.plan_tier || (isTopup ? null : 'max'),
           planName: existing.plan_name,
           durationDays: d,
-          credits: d,
+          topupUsd: tUsd,
+          credits: isTopup ? Math.round(tUsd) : d,
           status: existing.status,
           externalOrderId: existing.external_order_id,
           message: '该外部订单已出过兑换码（为保障安全数据库不存明文）；如需补发请先在后台吊销原码或更换订单号。',
@@ -694,17 +1002,21 @@ export class Payments {
       const id = randomUUID();
       const ts = nowIso();
       const batchId = `API_${cleanChannel.toUpperCase()}`;
+      const legacyCredits = target.kind === 'topup' ? Math.round(target.topupUsd) : target.durationDays;
       this.db.prepare(`
-        INSERT INTO redeem_codes(id,hash,code_preview,plan_id,plan_name,credits,duration_days,batch_id,channel,external_order_id,note,status,created_by,expires_at,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,'ACTIVE','fulfill-api',?,?,?)
+        INSERT INTO redeem_codes(id,hash,code_preview,plan_id,plan_kind,plan_tier,plan_name,credits,duration_days,topup_micro_usd,batch_id,channel,external_order_id,note,status,created_by,expires_at,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVE','fulfill-api',?,?,?)
       `).run(
         id,
         hashRedeemCode(code),
         previewRedeemCode(code),
         target.planId,
+        target.kind,
+        target.tier,
         target.planName,
+        legacyCredits,
         target.durationDays,
-        target.durationDays,
+        target.topupMicroUsd,
         batchId,
         cleanChannel,
         extId,
@@ -713,16 +1025,20 @@ export class Payments {
         ts,
         ts
       );
-      this.store.audit('fulfill-api', 'redeem-code-issued', `${cleanChannel}:${extId}:${target.durationDays}d`);
+      const desc = target.kind === 'topup' ? `$${target.topupUsd}` : `${target.tier}:${target.durationDays}d`;
+      this.store.audit('fulfill-api', 'redeem-code-issued', `${cleanChannel}:${extId}:${desc}`);
       return {
         duplicate: false,
         id,
         code,
         codePreview: previewRedeemCode(code),
         planId: target.planId,
+        kind: target.kind,
+        tier: target.tier,
         planName: target.planName,
         durationDays: target.durationDays,
-        credits: target.durationDays,
+        topupUsd: target.topupUsd,
+        credits: legacyCredits,
         channel: cleanChannel,
         externalOrderId: extId,
         deliveryText: formatXianyuDeliveryLine(code, target),
@@ -751,14 +1067,19 @@ export class Payments {
       LIMIT ?
     `;
     const rows = this.db.prepare(sql).all(...params, n).map(r => {
-      const durationDays = Number(r.duration_days) || Number(r.credits) || 30;
+      const isTopup = r.plan_kind === 'topup';
+      const durationDays = isTopup ? 0 : (Number(r.duration_days) || Number(r.credits) || 30);
+      const topupUsd = microToUsd(Number(r.topup_micro_usd) || 0, 2);
       return {
         id: r.id,
         codePreview: r.code_preview,
         planId: r.plan_id,
+        kind: r.plan_kind || 'membership',
+        tier: r.plan_tier || (isTopup ? null : 'max'),
         planName: r.plan_name,
         durationDays,
-        credits: durationDays,
+        topupUsd,
+        credits: isTopup ? Math.round(topupUsd) : durationDays,
         batchId: r.batch_id,
         channel: r.channel,
         externalOrderId: r.external_order_id || null,
@@ -777,10 +1098,19 @@ export class Payments {
         SUM(CASE WHEN status='ACTIVE' THEN 1 ELSE 0 END) AS active,
         SUM(CASE WHEN status='USED' THEN 1 ELSE 0 END) AS used,
         SUM(CASE WHEN status='REVOKED' THEN 1 ELSE 0 END) AS revoked,
-        COALESCE(SUM(CASE WHEN status='ACTIVE' THEN duration_days ELSE 0 END), 0) AS activeDays,
-        COALESCE(SUM(CASE WHEN status='USED' THEN duration_days ELSE 0 END), 0) AS redeemedDays
+        COALESCE(SUM(CASE WHEN status='ACTIVE' AND plan_kind!='topup' THEN duration_days ELSE 0 END), 0) AS activeDays,
+        COALESCE(SUM(CASE WHEN status='USED' AND plan_kind!='topup' THEN duration_days ELSE 0 END), 0) AS redeemedDays,
+        COALESCE(SUM(CASE WHEN status='USED' AND plan_kind='topup' THEN topup_micro_usd ELSE 0 END), 0) AS redeemedTopupMicroUsd
       FROM redeem_codes
     `).get();
+    const byPlan = this.db.prepare(`
+      SELECT COALESCE(plan_id, plan_name) AS planKey, plan_name AS planName, plan_kind AS kind,
+        SUM(CASE WHEN status='ACTIVE' THEN 1 ELSE 0 END) AS active,
+        SUM(CASE WHEN status='USED' THEN 1 ELSE 0 END) AS used
+      FROM redeem_codes
+      GROUP BY planKey, planName, kind
+      ORDER BY used DESC, active DESC
+    `).all();
     return {
       stats: {
         total: Number(summary.total) || 0,
@@ -789,6 +1119,8 @@ export class Payments {
         revoked: Number(summary.revoked) || 0,
         activeDays: Number(summary.activeDays) || 0,
         redeemedDays: Number(summary.redeemedDays) || 0,
+        redeemedTopupUsd: microToUsd(Number(summary.redeemedTopupMicroUsd) || 0, 2),
+        byPlan,
       },
       codes: rows,
     };
@@ -808,7 +1140,7 @@ export class Payments {
   redeemCode(user, rawInput, { source = 'web' } = {}) {
     if (!user) throw new AppError(401, '请先登录');
     if (user.role === 'guest') {
-      throw new AppError(403, '游客账号请先绑定正式账号后再兑换月卡，以免权益丢失', 'GUEST_BIND_REQUIRED');
+      throw new AppError(403, '游客账号请先绑定正式账号后再兑换，以免权益丢失', 'GUEST_BIND_REQUIRED');
     }
     const code = extractRedeemCode(rawInput);
     if (!code) {
@@ -837,21 +1169,60 @@ export class Payments {
         throw new AppError(409, '该兑换码已被使用', 'REDEEM_CODE_USED');
       }
 
+      const isTopup = row.plan_kind === 'topup' || Number(row.topup_micro_usd) > 0;
+      if (isTopup) {
+        const topupMicro = Number(row.topup_micro_usd) || usdToMicro(Number(row.credits) || 15);
+        const topupUsd = microToUsd(topupMicro, 2);
+        const res = this.applyTopupInTx(user.id, topupMicro, {
+          kind: 'redeem_topup',
+          refId: `redeem:${row.id}`,
+          note: `永久加油包兑换：${row.plan_name}（+${formatUsd(topupUsd)} · ${row.code_preview}）`,
+          meta: { codeId: row.id, channel: row.channel, externalOrderId: row.external_order_id, source },
+        });
+        this.store.audit(user.id, 'redeem-topup-used', `${row.id}:+$${topupUsd}:${source}`);
+        return {
+          record: {
+            id: row.id,
+            codePreview: row.code_preview,
+            planId: row.plan_id,
+            kind: 'topup',
+            tier: null,
+            planName: row.plan_name,
+            durationDays: 0,
+            topupUsd,
+            topupBalanceUsd: res.topupUsd,
+            credits: Math.round(topupUsd),
+            channel: row.channel,
+            usedAt: ts,
+          },
+          userId: user.id,
+          source,
+        };
+      }
+
       const durationDays = Number(row.duration_days) || Number(row.credits) || 30;
-      const ext = this.extendMembershipInTx(user.id, durationDays, {
+      // Legacy month_1 codes smoothly map to Flagship Max
+      const targetTier = row.plan_tier === 'pro' ? 'pro' : 'max';
+      const ext = this.applyMembershipInTx(user.id, durationDays, {
+        tier: targetTier,
         kind: 'redeem',
         refId: `redeem:${row.id}`,
         note: `月卡兑换：${row.plan_name}（+${durationDays} 天 · ${row.code_preview}）`,
         meta: { codeId: row.id, channel: row.channel, externalOrderId: row.external_order_id, source },
       });
-      this.store.audit(user.id, 'redeem-code-used', `${row.id}:+${durationDays}d:${source}`);
+      this.store.audit(user.id, 'redeem-code-used', `${row.id}:${targetTier}:+${durationDays}d:${source}`);
       return {
         record: {
           id: row.id,
           codePreview: row.code_preview,
           planId: row.plan_id,
+          kind: 'membership',
+          tier: ext.planTier,
           planName: row.plan_name,
           durationDays,
+          effectiveDaysAdded: ext.effectiveDaysAdded,
+          conversionNote: ext.conversionNote,
+          topupUsd: 0,
           credits: durationDays,
           channel: row.channel,
           planExpiresAt: ext.planExpiresAt,
@@ -885,7 +1256,8 @@ export class Payments {
       username: user?.username || null,
       role: user?.role || 'user',
       wallet,
-      plans: this.plans,
+      quotaPolicy: this.quotaPolicy(),
+      plans: this.plansWithPolicy(),
       orders,
       ledger: this.listUserLedger(userId, { limit: 20 }),
       alipay: this.alipay.publicConfig(),
@@ -896,13 +1268,13 @@ export class Payments {
   async createOrder(user, { planId, isMobile = false, assistantId = null } = {}) {
     if (!user) throw new AppError(401, '请先登录');
     if (user.role === 'guest') {
-      throw new AppError(403, '游客账号请先绑定正式账号后再开通月卡，以免权益丢失', 'GUEST_BIND_REQUIRED');
+      throw new AppError(403, '游客账号请先绑定正式账号后再购买，以免权益丢失', 'GUEST_BIND_REQUIRED');
     }
     if (!this.alipay.configured) {
-      throw new AppError(503, '支付宝直连通道尚未配置，请使用闲鱼月卡兑换码', 'ALIPAY_NOT_CONFIGURED');
+      throw new AppError(503, '支付宝直连通道尚未配置，请使用闲鱼兑换码', 'ALIPAY_NOT_CONFIGURED');
     }
-    const plan = this.plans.find(p => p.id === String(planId || '').trim());
-    if (!plan) throw new AppError(400, '请选择有效的月卡套餐', 'INVALID_PLAN');
+    const plan = this.findPlan(planId);
+    if (!plan) throw new AppError(400, '请选择有效的套餐或加油包', 'INVALID_PLAN');
 
     const resolvedAssistantId = assistantId || this.store.assistants(user.id)[0]?.id || null;
     const now = Date.now();
@@ -919,9 +1291,9 @@ export class Payments {
         throw new AppError(429, `您已有 ${pendingCount} 笔未支付订单，请先完成支付或取消旧订单后再创建`, 'TOO_MANY_PENDING_ORDERS');
       }
       this.db.prepare(`
-        INSERT INTO payment_orders(id,user_id,assistant_id,provider,plan_id,plan_name,amount_fen,credits,duration_days,status,expires_at,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,'PENDING',?,?,?)
-      `).run(orderId, user.id, resolvedAssistantId, 'alipay', plan.id, plan.name, plan.priceFen, plan.durationDays, plan.durationDays, expiresAt, ts, ts);
+        INSERT INTO payment_orders(id,user_id,assistant_id,provider,plan_id,plan_kind,plan_tier,plan_name,amount_fen,credits,duration_days,topup_micro_usd,status,expires_at,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'PENDING',?,?,?)
+      `).run(orderId, user.id, resolvedAssistantId, 'alipay', plan.id, plan.kind, plan.tier, plan.name, plan.priceFen, plan.credits, plan.durationDays, plan.topupMicroUsd || 0, expiresAt, ts, ts);
       this.store.audit(user.id, 'payment-order-created', `${orderId}:${plan.id}:${plan.priceFen}`);
     });
 
@@ -982,18 +1354,35 @@ export class Payments {
       }
 
       const refId = `order:${order.id}`;
-      const existingLedger = this.db.prepare('SELECT id FROM credit_ledger WHERE kind=? AND ref_id=?').get('topup', refId);
-      const durationDays = Number(order.duration_days) || Number(order.credits) || 30;
-      if (!existingLedger) {
-        this.extendMembershipInTx(order.user_id, durationDays, {
-          kind: 'topup',
-          refId,
-          note: `支付宝开通：${order.plan_name}（¥${formatFenToYuan(order.amount_fen)} · +${durationDays} 天）`,
-          meta: { orderId: order.id, tradeNo, source, amountFen: order.amount_fen },
-        });
+      const isTopup = order.plan_kind === 'topup' || Number(order.topup_micro_usd) > 0;
+      if (isTopup) {
+        const existingLedger = this.db.prepare('SELECT id FROM credit_ledger WHERE kind=? AND ref_id=?').get('topup_pack', refId);
+        const topupMicro = Number(order.topup_micro_usd) || usdToMicro(Number(order.credits) || 15);
+        if (!existingLedger) {
+          this.applyTopupInTx(order.user_id, topupMicro, {
+            kind: 'topup_pack',
+            refId,
+            note: `支付宝购买：${order.plan_name}（¥${formatFenToYuan(order.amount_fen)} · +${formatUsd(microToUsd(topupMicro, 2))}）`,
+            meta: { orderId: order.id, tradeNo, source, amountFen: order.amount_fen },
+          });
+        }
+        this.store.audit(order.user_id, 'payment-completed', `${order.id}:+$${microToUsd(topupMicro, 2)}:${source}`);
+      } else {
+        const existingLedger = this.db.prepare('SELECT id FROM credit_ledger WHERE kind=? AND ref_id=?').get('topup', refId);
+        const durationDays = Number(order.duration_days) || Number(order.credits) || 30;
+        const targetTier = order.plan_tier === 'pro' ? 'pro' : 'max';
+        if (!existingLedger) {
+          this.applyMembershipInTx(order.user_id, durationDays, {
+            tier: targetTier,
+            kind: 'topup',
+            refId,
+            note: `支付宝开通：${order.plan_name}（¥${formatFenToYuan(order.amount_fen)} · +${durationDays} 天）`,
+            meta: { orderId: order.id, tradeNo, source, amountFen: order.amount_fen },
+          });
+        }
+        this.store.audit(order.user_id, 'payment-completed', `${order.id}:${targetTier}:+${durationDays}d:${source}`);
       }
 
-      this.store.audit(order.user_id, 'payment-completed', `${order.id}:+${durationDays}d:${source}`);
       return {
         order: this.db.prepare('SELECT * FROM payment_orders WHERE id=?').get(orderId),
         wallet: this.db.prepare('SELECT * FROM wallets WHERE user_id=?').get(order.user_id),
@@ -1150,7 +1539,7 @@ export class Payments {
     return processed;
   }
 
-  adminUpdateConfig(adminUser, { billingMode, freeTrialDays } = {}) {
+  adminUpdateConfig(adminUser, { billingMode, freeTrialDays, freeDailyUsd, proWeeklyUsd, maxWeeklyUsd } = {}) {
     if (billingMode !== undefined) {
       if (!['beta_free', 'enforced'].includes(billingMode)) {
         throw new AppError(400, 'billingMode 仅支持 beta_free 或 enforced');
@@ -1166,10 +1555,24 @@ export class Payments {
       this.store.set('billing:free-trial-days', n);
       this.store.audit(adminUser.id, 'billing-free-trial-days', String(n));
     }
+    if (freeDailyUsd !== undefined || proWeeklyUsd !== undefined || maxWeeklyUsd !== undefined) {
+      const cur = this.quotaPolicy();
+      const next = {
+        freeDailyUsd: freeDailyUsd !== undefined ? Number(freeDailyUsd) : cur.freeDailyUsd,
+        proWeeklyUsd: proWeeklyUsd !== undefined ? Number(proWeeklyUsd) : cur.proWeeklyUsd,
+        maxWeeklyUsd: maxWeeklyUsd !== undefined ? Number(maxWeeklyUsd) : cur.maxWeeklyUsd,
+      };
+      for (const [k, v] of Object.entries(next)) {
+        if (!Number.isFinite(v) || v < 0 || v > 10000) throw new AppError(400, `额度参数 ${k} 无效（须为 0–10000 美元）`);
+        next[k] = Math.round(v * 100) / 100;
+      }
+      this.store.set('billing:quota-policy', next);
+      this.store.audit(adminUser.id, 'billing-quota-policy', JSON.stringify(next));
+    }
     return this.adminOverview();
   }
 
-  adminAdjustWallet(adminUser, targetUserId, { days, delta, clearExpiry = false, note = '', exempt } = {}) {
+  adminAdjustWallet(adminUser, targetUserId, { days, delta, tier = 'max', topupUsd, clearExpiry = false, note = '', exempt } = {}) {
     const target = this.store.user(targetUserId);
     if (!target) throw new AppError(404, '用户不存在');
     if (exempt !== undefined) {
@@ -1180,7 +1583,7 @@ export class Payments {
     if (clearExpiry) {
       this.store.tx(() => {
         this.ensureWallet(targetUserId);
-        this.db.prepare('UPDATE wallets SET plan_expires_at=NULL,updated_at=? WHERE user_id=?').run(nowIso(), targetUserId);
+        this.db.prepare("UPDATE wallets SET plan_expires_at=NULL,plan_tier='free',updated_at=? WHERE user_id=?").run(nowIso(), targetUserId);
         this.store.audit(adminUser.id, 'wallet-clear-expiry', targetUserId);
       });
       adjusted = true;
@@ -1191,15 +1594,35 @@ export class Payments {
       if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 3650) {
         throw new AppError(400, '调整天数须为非零整数（绝对值不超过 3650 天）');
       }
-      const cleanNote = String(note || '').trim().slice(0, 200) || (amount > 0 ? `管理员赠送 ${amount} 天月卡` : `管理员扣减 ${Math.abs(amount)} 天`);
+      const targetTier = tier === 'pro' ? 'pro' : 'max';
+      const cleanNote = String(note || '').trim().slice(0, 200) || (amount > 0 ? `管理员赠送 ${amount} 天${targetTier === 'pro' ? '标准月卡 Pro' : '旗舰月卡 Max'}` : `管理员扣减 ${Math.abs(amount)} 天`);
       this.store.tx(() => {
-        this.extendMembershipInTx(targetUserId, amount, {
+        this.applyMembershipInTx(targetUserId, amount, {
+          tier: targetTier,
           kind: 'admin_adjust',
           refId: `admin:${randomUUID()}`,
           note: cleanNote,
           meta: { actorId: adminUser.id },
         });
-        this.store.audit(adminUser.id, 'wallet-adjust', `${targetUserId}:${amount > 0 ? '+' : ''}${amount}d`);
+        this.store.audit(adminUser.id, 'wallet-adjust', `${targetUserId}:${targetTier}:${amount > 0 ? '+' : ''}${amount}d`);
+      });
+      adjusted = true;
+    }
+    if (topupUsd !== undefined && topupUsd !== null && Number(topupUsd) !== 0) {
+      const usd = Number(topupUsd);
+      if (!Number.isFinite(usd) || Math.abs(usd) > 10000) {
+        throw new AppError(400, '调整加油包金额须在 -10000 至 +10000 美元之间');
+      }
+      const micro = Math.round(usd * MICRO_USD_PER_USD);
+      const cleanNote = String(note || '').trim().slice(0, 200) || (usd > 0 ? `管理员赠送永久加油包 +${formatUsd(usd)}` : `管理员扣减永久加油包 -${formatUsd(Math.abs(usd))}`);
+      this.store.tx(() => {
+        this.applyTopupInTx(targetUserId, micro, {
+          kind: 'admin_topup',
+          refId: `admin-topup:${randomUUID()}`,
+          note: cleanNote,
+          meta: { actorId: adminUser.id },
+        });
+        this.store.audit(adminUser.id, 'wallet-topup-adjust', `${targetUserId}:${usd > 0 ? '+' : ''}$${usd}`);
       });
       adjusted = true;
     }
@@ -1207,6 +1630,30 @@ export class Payments {
       userId: targetUserId,
       adjusted,
       wallet: this.walletSummary(targetUserId),
+    };
+  }
+
+  liabilitySummary(now = Date.now()) {
+    const row = this.db.prepare(`
+      SELECT
+        SUM(CASE WHEN plan_expires_at > ? THEN 1 ELSE 0 END) AS activeMembers,
+        SUM(CASE WHEN plan_expires_at > ? AND plan_tier='pro' THEN 1 ELSE 0 END) AS activeProMembers,
+        SUM(CASE WHEN plan_expires_at > ? AND (plan_tier IS NULL OR plan_tier!='pro') THEN 1 ELSE 0 END) AS activeMaxMembers,
+        COALESCE(SUM(topup_micro_usd), 0) AS unspentTopupMicroUsd,
+        COALESCE(SUM(total_topup_micro_usd), 0) AS totalTopupMicroUsd,
+        COALESCE(SUM(total_topup_spent_micro_usd), 0) AS totalTopupSpentMicroUsd,
+        SUM(CASE WHEN topup_micro_usd > 0 THEN 1 ELSE 0 END) AS topupHolders
+      FROM wallets
+    `).get(now, now, now);
+    return {
+      activeMembers: Number(row.activeMembers) || 0,
+      activeProMembers: Number(row.activeProMembers) || 0,
+      activeMaxMembers: Number(row.activeMaxMembers) || 0,
+      topupHolders: Number(row.topupHolders) || 0,
+      unspentTopupMicroUsd: Number(row.unspentTopupMicroUsd) || 0,
+      unspentTopupUsd: microToUsd(Number(row.unspentTopupMicroUsd) || 0, 2),
+      totalTopupUsd: microToUsd(Number(row.totalTopupMicroUsd) || 0, 2),
+      totalTopupSpentUsd: microToUsd(Number(row.totalTopupSpentMicroUsd) || 0, 2),
     };
   }
 
@@ -1219,17 +1666,22 @@ export class Payments {
       ORDER BY o.created_at DESC
       LIMIT ?
     `).all(n).map(r => {
-      const durationDays = Number(r.duration_days) || Number(r.credits) || 30;
+      const isTopup = r.plan_kind === 'topup';
+      const durationDays = isTopup ? 0 : (Number(r.duration_days) || Number(r.credits) || 30);
+      const topupUsd = microToUsd(Number(r.topup_micro_usd) || 0, 2);
       return {
         id: r.id,
         userId: r.user_id,
         username: r.username,
         planId: r.plan_id,
+        planKind: r.plan_kind || 'membership',
+        planTier: r.plan_tier || (isTopup ? null : 'max'),
         planName: r.plan_name,
         amountFen: r.amount_fen,
         amountYuan: formatFenToYuan(r.amount_fen),
         durationDays,
-        credits: durationDays,
+        topupUsd,
+        credits: isTopup ? Math.round(topupUsd) : durationDays,
         status: r.status,
         providerTradeNo: r.provider_trade_no || null,
         createdAt: r.created_at,
@@ -1241,20 +1693,24 @@ export class Payments {
         COUNT(*) AS totalOrders,
         SUM(CASE WHEN status='COMPLETED' THEN 1 ELSE 0 END) AS completedOrders,
         COALESCE(SUM(CASE WHEN status='COMPLETED' THEN amount_fen ELSE 0 END), 0) AS revenueFen,
-        COALESCE(SUM(CASE WHEN status='COMPLETED' THEN duration_days ELSE 0 END), 0) AS daysSold
+        COALESCE(SUM(CASE WHEN status='COMPLETED' AND plan_kind!='topup' THEN duration_days ELSE 0 END), 0) AS daysSold
       FROM payment_orders
     `).get();
-    const activeMembers = this.db.prepare('SELECT COUNT(*) n FROM wallets WHERE plan_expires_at > ?').get(Date.now()).n;
+    const liability = this.liabilitySummary();
     const redeemList = this.adminListRedeemCodes({ limit: 30 });
     return {
-      planType: 'monthly_pass',
+      planType: 'tiered_usd',
       billingMode: this.billingMode(),
       freeTrialDays: this.freeTrialDays(),
-      activeMembers: Number(activeMembers) || 0,
+      quotaPolicy: this.quotaPolicy(),
+      activeMembers: liability.activeMembers,
+      activeProMembers: liability.activeProMembers,
+      activeMaxMembers: liability.activeMaxMembers,
+      liability,
       alipay: this.alipay.publicConfig(),
       xianyu: this.xianyuConfig(),
       fulfillConfigured: Boolean(this.fulfillToken()),
-      plans: this.plans,
+      plans: this.plansWithPolicy(),
       stats: {
         totalOrders: Number(stats.totalOrders) || 0,
         completedOrders: Number(stats.completedOrders) || 0,

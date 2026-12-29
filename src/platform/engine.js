@@ -7,9 +7,11 @@ import { RUNTIME_LIMITS } from './runtime-limits.js';
 import { splitWechatText } from './wechat-split.js';
 import { parseCommand,submitCommand } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
-import {submitModelCommand,assistantModel,savedAssistantModel,assistantEffort,savedAssistantEffort,defaultReasoningEffort,defaultScheduleEffort,defaultScheduleModel,canAssistantSwitchModel,defaultHarnessKind,harnessKindFor,resolveUserHarness,setUserHarnessOverride,userHarnessOverride} from './models.js';
-import {assistantCreditPreview,buildWeeklyQuotaSummary,calculateCredits,formatCredits,modelPricing,resolveMemberWeeklyCreditLimit,shanghaiBoundaries,summarizeAllUsersWeeklyCredits,summarizePlatformCredits,summarizeUserWeeklyQuota} from './credits.js';
+import {submitModelCommand,assistantModel,savedAssistantModel,assistantEffort,savedAssistantEffort,defaultReasoningEffort,defaultScheduleEffort,defaultScheduleModel,canAssistantSwitchModel,defaultHarnessKind,harnessKindFor,resolveUserHarness,setUserHarnessOverride,userHarnessOverride,resolveUserTierAccess} from './models.js';
+import {assistantCreditPreview,buildQuotaSummary,calculateCostMicroUsd,formatUsd,modelPricing,shanghaiBoundaries,summarizeAllUsersQuota,summarizePlatformCredits,summarizeUserQuota} from './credits.js';
 import {Payments} from './payments.js';
+import {Referrals} from './referrals.js';
+import {RetentionMailer} from './retention-emails.js';
 import {notificationPreferences,isQuiet,notificationKind,buildDigests,tickWindowReminders,windowReminderInvalid} from './notification-preferences.js';
 import {Organizer} from './organizer.js';
 import { Operations, latestActivityAt, isActiveUser } from './ops.js';
@@ -62,9 +64,11 @@ function buildMigratedHistory(messages,excludeIds,maxBytes=24576){
   return '以下是该助手切换到新执行器前的近期历史对话记录（仅作上下文衔接参考，以用户最新输入和 /workspace 记忆文件为准）：\n'+kept.join('\n')+'\n\n';
 }
 export class Engine extends EventEmitter {
-  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl,emailConfigured=false,webhookOptions={},paymentOptions={}}={}){
-    super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels,publicUrl:publicUrl||'',emailConfigured:Boolean(emailConfigured)});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);this.ops=new Operations(store,dir);this.webhooks=new Webhooks(store,dir,webhookOptions);
+  constructor(store,dir,{channelFactory=o=>new WechatChannel(o),harnessFactory=o=>(o.harness||process.env.PLATFORM_HARNESS||'codex')==='agy'?new AgyHarness(o):new CodexHarness(o),publishDownload,listModels,publicUrl,emailConfigured=false,mailer=null,webhookOptions={},paymentOptions={}}={}){
+    super();Object.assign(this,{store,dir,channelFactory,harnessFactory,publishDownload,listModels,publicUrl:publicUrl||'',emailConfigured:Boolean(emailConfigured||mailer?.configured),mailer});this.runtimes=new Map();this.opening=new Map();this.locks=new Map();this.closed=false;this.schedules=new Schedules(store);this.organizer=new Organizer(store);this.ops=new Operations(store,dir);this.webhooks=new Webhooks(store,dir,webhookOptions);
     this.payments=new Payments(store,{publicUrl:this.publicUrl,...paymentOptions,onOrderCompleted:(order,wallet)=>this.notifyOrderCompleted(order,wallet),onRedeemCompleted:(record,userId,wallet,meta)=>this.notifyRedeemCompleted(record,userId,wallet,meta)});
+    this.referrals=new Referrals(store);
+    this.retentionMailer=new RetentionMailer(store,{mailer:this.mailer,publicUrl:this.publicUrl});
   }
   publish(id,type,data){this.emit('event',{assistantId:id,type,data});}
   async init(){await migrateSingleAssistant(this.store,this.dir);this.store.recover();this.schedules.settle();for(const a of this.store.assistants()){const r=await this.runtime(a);if(a.active){await r.channel.start();this.reconcile(a.id,r);this.wake(a.id);this.deliver(a.id);}}this.tickSchedules();this.scheduleTimer=setInterval(()=>this.tickSchedules(),10000);this.scheduleTimer.unref();}
@@ -73,6 +77,7 @@ export class Engine extends EventEmitter {
     try{this.organizer.tick(this,now);}catch(error){for(const id of this.runtimes.keys())this.publish(id,'error',{message:`待办检查失败：${error.message}`});}
     tickWindowReminders(this,now);
     void this.payments.reconcilePendingOrders(now).catch(()=>{});
+    void this.retentionMailer.tick(this,now).catch(()=>{});
     for(const id of this.runtimes.keys())this.deliver(id,now);
     for(const task of this.schedules.due(now)){
       if(!this.connected(task.assistant_id))continue;
@@ -130,6 +135,7 @@ export class Engine extends EventEmitter {
           }
           this.store.set(key,a.id);this.store.set(`assistant-binding:${a.id}`,{id:account.id,userId:account.userId});
         });
+        queueMicrotask(()=>{try{this.referrals.tryFulfillReferral(this,a.user_id,{wechatUserId:account.userId});}catch{}});
       }});
       const defaultKind=resolveUserHarness(this.store,a.user_id);
       const savedModel=savedAssistantModel(this.store,a.id,defaultKind);
@@ -163,12 +169,13 @@ export class Engine extends EventEmitter {
     r.connectionStop=stopping.finally(()=>{r.connectionStop=null;if(!this.closed&&this.connected(id))this.wake(id);});
     return r.connectionStop;
   }
-  weeklyQuotaForUser(user,now=Date.now()){
+  quotaForUser(user,now=Date.now()){
     if(!user)return null;
     const access=this.payments.checkAccess(user,now);
-    return summarizeUserWeeklyQuota(this.store.db,user,{now,exempt:access.exempt,member:access.active});
+    return summarizeUserQuota(this.store.db,user,{now,tier:access.tier,exempt:access.exempt,topupMicroUsd:access.topupMicroUsd,policy:this.payments.quotaPolicy()});
   }
-  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0,curModel=assistantModel(this.store,id,r),curHarness=harnessKindFor(r,this.store,id);return {...a,harness:curHarness,harnessOverride:a?userHarnessOverride(this.store,a.user_id):null,model:curModel,effort:assistantEffort(this.store,id,r),defaultEffort:defaultReasoningEffort(),modelPricing:modelPricing(curModel),usageSummary:assistantCreditPreview(this.store.db,id),weeklyQuota:owner?this.weeklyQuotaForUser(owner):null,wallet:owner?this.payments.walletSummary(owner.id):null,canSwitchModel:canAssistantSwitchModel(this.store,id),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
+  weeklyQuotaForUser(user,now=Date.now()){return this.quotaForUser(user,now);}
+  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0,tierAccess=resolveUserTierAccess(this,this.store,a?.user_id),curModel=assistantModel(this.store,id,r,tierAccess),curHarness=harnessKindFor(r,this.store,id),quota=owner?this.quotaForUser(owner):null;return {...a,harness:curHarness,harnessOverride:a?userHarnessOverride(this.store,a.user_id):null,model:curModel,effort:assistantEffort(this.store,id,r),defaultEffort:defaultReasoningEffort(),modelPricing:modelPricing(curModel),usageSummary:assistantCreditPreview(this.store.db,id),quota,weeklyQuota:quota,wallet:owner?this.payments.walletSummary(owner.id):null,canSwitchModel:canAssistantSwitchModel(this.store,id),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
   list(userId){return this.store.assistants(userId).map(a=>{const s=this.snapshot(a.id);return {...s,connection:{...s.connection,qr:undefined}};});}
   async switchUserHarness(userId,targetHarness){
     return this.lock(userId,async()=>{
@@ -204,7 +211,8 @@ export class Engine extends EventEmitter {
     const day7Start=new Date(nowMs-6*86400000).toISOString();
     const day30Start=new Date(nowMs-29*86400000).toISOString();
     const creditStats=summarizePlatformCredits(this.store.db,{todayStart,day7Start,day30Start});
-    const weeklyBatch=summarizeAllUsersWeeklyCredits(this.store.db,{now:nowMs});
+    const quotaBatch=summarizeAllUsersQuota(this.store.db,{now:nowMs});
+    const policy=this.payments.quotaPolicy();
     const users=this.store.users();
     const walletsByUser=this.payments.walletSummariesByUser(users,nowMs);
     return users.map(u=>{
@@ -220,14 +228,25 @@ export class Engine extends EventEmitter {
         total:cu?.totalCredits||0,
         costUsd:cu?Math.round(cu.totalCostUsd*100)/100:0,
         todayCostUsd:cu?Math.round(cu.todayCostUsd*100)/100:0,
+        last7dCostUsd:cu?Math.round(cu.last7dCostUsd*100)/100:0,
       };
       const wallet=walletsByUser.get(u.id);
-      const wUsage=weeklyBatch.byUser.get(u.id);
-      const weeklyQuota=buildWeeklyQuotaSummary(u,{used:wUsage?.used||0,turns:wUsage?.turns||0,exempt:wallet.exempt,member:wallet.active,window:weeklyBatch.window});
+      const qUsage=quotaBatch.byUser.get(u.id);
+      const quota=buildQuotaSummary(u,{
+        tier:wallet.tier,
+        dailyUsedMicroUsd:qUsage?.dailyUsedMicroUsd||0,
+        dailyTurns:qUsage?.dailyTurns||0,
+        weeklyUsedMicroUsd:qUsage?.weeklyUsedMicroUsd||0,
+        weeklyTurns:qUsage?.weeklyTurns||0,
+        topupMicroUsd:wallet.topupMicroUsd||0,
+        exempt:wallet.exempt,
+        policy,
+        windows:quotaBatch.windows,
+      });
       const harness=a?harnessKindFor(runtime,this.store,a.id):resolveUserHarness(this.store,u.id);
       const harnessOverride=userHarnessOverride(this.store,u.id);
       return {...u,assistantId:a?.id||null,assistantName:a?.name||null,harness,harnessOverride,defaultHarness:defaultHarnessKind(),
-        messageCount:stats.get(a?.id)?.messageCount||0,lastUsedAt,active24h,credits,wallet,weeklyQuota,
+        messageCount:stats.get(a?.id)?.messageCount||0,lastUsedAt,active24h,credits,wallet,quota,weeklyQuota:quota,
         running:Boolean(runtime?.active),wechat:{phase,connected,linked}};
     });
   }
@@ -298,12 +317,14 @@ export class Engine extends EventEmitter {
       if(!blocked.duplicate){this.publish(id,'message',blocked.message);this.publish(id,'message',blocked.reply);this.publish(id,'assistant',this.snapshot(id));this.deliver(id);}
       return blocked;
     }
-    const weeklyQuota=this.weeklyQuotaForUser(owner);
-    if(weeklyQuota?.exceeded){
-      const memberLimit=resolveMemberWeeklyCreditLimit();
-      const upgradeTip=!weeklyQuota.member&&memberLimit>weeklyQuota.limit?`开通月卡可将周额度提升至 ${formatCredits(memberLimit)}（发送 /pay 查看）。`:'';
-      if(source==='web')throw new AppError(429,`本周额度已达上限（已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}），将于 ${weeklyQuota.weekResetLabel}（北京时间）自动重置。${upgradeTip}发送 /quota 查看明细。`,'WEEKLY_QUOTA_EXCEEDED',{used:weeklyQuota.used,limit:weeklyQuota.limit,remaining:0,member:weeklyQuota.member,memberLimit,resetAt:weeklyQuota.weekResetAt,resetLabel:weeklyQuota.weekResetLabel});
-      const notice=`本周额度已达上限（已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}），已暂停继续回复。\n额度将于 ${weeklyQuota.weekResetLabel}（北京时间）自动重置。${upgradeTip?`\n${upgradeTip}`:''}\n发送 /quota 可随时查看本周用量与模型明细。`;
+    const quota=this.quotaForUser(owner);
+    if(quota?.exceeded){
+      const upgradeTip=quota.tier==='free'
+        ?`升级标准月卡（¥29/月，每周 ${formatUsd(quota.proWeeklyUsd)}）或购买永久加油包（¥15=$15）即可立即继续（发送 /pay 查看）。`
+        :'可购买 ¥15=$15 永久加油包（永不过期）立即扩容，或升级旗舰月卡（发送 /pay 查看）。';
+      const periodName=quota.period==='daily'?'今日免费额度':'本周额度';
+      if(source==='web')throw new AppError(429,`${periodName}已用完（已用 ${formatUsd(quota.usedUsd,{smallPrecision:true})} / ${formatUsd(quota.limitUsd)}），将于 ${quota.resetLabel}（北京时间）自动重置。${upgradeTip}`,'WEEKLY_QUOTA_EXCEEDED',{usedUsd:quota.usedUsd,limitUsd:quota.limitUsd,used:quota.used,limit:quota.limit,remaining:0,period:quota.period,tier:quota.tier,member:quota.member,resetAt:quota.resetAt,resetLabel:quota.resetLabel});
+      const notice=`${periodName}已用完（已用 ${formatUsd(quota.usedUsd,{smallPrecision:true})} / ${formatUsd(quota.limitUsd)}），已暂停继续回复。\n额度将于 ${quota.resetLabel}（北京时间）自动重置。\n${upgradeTip}\n发送 /quota 查看详细账单。`;
       const sk=`${source}:${key}`;
       const blocked=this.store.tx(()=>{
         const existing=this.store.db.prepare('SELECT * FROM messages WHERE assistant_id=? AND source_key=?').get(id,sk);
@@ -537,7 +558,8 @@ export class Engine extends EventEmitter {
           }
         }
         const migratedHistory=migrating?buildMigratedHistory(this.store.recent(id,40),selectedMsgIds):"";
-        const baseModel=assistantModel(this.store,id,r);
+        const tierAccess=resolveUserTierAccess(this,this.store,a.user_id);
+        const baseModel=assistantModel(this.store,id,r,tierAccess);
         const scheduleModel=isScheduled?defaultScheduleModel(targetHarness):null;
         const desiredModel=scheduleModel||baseModel;
         if(desiredModel&&r.harness.model&&r.harness.model!==desiredModel)r.harness.setModel?.(desiredModel);
@@ -602,7 +624,7 @@ export class Engine extends EventEmitter {
           this.publish(id,'message',message);sendMessage(item,event.type==='message');
         }});
         const runResult=await task;
-        if(runResult?.usage){try{const usedHarness=runResult.harness||r.harness.kind||a.harness||'agy',usedModel=runResult.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r);const usageSeq=this.store.recordTokenUsage(id,{jobId:job.id,harness:usedHarness,model:usedModel,...runResult.usage});if(usageSeq){const spent=calculateCredits({model:usedModel,...runResult.usage});if(spent>0)this.payments.deductUsage(id,{usageSeq,credits:spent,model:usedModel,harness:usedHarness,jobId:job.id});}}catch{}}
+        if(runResult?.usage){try{const usedHarness=runResult.harness||r.harness.kind||a.harness||'agy',usedModel=runResult.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r,tierAccess);const usageSeq=this.store.recordTokenUsage(id,{jobId:job.id,harness:usedHarness,model:usedModel,...runResult.usage});if(usageSeq&&owner)this.settleTurnQuota(id,owner,{usageSeq,usedModel,usedHarness,jobId:job.id,usage:runResult.usage});}catch{}}
         if(run.interrupted||!this.connected(id))throw Object.assign(new Error('微信连接已断开'),{code:'interrupted'});for(const item of run.items.values()){sendMessage(item,true);this.publish(id,'message',this.store.updateMessage(item.id,item.text,'complete'));}
         for(const j of selected)this.store.jobState(j.id,'done');
         if(isolatedSchedule){
@@ -618,7 +640,7 @@ export class Engine extends EventEmitter {
           this.maybeNudgeWechatGuest(id,a,selected);
         }
       }catch(error){
-        if(error?.usage){try{const usedHarness=error.harness||r.harness.kind||'agy',usedModel=error.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r);const usageSeq=this.store.recordTokenUsage(id,{jobId:job.id,harness:usedHarness,model:usedModel,...error.usage});if(usageSeq){const spent=calculateCredits({model:usedModel,...error.usage});if(spent>0)this.payments.deductUsage(id,{usageSeq,credits:spent,model:usedModel,harness:usedHarness,jobId:job.id});}}catch{}}
+        if(error?.usage){try{const aErr=this.store.assistant(id),ownerErr=aErr&&this.store.user(aErr.user_id),usedHarness=error.harness||r.harness.kind||aErr?.harness||'agy',usedModel=error.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r);const usageSeq=this.store.recordTokenUsage(id,{jobId:job.id,harness:usedHarness,model:usedModel,...error.usage});if(usageSeq&&ownerErr)this.settleTurnQuota(id,ownerErr,{usageSeq,usedModel,usedHarness,jobId:job.id,usage:error.usage});}catch{}}
         const interrupted=run.interrupted||this.closed||error.code==='interrupted';
         for(const item of run.items.values()){sendMessage(item,true);this.publish(id,'message',this.store.updateMessage(item.id,item.text,interrupted?'interrupted':'error'));}
         const requeue=run.superseded&&!run.submitted&&!this.closed&&this.store.assistant(id)?.active;
@@ -657,11 +679,45 @@ export class Engine extends EventEmitter {
     this.publish(id,'assistant',this.snapshot(id));
     return {assistant:this.snapshot(id),message};
   }
+  settleTurnQuota(id,owner,{usageSeq,usedModel,usedHarness,jobId,usage}){
+    try{
+      const turnMicro=calculateCostMicroUsd({model:usedModel,...usage});
+      if(turnMicro<=0)return;
+      const quotaAfter=this.quotaForUser(owner);
+      if(!quotaAfter?.enabled||quotaAfter.exempt)return;
+      // Deduct only the overflow above period quota from permanent top-up pack
+      if(quotaAfter.usedMicroUsd>quotaAfter.limitMicroUsd&&quotaAfter.topupMicroUsd>0){
+        const overflow=Math.min(turnMicro,quotaAfter.usedMicroUsd-quotaAfter.limitMicroUsd);
+        if(overflow>0){
+          this.payments.deductTopupOverflow(owner.id,{usageSeq,overflowMicroUsd:overflow,model:usedModel,harness:usedHarness,jobId});
+        }
+      }
+      // 80% gentle warning once per period
+      const latestQuota=this.quotaForUser(owner);
+      if(latestQuota?.nearLimit){
+        const warnKey=`quota-warn:${owner.id}:${latestQuota.periodKey}`;
+        if(!this.store.get(warnKey)){
+          this.store.set(warnKey,{at:Date.now(),percent:latestQuota.percent});
+          const pName=latestQuota.period==='daily'?'今日免费额度':'本周额度';
+          const tail=latestQuota.topupUsd>0
+            ?`永久加油包余额 ${formatUsd(latestQuota.topupUsd)}，用完周期额度后会自动无缝抵扣。`
+            :(latestQuota.tier==='free'
+              ?`将于 ${latestQuota.resetLabel} 重置；如需更高额度或解锁 Terra/Sol/Astra，发送 /pay 查看月卡与加油包。`
+              :`将于 ${latestQuota.resetLabel} 重置；如需临时扩容可发送 /pay 了解 ¥15=$15 永久加油包。`);
+          const text=`💡 温馨提示：${pName}已用 ${formatUsd(latestQuota.usedUsd,{smallPrecision:true})} / ${formatUsd(latestQuota.limitUsd)}（${latestQuota.percent}%）。${tail}`;
+          const m=this.store.addMessage(id,{role:'system',kind:'status',source:'system',sourceKey:`quota-warn:${owner.id}:${latestQuota.periodKey}`,text});
+          this.publish(id,'message',m);
+          this.enqueueText(id,text,`quota-warn:${owner.id}:${latestQuota.periodKey}`);
+        }
+      }
+    }catch{}
+  }
   notifyOrderCompleted(order,wallet){
     if(!order?.user_id)return;
-    const days=Number(order.duration_days)||Number(order.credits)||30;
-    const exp=wallet?.planExpiresLabel||'已生效';
-    const text=`✅ 月卡开通成功：${order.plan_name}（+${days} 天）\n当前到期时间：${exp}（剩余 ${wallet?.remainingDays??days} 天）\n现在可以直接继续使用助手了。`;
+    const isTopup=order.plan_kind==='topup'||Number(order.topup_micro_usd)>0;
+    const text=isTopup
+      ?`✅ 永久加油包到账：${order.plan_name}（+${formatUsd((Number(order.topup_micro_usd)||0)/1e6)}）\n当前永久加油包余额：${formatUsd(wallet?.topupUsd||0)}（永不过期，周期额度用完后自动抵扣）。`
+      :`✅ 月卡开通成功：${order.plan_name}（+${Number(order.duration_days)||30} 天）\n当前等级：${wallet?.tierLabel||'月卡会员'} · 到期时间：${wallet?.planExpiresLabel||'已生效'}（剩余 ${wallet?.remainingDays??30} 天）\n现在可以直接继续使用助手并切换高阶模型了。`;
     for(const a of this.store.assistants(order.user_id)){
       const sourceKey=`payment-completed:${order.id}`;
       const existing=this.store.db.prepare('SELECT id FROM messages WHERE assistant_id=? AND source_key=?').get(a.id,sourceKey);
@@ -679,9 +735,10 @@ export class Engine extends EventEmitter {
   }
   notifyRedeemCompleted(record,userId,wallet,{source='web'}={}){
     if(!userId||!record?.id)return;
-    const days=Number(record.durationDays)||30;
-    const exp=wallet?.planExpiresLabel||record.planExpiresLabel||'已生效';
-    const text=`✅ 月卡兑换成功：${record.planName}（+${days} 天）\n当前到期时间：${exp}（剩余 ${wallet?.remainingDays??days} 天）\n现在可以直接继续使用助手了。`;
+    const isTopup=record.kind==='topup';
+    const text=isTopup
+      ?`✅ 永久加油包兑换成功：${record.planName}（+${formatUsd(record.topupUsd)}）\n当前永久加油包余额：${formatUsd(wallet?.topupUsd||0)}（永不过期）。`
+      :`✅ 月卡兑换成功：${record.planName}（+${Number(record.durationDays)||30} 天）${record.conversionNote?`\n${record.conversionNote}`:''}\n当前等级：${wallet?.tierLabel||'月卡会员'} · 到期时间：${wallet?.planExpiresLabel||record.planExpiresLabel||'已生效'}（剩余 ${wallet?.remainingDays??30} 天）\n现在可以直接切换对应模型继续使用了。`;
     for(const a of this.store.assistants(userId)){
       if(source!=='wechat-command'){
         const sourceKey=`redeem-completed:${record.id}`;
@@ -697,6 +754,30 @@ export class Engine extends EventEmitter {
         }
       }
       this.publish(a.id,'assistant',this.snapshot(a.id));
+    }
+  }
+  notifyReferralRewarded(outcome){
+    if(!outcome?.referralId)return;
+    const pushNotice=(uid,key,text)=>{
+      for(const a of this.store.assistants(uid)){
+        const existing=this.store.db.prepare('SELECT id FROM messages WHERE assistant_id=? AND source_key=?').get(a.id,key);
+        if(!existing){
+          const msg=this.store.tx(()=>{
+            const m=this.store.addMessage(a.id,{role:'system',kind:'notice',text,source:'referral',sourceKey:key});
+            for(const d of this.textDeliveries(a.id,text,`${key}:${a.id}`))this.store.queueDelivery(d.id,a.id,{...d.payload,notice:'direct'});
+            return m;
+          });
+          this.publish(a.id,'message',msg);
+          this.deliver(a.id);
+        }
+        this.publish(a.id,'assistant',this.snapshot(a.id));
+      }
+    };
+    if(outcome.inviteeDays>0){
+      pushNotice(outcome.inviteeUserId,`referral-invitee:${outcome.referralId}`,`🎁 好友邀请新人礼已到账：已为你开通 ${outcome.inviteeDays} 天「标准月卡 Pro」体验（每周 $20 额度，解锁 Luna / Terra / Sol）。发送 /modellist 立即体验！`);
+    }
+    if(outcome.inviterUsd>0){
+      pushNotice(outcome.inviterUserId,`referral-inviter:${outcome.referralId}`,`🎉 邀请奖励已到账：好友 ${outcome.inviteeUsername} 已完成注册并连接微信，为你发放 +${formatUsd(outcome.inviterUsd)} 永久加油包（永不过期）。发送 /invite 查看邀请记录。`);
     }
   }
   guestBindUrl(id){

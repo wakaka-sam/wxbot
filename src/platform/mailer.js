@@ -214,10 +214,32 @@ export function createMailer({ env = process.env, sendMail } = {}) {
     await smtpSend(cfg, { to, subject, text, html });
   }
 
+  async function sendBrandedEmail({ to, subject, heading, bodyText, bodyHtml, ctaText = '', ctaUrl = '', footer = '' }) {
+    const safeHeading = String(heading || subject || 'ClawBot 通知').replace(/[<>&"]/g, '');
+    const safeFooter = String(footer || '').replace(/[<>&"]/g, '');
+    const ctaBlock = ctaUrl
+      ? `<p style="margin:20px 0 0;"><a href="${String(ctaUrl).replace(/"/g, '&quot;')}" style="display:inline-block;padding:10px 20px;background:#176848;color:#fff;text-decoration:none;border-radius:8px;font-size:14px;font-weight:600;">${String(ctaText || '立即查看').replace(/[<>&"]/g, '')}</a></p>`
+      : '';
+    const html = `<!doctype html><html><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC',sans-serif;color:#242724;background:#f7f7f3;padding:24px;">
+      <div style="max-width:520px;margin:0 auto;background:#fff;border:1px solid #e4e1da;border-radius:14px;padding:28px;">
+        <h2 style="margin:0 0 14px;color:#176848;font-size:20px;">${safeHeading}</h2>
+        ${bodyHtml || `<p style="margin:0;font-size:14px;line-height:1.7;white-space:pre-wrap;">${String(bodyText || '').replace(/[<>&"]/g, '')}</p>`}
+        ${ctaBlock}
+        ${safeFooter ? `<p style="margin:20px 0 0;font-size:12px;color:#77766f;line-height:1.6;border-top:1px solid #ece9e2;padding-top:12px;">${safeFooter}</p>` : ''}
+      </div>
+    </body></html>`;
+    if (sendMail) {
+      await sendMail({ to, subject, text: bodyText, html, purpose: 'branded' });
+      return;
+    }
+    await smtpSend(cfg, { to, subject, text: bodyText, html });
+  }
+
   return {
     configured,
     sendVerificationEmail,
     sendRegistrationEmail,
+    sendBrandedEmail,
     verify: () => (sendMail ? Promise.resolve(true) : smtpVerify(cfg)),
   };
 }

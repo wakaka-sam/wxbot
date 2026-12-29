@@ -71,6 +71,7 @@ test('Feature 2: /new command, POST /new-session, and GET/POST model endpoints w
   try {
     const alice = await register(f, 'alice');
     const aid = await create(alice, 'Alice助手');
+    f.app.store.set(`billing:exempt:${f.app.store.assistant(aid).user_id}`, true);
     const admin = f.client();
     await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' });
 

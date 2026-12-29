@@ -262,8 +262,8 @@ test('端到端：¥60 月卡制开启拦截、支付宝回调顺延续费、主
     // /pay command still works when blocked
     const payCmd = await alice.request(`/api/assistants/${aid}/messages`, { text: '/pay' });
     assert.equal(payCmd.status, 202);
-    assert.match(payCmd.data.reply.text, /月卡会员与续费/);
-    assert.match(payCmd.data.reply.text, /¥60\.00（30 天）/);
+    assert.match(payCmd.data.reply.text, /月卡套餐与永久加油包/);
+    assert.match(payCmd.data.reply.text, /¥60\.00（30 天/);
 
     // Scheduled agent task blocked when expired, while lightweight reminder still runs
     const pastAt = new Date(Date.now() + 60_000).toISOString();
@@ -380,8 +380,9 @@ test('闲鱼月卡兑换码全流程：批量生码导出、微信/免登链接�
 
     // WeChat /redeem with full pasted message -> activates 30 days & unlocks!
     runtime.channel.input(`/redeem 您的月卡兑换码：${code1}（30天），回助手发即可`, 'wx-redeem-m1');
-    await until(() => customFake.sent.some(item => item.text.includes('月卡兑换成功：月卡（30 天）')));
+    await until(() => customFake.sent.some(item => item.text.includes('月卡兑换成功：旗舰月卡 Max（30 天）')));
     assert.equal((await bob.request('/api/payments/summary')).data.wallet.remainingDays, 30);
+    assert.equal((await bob.request('/api/payments/summary')).data.wallet.tier, 'max');
     assert.equal((await bob.request('/api/payments/summary')).data.wallet.blocked, false);
 
     // Duplicate redemption rejected
@@ -401,9 +402,9 @@ test('闲鱼月卡兑换码全流程：批量生码导出、微信/免登链接�
     assert.equal(r3.status, 200);
     assert.equal(r3.data.wallet.remainingDays, 60);
 
-    // Only monthly pass (month_1) is offered; quarter/year plans are not supported
+    // 3 SKUs offered: pro_month (¥29), max_month (¥60), pack_15 (¥15=$15); quarter/year still rejected
     const summaryData = (await bob.request('/api/payments/summary')).data;
-    assert.deepEqual(summaryData.plans.map(p => p.id), ['month_1']);
+    assert.deepEqual(summaryData.plans.map(p => p.id), ['pro_month', 'max_month', 'pack_15']);
     assert.equal((await admin.request('/api/admin/payments/redeem-codes/batch', { planId: 'month_3', count: 1 })).status, 400);
     assert.equal((await admin.request('/api/admin/payments/redeem-codes/batch', { planId: 'year_1', count: 1 })).status, 400);
 

@@ -9,8 +9,8 @@ import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 import { Engine } from './engine.js';
 import { createMailer } from './mailer.js';
 import { RUNTIME_LIMITS } from './runtime-limits.js';
-import { listHarnessModels, switchAssistantModel, switchAssistantEffort, assistantModel, defaultModel, defaultReasoningEffort, harnessKindFor, canSwitchModel, setUserModelSwitchAccess, modelSwitchPolicy } from './models.js';
-import { modelPricing, summarizeAssistantCredits, SUGGESTED_PLANS } from './credits.js';
+import { listHarnessModels, switchAssistantModel, switchAssistantEffort, assistantModel, defaultModel, defaultReasoningEffort, harnessKindFor, canSwitchModel, setUserModelSwitchAccess, modelSwitchPolicy, resolveUserTierAccess } from './models.js';
+import { canTierUseModel, modelPricing, summarizeAssistantCredits, SUGGESTED_PLANS } from './credits.js';
 import { buildAdminDashboard } from './dashboard.js';
 import { startMailNotifications, mailOwner } from './mail-notifications.js';
 import {searchMessages,messageContext} from './history-search.js';
@@ -171,7 +171,7 @@ const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Re
 export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR||join(root,'platform-data')),publicUrl=process.env.PLATFORM_PUBLIC_URL,adminUsername=process.env.PLATFORM_ADMIN_USERNAME||'admin',adminPassword=process.env.PLATFORM_ADMIN_PASSWORD,engineOptions={},downloadTokenFile=process.env.WXBOT_DOWNLOAD_TOKEN_FILE,sendMail,emailRegisterRequired}={}){
  const downloads=new Downloads(join(dir,'downloads'),{publicUrl});
  const mailer=createMailer({sendMail});
- const store=new PlatformStore(dir),auth=new Auth(store,{secure:publicUrl?.startsWith('https://')}),engine=new Engine(store,dir,{publicUrl,emailConfigured:mailer.configured,publishDownload:(...args)=>downloads.publish(...args),...engineOptions});
+ const store=new PlatformStore(dir),auth=new Auth(store,{secure:publicUrl?.startsWith('https://')}),engine=new Engine(store,dir,{publicUrl,emailConfigured:mailer.configured,mailer,publishDownload:(...args)=>downloads.publish(...args),...engineOptions});
  const resolveEmailRegisterRequired=()=>{
   if(emailRegisterRequired!==undefined)return Boolean(emailRegisterRequired);
   const raw=String(process.env.PLATFORM_EMAIL_VERIFY_REGISTER??'auto').trim().toLowerCase();
@@ -276,6 +276,9 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     const result=engine.payments.issueFulfillRedeemCode({
      externalOrderId:payload.externalOrderId||payload.orderId||payload.tid||payload.order_no,
      planId:payload.planId||payload.plan_id||payload.skuId||payload.sku_id,
+     kind:payload.kind,
+     tier:payload.tier,
+     topupUsd:payload.topupUsd!=null?Number(payload.topupUsd):undefined,
      durationDays:payload.durationDays!=null?Number(payload.durationDays):(payload.days!=null?Number(payload.days):undefined),
      credits:payload.credits!=null?Number(payload.credits):undefined,
      planName:payload.planName||payload.plan_name,
@@ -336,6 +339,12 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     if(!info)return send(200,{valid:false,reason:'该专属绑定链接已失效或已被使用，请在微信发送 /account 获取新链接。'});
     return send(200,{valid:true,assistantName:info.assistantName,messageCount:info.messageCount,expiresAt:info.expiresAt});
    }
+   if(path==='/api/referrals/inspect'&&req.method==='GET'){
+    auth.rate(`ref-inspect:${ip}`,60,60000);
+    const info=engine.referrals.inspectCode(url.searchParams.get('code')||'');
+    if(!info)return send(200,{valid:false});
+    return send(200,{valid:true,code:info.code,inviterUsername:info.inviterUsername,config:engine.referrals.config()});
+   }
    // Scoped checkout endpoints for WeChat billing links (no full-session privilege escalation).
    if(path==='/api/payments/token-session'&&req.method==='GET'){
     auth.rate(`billing-token:${ip}`,60,60000);
@@ -390,6 +399,12 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
    }
    if(path==='/api/register'&&req.method==='POST'){
     const bindToken=typeof body.bindToken==='string'&&body.bindToken.trim()?body.bindToken.trim():null;
+    const inviteCode=typeof body.inviteCode==='string'&&body.inviteCode.trim()?body.inviteCode.trim():null;
+    const applyReferral=registeredUser=>{
+     if(!registeredUser?.id)return;
+     if(inviteCode)try{engine.referrals.recordPendingReferral(registeredUser.id,inviteCode);}catch{}
+     try{engine.referrals.tryFulfillReferral(engine,registeredUser.id);}catch{}
+    };
     const requireEmail=resolveEmailRegisterRequired();
     const useEmail=requireEmail||Boolean(typeof body.email==='string'&&body.email.trim());
     if(useEmail){
@@ -399,6 +414,7 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
       auth.rate(`register:${ip}`,10,3600000);
       const rec=verifyRegistrationCode(email,body.code);
       const u=await auth.bindGuestByTokenWithEmail(bindToken,email,body.password,res,{onBeforeCommit:()=>{if(!store.consumeRegisterEmailVerification(rec.id))throw new AppError(400,'验证码已失效，请重新发送');}});
+      applyReferral(u);
       return send(201,{user:u});
      }
      if(body.bindGuest===true&&user?.role!=='guest')throw new AppError(401,'游客会话已失效，请返回主页重试；如果已绑定，请登录该账号');
@@ -407,17 +423,20 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
      const consume=()=>{if(!store.consumeRegisterEmailVerification(rec.id))throw new AppError(400,'验证码已失效，请重新发送');};
      const u=user?.role==='guest'?await auth.bindGuestWithEmail(user,email,body.password,res,{onBeforeCommit:consume}):await auth.registerWithEmail(email,body.password,{onBeforeCommit:consume});
      if(user?.role!=='guest')auth.issue(u,res);
+     applyReferral(u);
      return send(201,{user:u});
     }
     if(bindToken){
      auth.rate(`register:${ip}`,10,3600000);
      const u=await auth.bindGuestByToken(bindToken,body.username,body.password,res);
+     applyReferral(u);
      return send(201,{user:u});
     }
     if(body.bindGuest===true&&user?.role!=='guest')throw new AppError(401,'游客会话已失效，请返回主页重试；如果已绑定，请登录该账号');
     auth.rate(`register:${ip}`,10,3600000);
     const u=user?.role==='guest'?await auth.bindGuest(user,body.username,body.password,res):await auth.register(body.username,body.password);
     if(user?.role!=='guest')auth.issue(u,res);
+    applyReferral(u);
     return send(201,{user:u});
    }
    if(path==='/api/login'&&req.method==='POST'){auth.rate(`login:${ip}`,30);const u=await auth.login(body.username??body.email,body.password);auth.issue(u,res);return send(200,{user:u});}
@@ -474,6 +493,7 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
      store.audit(user.id,'email-bound',email);
      return u;
     });
+    try{engine.referrals.tryFulfillReferral(engine,user.id);}catch{}
     return send(200,{ok:true,user:updated});
    }
    if(path==='/api/account/email/unbind'&&req.method==='POST'){
@@ -488,6 +508,11 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
    if(path==='/api/assistants'){
     if(req.method==='GET'){const a=store.assistants(user.id)[0];if(a&&!engine.runtimes.has(a.id))await engine.activate(a.id,user);return send(200,{assistants:engine.list(user.id),activeLimit:1});}
     throw new AppError(409,'默认助手已创建，不支持新增助手','SINGLE_ASSISTANT');
+   }
+   if(path==='/api/referrals/summary'){
+    if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
+    const base=(publicUrl||`http://${req.headers.host}`).replace(/\/+$/,'');
+    return send(200,engine.referrals.userSummary(user,base));
    }
    if(path==='/api/payments/summary'){
     if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
@@ -730,15 +755,18 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     if(action==='')return send(200,{assistant:engine.snapshot(id),readOnly});
     if(action==='usage'){
       const runtime=engine.runtimes.get(id);
-      const currentModel=assistantModel(store,id,runtime);
       const owner=store.user(a.user_id);
+      const tierAccess=resolveUserTierAccess(engine,store,a.user_id);
+      const currentModel=assistantModel(store,id,runtime,tierAccess);
+      const quota=engine.quotaForUser(owner);
       return send(200,{
         currentModel,
         currentPricing:modelPricing(currentModel),
         usage:summarizeAssistantCredits(store.db,id),
-        weeklyQuota:engine.weeklyQuotaForUser(owner),
+        quota,
+        weeklyQuota:quota,
         wallet:engine.payments.walletSummary(a.user_id),
-        plans:engine.payments.plans,
+        plans:engine.payments.plansWithPolicy(),
         suggestedPlans:SUGGESTED_PLANS,
       });
     }
@@ -749,9 +777,14 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
         throw new AppError(403,msg,'MODEL_SWITCH_FORBIDDEN');
       }
       const runtime=engine.runtimes.get(id);
-      const current=assistantModel(store,id,runtime);
-      const models=(await listHarnessModels(engine,id,{forceRefresh:url.searchParams.get('refresh')==='1'})).map(m=>({...m,...modelPricing(m.id)}));
-      return send(200,{current,currentPricing:modelPricing(current),defaultModel:defaultModel(harnessKindFor(runtime,store,id)),models});
+      const tierAccess=resolveUserTierAccess(engine,store,a.user_id);
+      const current=assistantModel(store,id,runtime,tierAccess);
+      const models=(await listHarnessModels(engine,id,{forceRefresh:url.searchParams.get('refresh')==='1'})).map(m=>{
+        const pricing=modelPricing(m.id);
+        const locked=!canTierUseModel(tierAccess.tier,m.id,{exempt:tierAccess.exempt});
+        return {...m,...pricing,locked};
+      });
+      return send(200,{current,currentPricing:modelPricing(current),defaultModel:defaultModel(harnessKindFor(runtime,store,id)),userTier:tierAccess.tier,exempt:tierAccess.exempt,models});
     }
     if(action.startsWith('attachments/')){
       const mediaId=action.slice('attachments/'.length);

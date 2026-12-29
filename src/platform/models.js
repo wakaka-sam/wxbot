@@ -8,7 +8,7 @@ import { AppError } from './store.js';
 import { CodexClient } from '../codex-client.js';
 import { catalogConfig, loadCodexProviderConfig } from './adapters/codex-policy.js';
 import { submitCommand } from './commands.js';
-import { modelPricing } from './credits.js';
+import { canTierUseModel, modelPricing, PLAN_TIER_LABELS } from './credits.js';
 
 const exec = promisify(execFile);
 const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -262,16 +262,35 @@ export function savedAssistantModel(store, id, kind = null, { enforceAccess = tr
   return trimmed;
 }
 
-export function assistantModel(store, id, runtime) {
+export function resolveUserTierAccess(engine, store, userId) {
+  if (!userId) return { tier: 'free', exempt: false };
+  const user = store?.user?.(userId);
+  if (!user) return { tier: 'free', exempt: false };
+  if (user.role === 'admin') return { tier: 'max', exempt: true };
+  if (engine?.payments?.checkAccess) {
+    const acc = engine.payments.checkAccess(user);
+    return { tier: acc.tier || (acc.active ? 'max' : 'free'), exempt: Boolean(acc.exempt) };
+  }
+  return { tier: 'max', exempt: true };
+}
+
+export function assistantModel(store, id, runtime, { tier = null, exempt = false } = {}) {
   const kind = harnessKindFor(runtime, store, id);
+  const def = defaultModel(kind);
   const saved = savedAssistantModel(store, id, kind);
-  if (saved) return saved;
+  if (saved) {
+    if (tier && !exempt && !canTierUseModel(tier, saved, { exempt })) return def;
+    return saved;
+  }
   if (store?.get?.(`assistant-model:${id}`)) {
-    return defaultModel(kind);
+    return def;
   }
   const rtModel = runtime?.harness?.model;
-  if (rtModel && isModelAllowed(rtModel, undefined, kind)) return rtModel;
-  return defaultModel(kind);
+  if (rtModel && isModelAllowed(rtModel, undefined, kind)) {
+    if (tier && !exempt && !canTierUseModel(tier, rtModel, { exempt })) return def;
+    return rtModel;
+  }
+  return def;
 }
 
 export function normalizeModelList(items) {
@@ -493,22 +512,33 @@ function mdCell(value) {
   return String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|').trim();
 }
 
-export function formatModelList(models, { current, defaultModelId, canSwitch = true, isGuest = false } = {}) {
+export function formatModelList(models, { current, defaultModelId, canSwitch = true, isGuest = false, userTier = 'max', exempt = false } = {}) {
   const currentLower = String(current || '').toLowerCase();
   const defaultLower = String(defaultModelId || '').toLowerCase();
   const curPricing = modelPricing(current);
+  let hasLocked = false;
   const rows = models.map((m, i) => {
     const idLower = m.id.toLowerCase();
     const isCurrent = idLower === currentLower;
     const isDefault = idLower === defaultLower;
     const pricing = modelPricing(m.id);
-    const status = isCurrent && isDefault ? '当前·默认' : isCurrent ? '当前' : isDefault ? '默认' : '-';
-    return `| ${i + 1} | ${mdCell(formatModelLabel(m))} | ${mdCell(`${pricing.tierLabel}·${pricing.rateLabel}`)} | ${mdCell(pricing.priceLabel)} | ${status} |`;
+    const allowed = canTierUseModel(userTier, m.id, { exempt });
+    if (!allowed) hasLocked = true;
+    const status = !allowed
+      ? `🔒 ${pricing.requiredTierLabel}`
+      : isCurrent && isDefault
+        ? '当前·默认'
+        : isCurrent
+          ? '当前'
+          : isDefault
+            ? '默认'
+            : '可用';
+    return `| ${i + 1} | ${mdCell(formatModelLabel(m))} | ${mdCell(pricing.priceLabel)} | ${status} |`;
   });
-  const header = `可选模型（共 ${models.length} 个）\n当前模型：${current} [${curPricing.tierLabel}·${curPricing.rateLabel} · ${curPricing.priceLabel}]${currentLower === defaultLower ? '（默认）' : `（自定义，默认：${defaultModelId}）`}`;
+  const header = `可选模型（共 ${models.length} 个 · 当前套餐：${exempt ? '白名单 / 管理员' : (PLAN_TIER_LABELS[userTier] || '免费版')}）\n当前模型：${current} [${curPricing.tierLabel} · ${curPricing.priceLabel}/1M]${currentLower === defaultLower ? '（默认）' : `（自定义，默认：${defaultModelId}）`}`;
   const table = [
-    '| 编号 | 模型 | 档位/倍率 | 单价（/1M） | 状态 |',
-    '| --- | --- | --- | --- | --- |',
+    '| 编号 | 模型 | 单价（输入/输出 /1M） | 状态 |',
+    '| --- | --- | --- | --- |',
     ...rows,
   ].join('\n');
   const switchLine = canSwitch
@@ -516,7 +546,8 @@ export function formatModelList(models, { current, defaultModelId, canSwitch = t
     : (isGuest
       ? '当前为游客账号，发送 /account 绑定正式账号后即可使用 /model 切换模型。'
       : '当前账号暂未开通切换模型权限，如需切换请联系管理员。');
-  const footer = `${switchLine}\n倍率以 GPT-6 Luna 为 1x 基准（参考 OpenRouter 每 1M Token 美元单价），发送 /quota 查看本周额度与用量。`;
+  const unlockLine = hasLocked ? '\n🔒 Pro 需开通标准月卡（¥29/月，每周 $20）；🔒 Max 需开通旗舰月卡（¥60/月，每周 $50）；发送 /pay 立即解锁。' : '';
+  const footer = `${switchLine}${unlockLine}\n单价按 OpenRouter 官方美元实时口径计算，发送 /quota 查看额度与用量。`;
   return `${header}\n${table}\n${footer}`;
 }
 
@@ -550,8 +581,9 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
     const runtime = engine.runtimes.get(id);
     const kind = harnessKindFor(runtime, store, id);
     const def = defaultModel(kind);
-    const current = assistantModel(store, id, runtime);
-    const isCustom = Boolean(savedAssistantModel(store, id, kind));
+    const tierAccess = resolveUserTierAccess(engine, store, assistant?.user_id);
+    const current = assistantModel(store, id, runtime, tierAccess);
+    const isCustom = Boolean(savedAssistantModel(store, id, kind) && canTierUseModel(tierAccess.tier, savedAssistantModel(store, id, kind), { exempt: tierAccess.exempt }));
     let outcome;
     try {
       if (command.name === 'effort') {
@@ -592,7 +624,7 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
           throw new AppError(400, '用法：/modellist 或 /modellist refresh');
         }
         const models = await listHarnessModels(engine, id, { forceRefresh: Boolean(arg) });
-        outcome = { text: formatModelList(models, { current, defaultModelId: def, canSwitch, isGuest: owner?.role === 'guest' }) };
+        outcome = { text: formatModelList(models, { current, defaultModelId: def, canSwitch, isGuest: owner?.role === 'guest', userTier: tierAccess.tier, exempt: tierAccess.exempt }) };
       } else {
         const arg = command.args.trim();
         if (!arg) {
@@ -617,11 +649,20 @@ export function submitModelCommand(engine, id, text, source, key, command, attac
           const models = await listHarnessModels(engine, id);
           const chosen = resolveModelChoice(arg, models);
           const chosenPricing = modelPricing(chosen.id);
+          if (!canTierUseModel(tierAccess.tier, chosen.id, { exempt: tierAccess.exempt })) {
+            const needPlan = chosenPricing.requiredTier === 'max'
+              ? '旗舰月卡 Max（¥60/月 · 每周 $50 额度）'
+              : '标准月卡 Pro（¥29/月 · 每周 $20 额度）';
+            throw new AppError(403, `模型「${formatModelLabel(chosen)}」需要开通 ${needPlan} 解锁。发送 /pay 查看月卡套餐与闲鱼购码。`, 'MODEL_TIER_REQUIRED', {
+              requiredTier: chosenPricing.requiredTier,
+              model: chosen.id,
+            });
+          }
           const alreadySame = current.toLowerCase() === chosen.id.toLowerCase() && isCustom;
           outcome = {
             text: alreadySame
-              ? `当前已在使用模型：${formatModelLabel(chosen)} [${chosenPricing.tierLabel}·${chosenPricing.rateLabel}]。`
-              : `已切换模型为：${formatModelLabel(chosen)} [${chosenPricing.tierLabel}·${chosenPricing.rateLabel}]。\n${runtime?.active ? '当前回复不受影响，新模型将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
+              ? `当前已在使用模型：${formatModelLabel(chosen)} [${chosenPricing.tierLabel} · ${chosenPricing.priceLabel}/1M]。`
+              : `已切换模型为：${formatModelLabel(chosen)} [${chosenPricing.tierLabel} · ${chosenPricing.priceLabel}/1M]。\n${runtime?.active ? '当前回复不受影响，新模型将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
             mutate: () => { store.set(`assistant-model:${id}`, chosen.id); store.set(`assistant-model-harness:${id}`, kind); },
             afterCommit: () => applyRuntimeModel(engine.runtimes.get(id), chosen.id),
           };
@@ -659,12 +700,24 @@ export async function switchAssistantModel(engine, id, query) {
   }
   const models = await listHarnessModels(engine, id);
   const chosen = resolveModelChoice(raw, models);
+  const assistantRow = engine.store.assistant(id);
+  const tierAccess = resolveUserTierAccess(engine, engine.store, assistantRow?.user_id);
+  const chosenPricing = modelPricing(chosen.id);
+  if (!canTierUseModel(tierAccess.tier, chosen.id, { exempt: tierAccess.exempt })) {
+    const needPlan = chosenPricing.requiredTier === 'max'
+      ? '旗舰月卡 Max（¥60/月 · 每周 $50 额度）'
+      : '标准月卡 Pro（¥29/月 · 每周 $20 额度）';
+    throw new AppError(403, `模型「${formatModelLabel(chosen)}」需要开通 ${needPlan} 解锁`, 'MODEL_TIER_REQUIRED', {
+      requiredTier: chosenPricing.requiredTier,
+      model: chosen.id,
+    });
+  }
   engine.store.set(`assistant-model:${id}`, chosen.id);
   engine.store.set(`assistant-model-harness:${id}`, kind);
   runtime?.harness?.setModel?.(chosen.id);
-  engine.store.audit(engine.store.assistant(id).user_id, 'model-switch', chosen.id);
+  engine.store.audit(assistantRow.user_id, 'model-switch', chosen.id);
   engine.publish(id, 'assistant', engine.snapshot(id));
-  return { model: chosen.id, label: formatModelLabel(chosen), pricing: modelPricing(chosen.id), isDefault: chosen.id === defModel, assistant: engine.snapshot(id) };
+  return { model: chosen.id, label: formatModelLabel(chosen), pricing: chosenPricing, isDefault: chosen.id === defModel, assistant: engine.snapshot(id) };
 }
 
 export function switchAssistantEffort(engine, id, query) {

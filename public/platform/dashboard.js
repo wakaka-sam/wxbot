@@ -257,9 +257,9 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
 
         const right = el('div', 'dash-user-stats');
         right.append(
-          el('strong', '', `${Number(cred).toLocaleString('zh-CN')} 点`),
-          el('small', 'muted', `${usd > 0 ? `~$${usd.toFixed(2)} · ` : ''}占比 ${sharePct}%`),
-          el('small', 'muted', tokenWindow === 'total' ? `今日 ${Number(tu.todayCredits || 0).toLocaleString('zh-CN')} 点` : `累计 ${Number(tu.credits || 0).toLocaleString('zh-CN')} 点`)
+          el('strong', '', `$${Number(usd || 0).toFixed(2)}`),
+          el('small', 'muted', `占比 ${sharePct}%`),
+          el('small', 'muted', tokenWindow === 'total' ? `今日 $${Number(tu.todayCostUsd || 0).toFixed(2)}` : `累计 $${Number(tu.costUsd || 0).toFixed(2)}`)
         );
         btn.append(left, right);
         list.append(btn);
@@ -271,20 +271,19 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
     const tokModelCard = el('article', 'dash-card');
     const tokModelHead = el('div', 'dash-card-head');
     const scopeTxt = tok.creditsScope?.since
-      ? `点数仅统计 ${tok.creditsScope.since} 起 ${tok.creditsScope.harness || 'codex'}`
-      : '点数统计';
+      ? `按 OpenRouter 美元口径统计（${tok.creditsScope.since} 起 ${tok.creditsScope.harness || 'codex'}）`
+      : 'OpenRouter 美元口径统计';
     tokModelHead.append(
-      el('h3', '', '按模型 Token 与点数分布'),
+      el('h3', '', '按模型 Token 与美元消耗分布'),
       el('span', 'dash-tag tone-neutral', scopeTxt)
     );
     tokModelCard.append(tokModelHead);
 
     const tokStrip = el('div', 'dash-token-summary');
-    const fmtUsd = v => (Number(v || 0) > 0 ? ` / ~$${Number(v).toFixed(2)}` : '');
     for (const [k, v] of [
-      ['今日点数', `${Number(tok.today.credits || 0).toLocaleString('zh-CN')} 点${fmtUsd(tok.today.costUsd)}`],
-      ['近 7 日点数', `${Number(tok.last7d.credits || 0).toLocaleString('zh-CN')} 点${fmtUsd(tok.last7d.costUsd)}`],
-      ['累计点数', `${Number(tok.total.credits || 0).toLocaleString('zh-CN')} 点${fmtUsd(tok.total.costUsd)}`],
+      ['今日美元消耗', `$${Number(tok.today.costUsd || 0).toFixed(2)}`],
+      ['近 7 日美元消耗', `$${Number(tok.last7d.costUsd || 0).toFixed(2)}`],
+      ['累计美元消耗', `$${Number(tok.total.costUsd || 0).toFixed(2)}`],
       ['今日 Token', fmtTokens(tok.today.totalTokens)],
     ]) {
       const box = el('div', 'dash-feature-item');
@@ -301,10 +300,10 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
         const sharePct = tok.total.totalTokens ? Math.round((bm.totalTokens / tok.total.totalTokens) * 1000) / 10 : 0;
         const row = el('div', 'dash-model-row');
         const headRow = el('div', 'dash-meter-head');
-        const creditText = Number(bm.credits || 0) > 0 ? ` · ${Number(bm.credits).toLocaleString('zh-CN')} 点` : ' · 不计点';
+        const costText = Number(bm.credits || 0) > 0 ? ` · $${(Number(bm.credits || 0) / 1000).toFixed(2)}` : '';
         headRow.append(
-          el('strong', '', `${bm.model}${bm.rateLabel ? ` [${bm.tierLabel || '标准'}·${bm.rateLabel}]` : ''}`),
-          el('span', '', `${fmtTokens(bm.totalTokens)}${creditText}（${sharePct}%）`)
+          el('strong', '', `${bm.model}${bm.priceLabel ? ` [${bm.priceLabel}/1M]` : ''}`),
+          el('span', '', `${fmtTokens(bm.totalTokens)}${costText}（${sharePct}%）`)
         );
         const subRow = el('small', 'muted', `${bm.turns} 轮 · 输入 ${fmtTokens(bm.inputTokens)} · 缓存 ${fmtTokens(bm.cachedReadTokens)} · 输出 ${fmtTokens(bm.outputTokens)}${bm.thoughtTokens ? ` · 思考 ${fmtTokens(bm.thoughtTokens)}` : ''}`);
         row.append(headRow, progressBar(sharePct, 'green'), subRow);
@@ -425,6 +424,43 @@ export function createAdminDashboard({ container, api, onOpenUser, onStateChange
 
     growthGrid.append(funnelCard, quotaCard);
     wrap.append(growthGrid);
+
+    // 3b. Commercialization, Top-up Liability, Referrals & Actionable Cohorts
+    if (data.commercial) {
+      const com = data.commercial;
+      const liab = com.liability || {};
+      const ref = com.referrals || {};
+      const coh = com.cohorts || {};
+      const comGrid = el('section', 'dash-two-col');
+
+      const comCard = el('article', 'dash-card');
+      const comHead = el('div', 'dash-card-head');
+      comHead.append(
+        el('h3', '', '商业化与加油包负债监控'),
+        el('span', `dash-tag ${Number(liab.unspentTopupUsd || 0) > 200 ? 'tone-warn' : 'tone-green'}`, `未兑付加油包 $${Number(liab.unspentTopupUsd || 0).toFixed(2)}`)
+      );
+      const comKv = el('div', 'dash-kv-list');
+      addKv(comKv, '活跃月卡总数', `${liab.activeMembers || 0} 人（Pro ${liab.activeProMembers || 0} · Max ${liab.activeMaxMembers || 0}）`);
+      addKv(comKv, '永久加油包持有人 / 未兑付余额', `${liab.topupHolders || 0} 人 · $${Number(liab.unspentTopupUsd || 0).toFixed(2)}（已消耗 $${Number(liab.totalTopupSpentUsd || 0).toFixed(2)}）`);
+      addKv(comKv, '卡密库存与核销', `可用 ${com.redeemStats?.active || 0} 张 · 已核销 ${com.redeemStats?.used || 0} 张`);
+      addKv(comKv, '老带新裂变战绩', `总邀请 ${ref.totalInvited || 0} 人 · 已发奖 ${ref.rewardedCount || 0} 人 · 发放 $${Number(ref.totalRewardUsd || 0).toFixed(2)} + ${ref.totalTrialDays || 0} 天体验`);
+      comCard.append(comHead, comKv);
+
+      const cohCard = el('article', 'dash-card');
+      const cohHead = el('div', 'dash-card-head');
+      cohHead.append(
+        el('h3', '', '可运营预警人群（去运营平台定向触达）'),
+        el('span', 'dash-tag tone-neutral', '实时计算')
+      );
+      const cohKv = el('div', 'dash-kv-list');
+      addKv(cohKv, '高意向免费用户（日额≥70% 或周聊≥10轮）', `${coh.highIntentFreeCount || 0} 人${coh.highIntentFree?.length ? '：' + coh.highIntentFree.slice(0, 4).map(x => x.username).join('、') : ''}`);
+      addKv(cohKv, '3 天内即将到期月卡用户', `${coh.expiringSoonCount || 0} 人${coh.expiringSoon?.length ? '：' + coh.expiringSoon.slice(0, 4).map(x => `${x.username}(${x.remainingDays}天)`).join('、') : ''}`);
+      addKv(cohKv, '7 天沉默已绑邮箱可唤醒用户', `${coh.inactive7dCount || 0} 人${coh.inactive7d?.length ? '：' + coh.inactive7d.slice(0, 4).map(x => x.username).join('、') : ''}`);
+      cohCard.append(cohHead, cohKv);
+
+      comGrid.append(comCard, cohCard);
+      wrap.append(comGrid);
+    }
 
     // 4. Server Resources (includes running / live agent processes; migration card removed)
     const sysCard = el('article', 'dash-card');

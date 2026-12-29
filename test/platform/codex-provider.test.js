@@ -240,6 +240,7 @@ test('CodexHarness 无 OAuth provider 跳过 auth.json、清理旧 auth、自动
     const id = await create(alice, '助手');
     const aliceUserId = f.app.store.assistant(id).user_id;
     setUserModelSwitchAccess(f.app.store, aliceUserId, true);
+    f.app.store.set(`billing:exempt:${aliceUserId}`, true);
 
     // Simulate legacy agy assistant with saved gemini model
     f.app.store.setHarness(id, 'agy', 'old-agy-thread');

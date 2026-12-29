@@ -8,8 +8,8 @@ import {TASK_TEMPLATES,templateDraft} from './task-templates.js';
 import {normalizeSchedule,nextSchedule} from './schedule-time.js';
 import {organizerCommand} from './organizer-commands.js';
 import {guideCommand} from './guide.js';
-import {assistantModel,assistantEffort,defaultReasoningEffort,formatEffortLabel,canAssistantSwitchModel,harnessKindFor} from './models.js';
-import {assistantCreditPreview,formatCredits,formatUsageCommandText,modelPricing,resolveMemberWeeklyCreditLimit,resolveWeeklyCreditLimit,summarizeAssistantCredits} from './credits.js';
+import {assistantModel,assistantEffort,defaultReasoningEffort,formatEffortLabel,canAssistantSwitchModel,harnessKindFor,resolveUserTierAccess} from './models.js';
+import {assistantCreditPreview,formatUsd,formatUsageCommandText,modelPricing,summarizeAssistantCredits} from './credits.js';
 import { MAX_MEDIA_SIZE } from '../media.js';
 export {parseCommand};
 const states={active:'启用',paused:'暂停',queued:'等待执行',completed:'结束',cancelled:'取消',pending:'排队',running:'执行中',done:'完成',failed:'失败',interrupted:'中断'};
@@ -34,7 +34,7 @@ const invalid=message=>{throw new AppError(400,message);};
 function help(name='',{canSwitchModel=false}={}){
  const available=visibleCommands({canSwitchModel});
  name=name.replace(/^\//,'').toLowerCase();name=COMMAND_ALIASES[name]||name;
- if(name){const all=visibleCommands({canSwitchModel,includeHidden:true});const c=all.find(c=>c.name===name);if(!c)invalid('没有这个命令。发送 /help 查看常用命令。');return `${c.summary}\n用法：${c.usage}\n示例：${c.example}`+(name==='task'?'\nID 支持至少 8 位的唯一前缀，先用 /tasks 查询。run 会真实执行并发送结果，不改变原计划；cancel 取消整个规则，pause 暂停后可恢复。history 返回最近 3 次执行，带游标可翻页。':name==='stop'?'\n保留会话和文件；周期规则仍启用，暂停周期请用 /task ID pause。已经产生的外部操作不会撤销。':name==='remind'?'\n默认北京时间。m=分钟，h=小时，d=天。workdays 仅周一至周五，不判断法定节假日。正文原样发送，不调用模型。':name==='settings'?(canSwitchModel?'\n参数只读，不能通过 /settings 修改；切换模型请用 /model 与 /modellist。':'\n参数只读，不能通过 /settings 修改。'):name==='model'?'\n支持输入模型 ID、显示名或 /modellist 中的编号；/model default 恢复默认模型。切换不打断当前回复，从下一轮对话生效并保留上下文。':name==='modellist'?'\n默认缓存 5 分钟；加 refresh（/modellist refresh）可立即重新拉取，并显示各模型点数倍率。':name==='effort'?`\n可选 low（低）、medium（中）、high（高）、xhigh（极高）或 default（当前默认：${formatEffortLabel(defaultReasoningEffort())}）；别名 /think。切换不打断当前回复，从下一轮生效。`:name==='feedback'?'\n直接将建议、Bug 或体验问题提交给管理员；别名 /fb。':name==='usage'?'\n查看每周额度上限（普通用户 1,000 点/周，月卡会员 200,000 点/周，每周一 00:00 重置）、今日、本月及累计点数与模型消耗明细。别名：/quota、/credits。':name==='pay'?'\n查看当前月卡状态、可选套餐、闲鱼购码与开通链接。别名：/recharge、/billing、/topup。':name==='redeem'?'\n输入月卡兑换码开通或续期（多张自动顺延）；支持直接粘贴整段发货文本自动识别兑换码。别名：/code、/cdk。':'');}
+ if(name){const all=visibleCommands({canSwitchModel,includeHidden:true});const c=all.find(c=>c.name===name);if(!c)invalid('没有这个命令。发送 /help 查看常用命令。');return `${c.summary}\n用法：${c.usage}\n示例：${c.example}`+(name==='task'?'\nID 支持至少 8 位的唯一前缀，先用 /tasks 查询。run 会真实执行并发送结果，不改变原计划；cancel 取消整个规则，pause 暂停后可恢复。history 返回最近 3 次执行，带游标可翻页。':name==='stop'?'\n保留会话和文件；周期规则仍启用，暂停周期请用 /task ID pause。已经产生的外部操作不会撤销。':name==='remind'?'\n默认北京时间。m=分钟，h=小时，d=天。workdays 仅周一至周五，不判断法定节假日。正文原样发送，不调用模型。':name==='settings'?(canSwitchModel?'\n参数只读，不能通过 /settings 修改；切换模型请用 /model 与 /modellist。':'\n参数只读，不能通过 /settings 修改。'):name==='model'?'\n支持输入模型 ID、显示名或 /modellist 中的编号；/model default 恢复默认模型。切换不打断当前回复，从下一轮对话生效并保留上下文。':name==='modellist'?'\n默认缓存 5 分钟；加 refresh（/modellist refresh）可立即重新拉取，并展示各模型 OpenRouter 美元单价与解锁档位。':name==='effort'?`\n可选 low（低）、medium（中）、high（高）、xhigh（极高）或 default（当前默认：${formatEffortLabel(defaultReasoningEffort())}）；别名 /think。切换不打断当前回复，从下一轮生效。`:name==='feedback'?'\n直接将建议、Bug 或体验问题提交给管理员；别名 /fb。':name==='invite'?'\n获取专属邀请链接与邀请码：好友注册并绑定微信后，好友获赠 3 天标准月卡 Pro 体验，你获赠 +$3.00 永久加油包（每月上限 10 次）。':name==='usage'?'\n查看免费每日额度（$1.00/天）、月卡每周额度（Pro $20/周 · Max $50/周）、永久加油包余额及各模型美元消耗明细。别名：/quota、/credits。':name==='pay'?'\n查看标准月卡（¥29）、旗舰月卡（¥60）、永久加油包（¥15=$15）与闲鱼购码入口。别名：/recharge、/billing、/topup。':name==='redeem'?'\n输入月卡或加油包兑换码秒到账（支持直接粘贴整段闲鱼发货消息自动识别）。别名：/code、/cdk。':'');}
  return '常用快捷命令\n'+available.map(c=>`/${c.displayName||c.name} — ${c.summary}`).join('\n')+'\n\n/help 命令名 查看示例；例如 /help remind。\n命令请单独发送，不携带附件。查询不会打断当前回复。\n如需把 / 开头的内容当普通聊天，使用双斜杠，例如 //status。';
 }
 function resolveTask(engine,id,ref){
@@ -153,45 +153,58 @@ function perform(engine,id,command,requestId,now,source){
   if(!args)invalid('用法：/redeem <兑换码>\n例如：/redeem WX-A3K9-M7Q2-8N4P（也支持直接粘贴整段发货消息）');
   const u=engine.store.user(a.user_id);
   const res=engine.payments.redeemCode(u,args,{source:source==='wechat'?'wechat-command':'web-command'});
-  const wq=engine.weeklyQuotaForUser(u,now);
-  const quotaLine=wq?.enabled&&!wq.exempt&&wq.member?`\n月卡专享每周额度：${formatCredits(wq.limit)}/周（发送 /quota 查看）`:'';
-  return {text:`✅ 月卡兑换成功：${res.redeemed.planName}（+${res.redeemed.durationDays} 天）\n兑换码：${res.redeemed.codePreview}\n当前到期时间：${res.wallet.planExpiresLabel||'已生效'}（剩余 ${res.wallet.remainingDays} 天）${quotaLine}\n现在可以直接继续使用助手了。`};
+  if(res.redeemed.kind==='topup'){
+   return {text:`✅ 永久加油包兑换成功：${res.redeemed.planName}（+${formatUsd(res.redeemed.topupUsd)}）\n兑换码：${res.redeemed.codePreview}\n当前永久加油包余额：${formatUsd(res.wallet.topupUsd)}（永不过期，周期额度用尽后自动抵扣）\n发送 /quota 查看完整额度明细。`};
+  }
+  const q=engine.quotaForUser(u,now);
+  const conv=res.redeemed.conversionNote?`\n${res.redeemed.conversionNote}`:'';
+  const quotaLine=q?.enabled&&!q.exempt?`\n${q.tierLabel}每周额度：${formatUsd(q.limitUsd)}/周（周一 00:00 重置，发送 /quota 查看）`:'';
+  return {text:`✅ 月卡兑换成功：${res.redeemed.planName}（+${res.redeemed.durationDays} 天）${conv}\n兑换码：${res.redeemed.codePreview}\n当前等级：${res.wallet.tierLabel} · 到期时间：${res.wallet.planExpiresLabel||'已生效'}（剩余 ${res.wallet.remainingDays} 天）${quotaLine}\n现在可以直接切换对应模型继续使用了。`};
  }
- if(['status','usage','pay','settings','whoami','account','stop','new'].includes(name)&&args)invalid(help(name));
+ if(['status','usage','pay','invite','settings','whoami','account','stop','new'].includes(name)&&args)invalid(help(name));
+ if(name==='invite'){
+  const u=engine.store.user(a.user_id);
+  const summary=engine.referrals.userSummary(u,engine.publicUrl);
+  if(!summary.eligible){
+   const bindUrl=engine.guestBindUrl(id)||'网页端「绑定账号」入口';
+   return {text:`游客账号暂无法生成邀请链接，请先绑定正式账号：\n${bindUrl}`};
+  }
+  return {text:`🎁 邀请好友 · 双方得奖励\n你的专属邀请码：${summary.code}\n专属邀请链接：\n${summary.inviteUrl}\n\n奖励规则：\n· 好友通过链接注册并完成邮箱验证 + 首次连接微信\n· 好友立得：${summary.config.inviteeDays} 天标准月卡 Pro 体验（解锁 Terra / Sol + 每周 $20 额度）\n· 你立得：+${formatUsd(summary.config.inviterUsd)} 永久加油包（每月最多领 ${summary.monthlyCap} 次，本月已领 ${summary.monthRewardedCount}/${summary.monthlyCap}）\n\n我的邀请战绩：已邀请 ${summary.totalInvited} 人 · 已发奖 ${summary.rewardedCount} 人 · 累计获赠 ${formatUsd(summary.totalRewardUsd)}`};
+ }
  if(name==='pay'){
   const u=engine.store.user(a.user_id);
   const w=engine.payments.walletSummary(u.id);
   const xy=engine.payments.xianyuConfig();
-  const planLines=engine.payments.plans.map(p=>`· ${p.name}：¥${p.priceYuan}（${p.durationDays} 天）${p.badge?` · ${p.badge}`:''}`).join('\n');
+  const pol=engine.payments.quotaPolicy();
+  const plans=engine.payments.plansWithPolicy();
+  const planLines=plans.map(p=>p.kind==='topup'
+   ?`· ${p.name}：¥${p.priceYuan}（+${formatUsd(p.topupUsd)} 永不过期）${p.badge?` · ${p.badge}`:''}`
+   :`· ${p.name}：¥${p.priceYuan}（${p.durationDays} 天 · 每周 ${formatUsd(p.weeklyUsd)}）${p.badge?` · ${p.badge}`:''}`
+  ).join('\n');
   if(u.role==='guest'){
    const bindUrl=engine.guestBindUrl(id)||'网页端「绑定账号」入口';
-   return {text:`游客账号暂不支持直接开通月卡，请先绑定正式账号以防权益丢失：\n${bindUrl}\n\n可选月卡套餐：\n${planLines}`};
+   return {text:`游客账号暂不支持直接开通套餐，请先绑定正式账号以防权益丢失：\n${bindUrl}\n\n可选套餐与加油包：\n${planLines}`};
   }
   const link=engine.payments.billingUrl(id);
-  const memberLine=w.exempt?'管理员 / 白名单（永久免限）':w.active?`月卡有效 · 剩余 ${w.remainingDays} 天（到期：${w.planExpiresLabel}）`:w.expired?`已到期（原到期：${w.planExpiresLabel}）`:'免费用户';
-  const baseLimit=resolveWeeklyCreditLimit(),memberLimit=resolveMemberWeeklyCreditLimit();
-  const multiplier=baseLimit>0&&memberLimit>baseLimit?Math.round((memberLimit/baseLimit)*10)/10:null;
-  const quotaLine=w.enforced
-   ?(w.exempt?'管理员 / 白名单不限额':'月卡制已启用，到期后需续费继续')
-   :(baseLimit>0&&memberLimit>baseLimit
-    ?`免费用户 ${formatCredits(baseLimit)}/周，月卡会员 ${formatCredits(memberLimit)}/周（${multiplier} 倍额度）；目前仅支持闲鱼购买月卡，暂不支持季卡和年卡`
-    :'目前仅支持闲鱼购买月卡，暂不支持季卡和年卡');
+  const memberLine=w.exempt?'管理员 / 白名单（永久免限）':w.active?`${w.tierLabel} · 剩余 ${w.remainingDays} 天（到期：${w.planExpiresLabel}）`:w.expired?`免费版（原月卡已于 ${w.planExpiresLabel} 到期）`:'免费版';
+  const topupLine=w.topupUsd>0?`\n永久加油包余额：${formatUsd(w.topupUsd)}（永不过期）`:'';
+  const quotaLine=`免费版每日 ${formatUsd(pol.freeDailyUsd)}/天（仅 Luna）· 标准月卡 Pro 每周 ${formatUsd(pol.proWeeklyUsd)}（解锁 Terra/Sol）· 旗舰月卡 Max 每周 ${formatUsd(pol.maxWeeklyUsd)}（全模型含 Astra）`;
   const extra=[];
   if(xy.enabled){
    extra.push(`闲鱼自助购码：${xy.copyText||xy.storeUrl||xy.hint}`);
   }
   extra.push('已有兑换码直接发送：/redeem 兑换码');
   if(link)extra.push(`网页开通与兑换入口（30 分钟内有效）：\n${link}`);
-  return {text:`月卡会员与续费\n当前状态：${memberLine}\n额度策略：${quotaLine}\n\n可选套餐：\n${planLines}\n\n${extra.join('\n')}`};
+  return {text:`月卡套餐与永久加油包\n当前状态：${memberLine}${topupLine}\n额度策略：${quotaLine}\n\n可选方案：\n${planLines}\n\n${extra.join('\n')}`};
  }
  if(name==='usage'){
-  const u=engine.store.user(a.user_id),curModel=assistantModel(engine.store,id,runtime);
+  const u=engine.store.user(a.user_id),tierAccess=resolveUserTierAccess(engine,engine.store,a.user_id),curModel=assistantModel(engine.store,id,runtime,tierAccess);
   const summary=summarizeAssistantCredits(engine.store.db,id,{now});
   const limit=RUNTIME_LIMITS.guestTurnLimit||30,used=u?.role==='guest'?engine.store.guestTurnsUsed(id):0;
   const w=engine.payments.walletSummary(u.id);
-  const weeklyQuota=engine.weeklyQuotaForUser(u,now);
-  const membershipLine=(w.enforced||w.active)?`月卡状态：${w.exempt?'白名单免计费':w.active?`剩余 ${w.remainingDays} 天（到期 ${w.planExpiresLabel}）`:'未开通或已到期'}（发送 /pay 续费）`:'';
-  const text=formatUsageCommandText(summary,{currentModel:curModel,isGuest:u?.role==='guest',guestTurns:u?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used)}:null,membershipLine,weeklyQuota});
+  const quota=engine.quotaForUser(u,now);
+  const membershipLine=`当前套餐：${w.exempt?'白名单免计费':w.active?`${w.tierLabel}（剩余 ${w.remainingDays} 天 · 到期 ${w.planExpiresLabel}）`:'免费版（发送 /pay 升级解锁 Terra/Sol/Astra）'}`;
+  const text=formatUsageCommandText(summary,{currentModel:curModel,isGuest:u?.role==='guest',guestTurns:u?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used)}:null,membershipLine,quota});
   return {text};
  }
  if(name==='whoami')return {text:`账号：${engine.store.user(a.user_id).role==='guest'?'游客（尚未绑定账号）':engine.store.user(a.user_id).username}\n助手：${a.name}\n角色：${engine.store.user(a.user_id).role==='admin'?'管理员':engine.store.user(a.user_id).role==='guest'?'游客':'普通用户'}\n仅操作当前账号自己的任务、会话和文件。`};
@@ -211,20 +224,21 @@ function perform(engine,id,command,requestId,now,source){
   engine.store.thread(id,null);
   return {text:`已开启新对话：后续消息将从全新上下文开始，历史记录与工作区记忆文件仍保留。${cancelled?`（已取消 ${cancelled} 条排队消息）`:''}`,stop:runtime?.active||null,afterCommit:()=>{void runtime?.harness?.close?.().catch(()=>{});}};
  }
- if(name==='settings'){const u=engine.store.user(a.user_id),curHarness=harnessKindFor(runtime,engine.store,id),curModel=assistantModel(engine.store,id,runtime),pricing=modelPricing(curModel),curEffort=assistantEffort(engine.store,id,runtime),weeklyQuota=engine.weeklyQuotaForUser(u,now);const weeklyLine=weeklyQuota?.enabled?(weeklyQuota.exempt?'\n每周额度上限：管理员 / 白名单不限额（/quota 查看）':`\n每周额度上限：${formatCredits(weeklyQuota.limit)}（${weeklyQuota.member?'月卡专享，':''}每周一 00:00 北京时间重置，/quota 查看）`):'';const effortLine=curHarness==='agy'?'思考强度：由所选模型档位决定':`思考强度：${formatEffortLabel(curEffort)}${canSwitch?'（/effort 切换）':''}`;return {text:`当前参数（只读）\n执行器：${curHarness}\n模型：${curModel} [${pricing.tierLabel}·${pricing.rateLabel}]${canSwitch?'（/modellist 查看列表，/model 切换）':''}\n${effortLine}${weeklyLine}\n默认时区：Asia/Shanghai（北京时间）\n自动任务：最多 20 个未结束，间隔最短 1 分钟\n待办与收藏：各最多 1000 条，待办截止时间在未来一年内\n附件：每条最多 10 个，网页总量 ${MAX_MEDIA_SIZE/1024/1024} MB\n智能执行：单轮最多 ${RUNTIME_LIMITS.turnTimeout/60000} 分钟，无活动 ${RUNTIME_LIMITS.stallTimeout/60000} 分钟停止\n工具错误：连续 ${RUNTIME_LIMITS.maxToolFailures} 次失败或任务工具同错 ${RUNTIME_LIMITS.sameScheduleErrors} 次停止\n微信：每次新微信输入后最多 ${connection?.replyBudget?.limit||10} 条回复，网页输入不刷新额度\n轻量提醒到点不调用模型；/status 查看实时状态，/quota 查看每周额度与用量。`};}
+ if(name==='settings'){const u=engine.store.user(a.user_id),tierAccess=resolveUserTierAccess(engine,engine.store,a.user_id),curHarness=harnessKindFor(runtime,engine.store,id),curModel=assistantModel(engine.store,id,runtime,tierAccess),pricing=modelPricing(curModel),curEffort=assistantEffort(engine.store,id,runtime),quota=engine.quotaForUser(u,now);const quotaLine=quota?.enabled?(quota.exempt?'\n额度上限：管理员 / 白名单不限额（/quota 查看）':`\n${quota.tierLabel}额度：${formatUsd(quota.limitUsd)} / ${quota.period==='daily'?'天（每日 00:00 重置）':'周（每周一 00:00 重置）'}${quota.topupUsd>0?`，加油包余额 ${formatUsd(quota.topupUsd)}`:''}（/quota 查看）`):'';const effortLine=curHarness==='agy'?'思考强度：由所选模型档位决定':`思考强度：${formatEffortLabel(curEffort)}${canSwitch?'（/effort 切换）':''}`;return {text:`当前参数（只读）\n执行器：${curHarness}\n模型：${curModel} [${pricing.tierLabel} · ${pricing.priceLabel}/1M]${canSwitch?'（/modellist 查看列表，/model 切换）':''}\n${effortLine}${quotaLine}\n默认时区：Asia/Shanghai（北京时间）\n自动任务：最多 20 个未结束，间隔最短 1 分钟\n待办与收藏：各最多 1000 条，待办截止时间在未来一年内\n附件：每条最多 10 个，网页总量 ${MAX_MEDIA_SIZE/1024/1024} MB\n智能执行：单轮最多 ${RUNTIME_LIMITS.turnTimeout/60000} 分钟，无活动 ${RUNTIME_LIMITS.stallTimeout/60000} 分钟停止\n工具错误：连续 ${RUNTIME_LIMITS.maxToolFailures} 次失败或任务工具同错 ${RUNTIME_LIMITS.sameScheduleErrors} 次停止\n微信：每次新微信输入后最多 ${connection?.replyBudget?.limit||10} 条回复，网页输入不刷新额度\n轻量提醒到点不调用模型；/status 查看实时状态，/quota 查看美元额度与用量。`};}
  if(name==='status'){
   const u=engine.store.user(a.user_id);
   const userLabel=u?.role==='guest'?'游客（尚未绑定账号）':(u?.username||'未知');
   const counts=engine.store.db.prepare('SELECT state,COUNT(*) n FROM outbox WHERE assistant_id=? GROUP BY state').all(id),count=state=>counts.find(r=>r.state===state)?.n||0;
-  const budget=connection?.replyBudget,active=runtime?.active,creditPreview=assistantCreditPreview(engine.store.db,id,{now}),weeklyQuota=engine.weeklyQuotaForUser(u,now);
+  const budget=connection?.replyBudget,active=runtime?.active,creditPreview=assistantCreditPreview(engine.store.db,id,{now}),quota=engine.quotaForUser(u,now);
   const rows=[
    ['用户名',userLabel],
    ['助手',a.name],
+   ['套餐等级',quota?.exempt?'管理员 / 白名单':(quota?.tierLabel||'免费版')],
    ['微信',`${engine.connected(id)?'已连接':'未连接'}${connection?.waitingForFirstMessage?'（等待第一条微信消息）':''}`],
    ['执行',active?active.interrupted?'正在停止':active.scheduled?'自动任务执行中':'正在回复':'空闲'],
    ['等待作业',String(engine.store.pending(id).length)],
-   ['点数用量',`今日 ${formatCredits(creditPreview.todayCredits)} · 本月 ${formatCredits(creditPreview.monthCredits)}（/quota 查看明细）`],
-   ...(weeklyQuota?.enabled?[['每周额度',weeklyQuota.exempt?`本周 ${formatCredits(weeklyQuota.used)}（不限额，/quota 查看）`:`${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}（剩余 ${formatCredits(weeklyQuota.remaining)}，/quota 查看）`]]:[]),
+   ['美元用量',`今日 ${formatUsd(creditPreview.todayUsd,{smallPrecision:true})} · 本月 ${formatUsd(creditPreview.monthUsd,{smallPrecision:true})}（/quota 查看明细）`],
+   ...(quota?.enabled?[[quota.period==='daily'?'今日额度':'本周额度',quota.exempt?`${quota.periodLabel} ${formatUsd(quota.usedUsd,{smallPrecision:true})}（不限额）`:`${formatUsd(quota.usedUsd,{smallPrecision:true})} / ${formatUsd(quota.limitUsd)}（剩 ${formatUsd(quota.periodRemainingUsd,{smallPrecision:true})}${quota.topupUsd>0?` + 加油包 ${formatUsd(quota.topupUsd)}`:''}）`]]:[]),
    ['微信投递',`待发送 ${count('pending')}，发送中 ${count('sending')}；历史失败 ${count('failed')}，结果未确认 ${count('unknown')}`],
    ['微信剩余额度',budget?`${budget.remaining}/${budget.limit}（本条回复发送前）`:'暂无'],
    ['当前时间',`${time(now)}（北京时间）`],

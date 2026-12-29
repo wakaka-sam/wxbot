@@ -8,14 +8,14 @@ const post=(c,id,text,requestId=randomUUID())=>c.request(`/api/assistants/${id}/
 test('命令边界明确，支持大小写和别名，不把普通文字、文件路径和双斜杠当命令',()=>{
  assert.equal(parseCommand(' /STATUS ').name,'status');assert.equal(parseCommand('/config').name,'settings');assert.equal(parseCommand('/?').name,'help');
  for(const text of ['请解释 /status','/workspace/a.txt','//status','https://x.test/a','```\n/stop\n```'])assert.equal(parseCommand(text),null);
- assert.equal(parseCommand('/task abcdefgh pause').args,'abcdefgh pause');assert.equal(parseCommand('/models').name,'modellist');assert.equal(parseCommand('/webhooks').name,'webhook');assert.equal(parseCommand('/credits').name,'usage');assert.equal(parseCommand('/quota').name,'usage');assert.equal(parseCommand('/recharge').name,'pay');assert.equal(parseCommand('/billing').name,'pay');assert.equal(parseCommand('/code WX-1111-2222-3333').name,'redeem');assert.equal(parseCommand('/cdk abc').name,'redeem');assert.equal(parseCommand('/think').name,'effort');assert.equal(parseCommand('/fb').name,'feedback');assert.equal(COMMANDS.length,28);
+ assert.equal(parseCommand('/task abcdefgh pause').args,'abcdefgh pause');assert.equal(parseCommand('/models').name,'modellist');assert.equal(parseCommand('/webhooks').name,'webhook');assert.equal(parseCommand('/credits').name,'usage');assert.equal(parseCommand('/quota').name,'usage');assert.equal(parseCommand('/recharge').name,'pay');assert.equal(parseCommand('/billing').name,'pay');assert.equal(parseCommand('/code WX-1111-2222-3333').name,'redeem');assert.equal(parseCommand('/cdk abc').name,'redeem');assert.equal(parseCommand('/invite').name,'invite');assert.equal(parseCommand('/ref').name,'invite');assert.equal(parseCommand('/think').name,'effort');assert.equal(parseCommand('/fb').name,'feedback');assert.equal(COMMANDS.length,29);
  const shown=visibleCommands({canSwitchModel:true}).map(c=>c.displayName||c.name);
- assert.deepEqual(shown,['new','stop','quota','model','modellist','effort','pay','redeem','remind','tasks','status','account','feedback','help']);
+ assert.deepEqual(shown,['new','stop','quota','model','modellist','effort','pay','redeem','invite','remind','tasks','status','account','feedback','help']);
 });
 
 test('未绑定微信也可查帮助参数、账号和任务；无模型调用，不泄露部署凭据',async()=>{
  const f=await fixture();try{
-  const c=await register(f),id=await create(c);f.app.engine.runtimes.get(id).harness.model='test-model';
+  const c=await register(f),id=await create(c);f.app.store.set(`billing:exempt:${f.app.store.assistant(id).user_id}`,true);f.app.engine.runtimes.get(id).harness.model='test-model';
   for(const text of ['/help','/help task','/status','/settings','/whoami','/tasks','/config']){const r=await post(c,id,text);assert.equal(r.status,202);assert(r.data.reply.text);}
   const settings=(await post(c,id,'/settings')).data.reply.text;assert.match(settings,/test-model/);assert.match(settings,/只读/);assert.doesNotMatch(settings,/token|\.codex|\/root|password/i);
   const unknown=await post(c,id,'/unknown');assert.match(unknown.data.reply.text,/未知命令/);assert.equal(f.fake.runs.length,0);assert.equal(f.app.store.pending(id).length,0);assert.equal(f.app.store.deliveries(id).length,0);

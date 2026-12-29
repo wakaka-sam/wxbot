@@ -1,16 +1,21 @@
-// Unified OpenRouter-calibrated credit metering & model tier pricing.
-// Beta mode: transparent metering and display only, no hard deduction/blocking yet.
+// Unified OpenRouter-calibrated USD pricing & hybrid daily/weekly/top-up quota engine.
 
-export const BILLING_MODE = 'beta_free';
+export const BILLING_MODE = 'usd_tiered';
 
-// $1.00 OpenRouter list price = 1,000 credits (1 credit = $0.001, retail anchor ~¥0.01).
-export const CREDITS_PER_USD = 1000;
-export const BASE_INPUT_USD_PER_M = 0.10; // gpt-6-luna = 1x baseline
+export const MICRO_USD_PER_USD = 1_000_000;
+export const CREDITS_PER_USD = 1000; // Legacy compatibility alias ($1 = 1,000 credits)
+export const BASE_INPUT_USD_PER_M = 0.10; // gpt-6-luna = 1x reference
 
 export const DEFAULT_CREDITS_SINCE = '2026-12-17'; // Asia/Shanghai 00:00:00
 export const DEFAULT_CREDITS_HARNESS = 'codex';
+
+export const DEFAULT_FREE_DAILY_USD = 1.00;
+export const DEFAULT_PRO_WEEKLY_USD = 20.00;
+export const DEFAULT_MAX_WEEKLY_USD = 50.00;
+
+// Backwards-compatible exports
 export const DEFAULT_WEEKLY_CREDIT_LIMIT = 1000;
-export const DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT = 200000;
+export const DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT = 50000;
 
 export const TIER_LABELS = Object.freeze({
   light: '经济',
@@ -19,45 +24,105 @@ export const TIER_LABELS = Object.freeze({
   flagship: '旗舰',
 });
 
-// Built-in OpenRouter reference prices (USD per 1M tokens)
+export const PLAN_TIER_ORDER = Object.freeze({
+  free: 0,
+  pro: 1,
+  max: 2,
+});
+
+export const PLAN_TIER_LABELS = Object.freeze({
+  free: '免费版',
+  pro: '标准月卡 Pro',
+  max: '旗舰月卡 Max',
+});
+
+export const PLAN_TIER_SHORT = Object.freeze({
+  free: '免费',
+  pro: 'Pro',
+  max: 'Max',
+});
+
+const LONG_CONTEXT_THRESHOLD = 272_000;
+
+// Live OpenRouter API reference prices (USD per 1M tokens)
 const MODEL_PRICE_TABLE = Object.freeze({
-  'gpt-6-luna': { tier: 'light', inputUsdPerM: 0.10, cachedReadUsdPerM: 0.01, outputUsdPerM: 0.50 },
-  'gpt-6.1-sol': { tier: 'standard', inputUsdPerM: 2.00, cachedReadUsdPerM: 0.10, outputUsdPerM: 10.00 },
-  'gpt-6.2-sol': { tier: 'standard', inputUsdPerM: 2.00, cachedReadUsdPerM: 0.10, outputUsdPerM: 10.00 },
-  'gpt-6.2-astra': { tier: 'flagship', inputUsdPerM: 8.00, cachedReadUsdPerM: 0.40, outputUsdPerM: 40.00 },
-  'gpt-6.3-astra': { tier: 'flagship', inputUsdPerM: 8.00, cachedReadUsdPerM: 0.40, outputUsdPerM: 40.00 },
-  'gpt-6-astra': { tier: 'flagship', inputUsdPerM: 10.00, cachedReadUsdPerM: 1.00, outputUsdPerM: 50.00 },
-  'gpt-image-2.6-flare': { tier: 'standard', inputUsdPerM: 2.00, cachedReadUsdPerM: 0.20, outputUsdPerM: 10.00 },
-  'gpt-image-2.6-sunburst': { tier: 'standard', inputUsdPerM: 2.00, cachedReadUsdPerM: 0.20, outputUsdPerM: 10.00 },
-  'gpt-5.4-nano': { tier: 'light', inputUsdPerM: 0.20, cachedReadUsdPerM: 0.02, outputUsdPerM: 1.25 },
-  'gpt-5-mini': { tier: 'light', inputUsdPerM: 0.25, cachedReadUsdPerM: 0.03, outputUsdPerM: 2.00 },
-  'gpt-5.1-codex-mini': { tier: 'light', inputUsdPerM: 0.25, cachedReadUsdPerM: 0.03, outputUsdPerM: 2.00 },
-  'gpt-5.4-mini': { tier: 'light', inputUsdPerM: 0.75, cachedReadUsdPerM: 0.075, outputUsdPerM: 4.50 },
-  'gpt-5': { tier: 'standard', inputUsdPerM: 1.25, cachedReadUsdPerM: 0.125, outputUsdPerM: 10.00 },
-  'gpt-5.1': { tier: 'standard', inputUsdPerM: 1.25, cachedReadUsdPerM: 0.125, outputUsdPerM: 10.00 },
-  'gpt-5.1-codex': { tier: 'standard', inputUsdPerM: 1.25, cachedReadUsdPerM: 0.125, outputUsdPerM: 10.00 },
-  'gpt-5.2': { tier: 'standard', inputUsdPerM: 1.75, cachedReadUsdPerM: 0.175, outputUsdPerM: 14.00 },
-  'gpt-5.3-codex': { tier: 'standard', inputUsdPerM: 1.75, cachedReadUsdPerM: 0.175, outputUsdPerM: 14.00 },
-  'gpt-5.4': { tier: 'standard', inputUsdPerM: 2.50, cachedReadUsdPerM: 0.25, outputUsdPerM: 15.00 },
-  'gpt-5.4-pro': { tier: 'flagship', inputUsdPerM: 30.00, cachedReadUsdPerM: 3.00, outputUsdPerM: 180.00 },
+  // OpenAI GPT-6 series (Codex)
+  'gpt-6-luna': { tier: 'light', requiredTier: 'free', longContext: true, inputUsdPerM: 0.10, cachedReadUsdPerM: 0.01, cachedWriteUsdPerM: 0.125, outputUsdPerM: 0.50 },
+  'gpt-6-luna-pro': { tier: 'light', requiredTier: 'free', longContext: true, inputUsdPerM: 0.10, cachedReadUsdPerM: 0.01, cachedWriteUsdPerM: 0.125, outputUsdPerM: 0.50 },
+  'gpt-6.1-terra': { tier: 'standard', requiredTier: 'pro', longContext: true, inputUsdPerM: 1.00, cachedReadUsdPerM: 0.05, cachedWriteUsdPerM: 1.25, outputUsdPerM: 5.00 },
+  'gpt-6.1-terra-pro': { tier: 'standard', requiredTier: 'pro', longContext: true, inputUsdPerM: 1.00, cachedReadUsdPerM: 0.05, cachedWriteUsdPerM: 1.25, outputUsdPerM: 5.00 },
+  'gpt-6-sol': { tier: 'standard', requiredTier: 'pro', longContext: true, inputUsdPerM: 2.00, cachedReadUsdPerM: 0.20, cachedWriteUsdPerM: 2.50, outputUsdPerM: 10.00 },
+  'gpt-6-sol-pro': { tier: 'standard', requiredTier: 'pro', longContext: true, inputUsdPerM: 2.00, cachedReadUsdPerM: 0.20, cachedWriteUsdPerM: 2.50, outputUsdPerM: 10.00 },
+  'gpt-6.1-sol': { tier: 'standard', requiredTier: 'pro', longContext: true, inputUsdPerM: 2.00, cachedReadUsdPerM: 0.10, cachedWriteUsdPerM: 2.50, outputUsdPerM: 10.00 },
+  'gpt-6.1-sol-pro': { tier: 'standard', requiredTier: 'pro', longContext: true, inputUsdPerM: 2.00, cachedReadUsdPerM: 0.10, cachedWriteUsdPerM: 2.50, outputUsdPerM: 10.00 },
+  'gpt-6.2-sol': { tier: 'standard', requiredTier: 'pro', longContext: true, inputUsdPerM: 2.00, cachedReadUsdPerM: 0.10, cachedWriteUsdPerM: 2.50, outputUsdPerM: 10.00 },
+  'gpt-6.2-sol-pro': { tier: 'standard', requiredTier: 'pro', longContext: true, inputUsdPerM: 2.00, cachedReadUsdPerM: 0.10, cachedWriteUsdPerM: 2.50, outputUsdPerM: 10.00 },
+  'gpt-6.2-astra': { tier: 'flagship', requiredTier: 'max', longContext: true, inputUsdPerM: 8.00, cachedReadUsdPerM: 0.40, cachedWriteUsdPerM: 10.00, outputUsdPerM: 40.00 },
+  'gpt-6.2-astra-pro': { tier: 'flagship', requiredTier: 'max', longContext: true, inputUsdPerM: 8.00, cachedReadUsdPerM: 0.40, cachedWriteUsdPerM: 10.00, outputUsdPerM: 40.00 },
+  'gpt-6.3-astra': { tier: 'flagship', requiredTier: 'max', longContext: true, inputUsdPerM: 8.00, cachedReadUsdPerM: 0.40, cachedWriteUsdPerM: 10.00, outputUsdPerM: 40.00 },
+  'gpt-6-astra': { tier: 'flagship', requiredTier: 'max', longContext: true, inputUsdPerM: 10.00, cachedReadUsdPerM: 1.00, cachedWriteUsdPerM: 12.50, outputUsdPerM: 50.00 },
+  'gpt-6-astra-pro': { tier: 'flagship', requiredTier: 'max', longContext: true, inputUsdPerM: 10.00, cachedReadUsdPerM: 1.00, cachedWriteUsdPerM: 12.50, outputUsdPerM: 50.00 },
+  'gpt-6.2-cyber': { tier: 'flagship', requiredTier: 'max', longContext: true, inputUsdPerM: 40.00, cachedReadUsdPerM: 2.00, cachedWriteUsdPerM: 50.00, outputUsdPerM: 200.00 },
+
+  // OpenAI Image & GPT-5 series
+  'gpt-image-2.6-flare': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 2.00, cachedReadUsdPerM: 0.20, cachedWriteUsdPerM: 0, outputUsdPerM: 10.00 },
+  'gpt-image-2.6-sunburst': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 2.00, cachedReadUsdPerM: 0.20, cachedWriteUsdPerM: 0, outputUsdPerM: 10.00 },
+  'gpt-5.4-nano': { tier: 'light', requiredTier: 'free', inputUsdPerM: 0.20, cachedReadUsdPerM: 0.02, cachedWriteUsdPerM: 0, outputUsdPerM: 1.25 },
+  'gpt-5-mini': { tier: 'light', requiredTier: 'free', inputUsdPerM: 0.25, cachedReadUsdPerM: 0.03, cachedWriteUsdPerM: 0, outputUsdPerM: 2.00 },
+  'gpt-5.1-codex-mini': { tier: 'light', requiredTier: 'free', inputUsdPerM: 0.25, cachedReadUsdPerM: 0.03, cachedWriteUsdPerM: 0, outputUsdPerM: 2.00 },
+  'gpt-5.4-mini': { tier: 'light', requiredTier: 'pro', inputUsdPerM: 0.75, cachedReadUsdPerM: 0.075, cachedWriteUsdPerM: 0, outputUsdPerM: 4.50 },
+  'gpt-5': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 1.25, cachedReadUsdPerM: 0.125, cachedWriteUsdPerM: 0, outputUsdPerM: 10.00 },
+  'gpt-5.1': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 1.25, cachedReadUsdPerM: 0.125, cachedWriteUsdPerM: 0, outputUsdPerM: 10.00 },
+  'gpt-5.1-codex': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 1.25, cachedReadUsdPerM: 0.13, cachedWriteUsdPerM: 0, outputUsdPerM: 10.00 },
+  'gpt-5.2': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 1.75, cachedReadUsdPerM: 0.175, cachedWriteUsdPerM: 0, outputUsdPerM: 14.00 },
+  'gpt-5.2-codex': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 1.75, cachedReadUsdPerM: 0.175, cachedWriteUsdPerM: 0, outputUsdPerM: 14.00 },
+  'gpt-5.3-codex': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 1.75, cachedReadUsdPerM: 0.175, cachedWriteUsdPerM: 0, outputUsdPerM: 14.00 },
+  'gpt-5.4': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 2.50, cachedReadUsdPerM: 0.25, cachedWriteUsdPerM: 0, outputUsdPerM: 15.00 },
+  'gpt-5.4-pro': { tier: 'flagship', requiredTier: 'max', inputUsdPerM: 30.00, cachedReadUsdPerM: 3.00, cachedWriteUsdPerM: 0, outputUsdPerM: 180.00 },
+
+  // Google Gemini 4 & 3.x series (Agy)
+  'gemini-4-hydrogen': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 1.50, cachedReadUsdPerM: 0.075, cachedWriteUsdPerM: 0, outputUsdPerM: 7.50 },
+  'gemini-helium': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 1.50, cachedReadUsdPerM: 0.075, cachedWriteUsdPerM: 0, outputUsdPerM: 7.50 },
+  'gemini-4-neon': { tier: 'pro', requiredTier: 'pro', inputUsdPerM: 3.00, cachedReadUsdPerM: 0.15, cachedWriteUsdPerM: 0, outputUsdPerM: 15.00 },
+  'gemini-4-carbon': { tier: 'flagship', requiredTier: 'max', inputUsdPerM: 4.00, cachedReadUsdPerM: 0.20, cachedWriteUsdPerM: 0, outputUsdPerM: 20.00 },
+  'gemini-4-argon': { tier: 'flagship', requiredTier: 'max', inputUsdPerM: 4.00, cachedReadUsdPerM: 0.20, cachedWriteUsdPerM: 0, outputUsdPerM: 20.00 },
+  'gemini-3.5-flash-lite': { tier: 'light', requiredTier: 'free', inputUsdPerM: 0.30, cachedReadUsdPerM: 0.03, cachedWriteUsdPerM: 0.0833, outputUsdPerM: 2.50 },
+  'gemini-3.8-flash': { tier: 'light', requiredTier: 'pro', inputUsdPerM: 0.825, cachedReadUsdPerM: 0.0825, cachedWriteUsdPerM: 0.0417, outputUsdPerM: 4.125 },
+
+  // Anthropic Claude 5.x series
+  'claude-sonnet-5.6': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 2.00, cachedReadUsdPerM: 0.10, cachedWriteUsdPerM: 2.50, outputUsdPerM: 10.00 },
+  'claude-sonnet-5.5': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 2.00, cachedReadUsdPerM: 0.10, cachedWriteUsdPerM: 2.50, outputUsdPerM: 10.00 },
+  'claude-sonnet-5': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 2.00, cachedReadUsdPerM: 0.20, cachedWriteUsdPerM: 2.50, outputUsdPerM: 10.00 },
+  'claude-opus-5.6': { tier: 'flagship', requiredTier: 'max', inputUsdPerM: 4.00, cachedReadUsdPerM: 0.20, cachedWriteUsdPerM: 5.00, outputUsdPerM: 20.00 },
+  'claude-opus-5.5': { tier: 'flagship', requiredTier: 'max', inputUsdPerM: 4.00, cachedReadUsdPerM: 0.20, cachedWriteUsdPerM: 5.00, outputUsdPerM: 20.00 },
+  'claude-opus-5': { tier: 'flagship', requiredTier: 'max', inputUsdPerM: 5.00, cachedReadUsdPerM: 0.50, cachedWriteUsdPerM: 6.25, outputUsdPerM: 25.00 },
+
+  // xAI Grok 4.x series
+  'grok-4.7': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 2.00, cachedReadUsdPerM: 0.50, cachedWriteUsdPerM: 0, outputUsdPerM: 6.00 },
+  'grok-4.6': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 2.00, cachedReadUsdPerM: 0.50, cachedWriteUsdPerM: 0, outputUsdPerM: 6.00 },
+  'grok-4.5': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 2.00, cachedReadUsdPerM: 0.30, cachedWriteUsdPerM: 0, outputUsdPerM: 6.00 },
 });
 
 const DEFAULT_FALLBACK_PRICE = Object.freeze({
   tier: 'standard',
+  requiredTier: 'pro',
   inputUsdPerM: 2.00,
   cachedReadUsdPerM: 0.10,
+  cachedWriteUsdPerM: 2.50,
   outputUsdPerM: 10.00,
 });
 
 export const TIER_SUMMARY = Object.freeze([
-  { tier: 'light', tierLabel: '经济', multiplier: 1, rateLabel: '1x', priceLabel: '$0.1/$0.5', examples: 'GPT-6 Luna（$0.10 输入 / $0.01 缓存 / $0.50 输出，每 1M）' },
-  { tier: 'standard', tierLabel: '标准', multiplier: 20, rateLabel: '20x', priceLabel: '$2/$10', examples: 'GPT-6.1 Sol / GPT-6.2 Sol（$2.00 输入 / $0.10 缓存 / $10.00 输出）' },
-  { tier: 'flagship', tierLabel: '旗舰', multiplier: 80, rateLabel: '80x–100x', priceLabel: '$8–$10/$40–$50', examples: 'GPT-6.2/6.3 Astra（$8/$40，80x）· GPT-6 Astra（$10/$50，100x）' },
+  { tier: 'light', tierLabel: '经济', requiredTier: 'free', priceLabel: '$0.10/$0.50', examples: 'GPT-6 Luna（免费可用 · $0.10 输入 / $0.01 缓存 / $0.50 输出）' },
+  { tier: 'standard', tierLabel: '标准', requiredTier: 'pro', priceLabel: '$1–$2/$5–$10', examples: 'GPT-6.1 Terra（$1/$5）· GPT-6.2 Sol（$2/$10）· Pro 月卡解锁' },
+  { tier: 'flagship', tierLabel: '旗舰', requiredTier: 'max', priceLabel: '$8/$40', examples: 'GPT-6.3 Astra（$8/$40）· Max 旗舰月卡解锁' },
 ]);
 
 export const SUGGESTED_PLANS = Object.freeze([
-  { id: 'free', name: '普通用户', monthlyPriceCny: 0, weeklyCredits: DEFAULT_WEEKLY_CREDIT_LIMIT, note: '默认享 1,000 点/周额度，每周一 00:00 自动重置' },
-  { id: 'month_1', name: '月卡会员（30 天）', monthlyPriceCny: 60, weeklyCredits: DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT, note: '闲鱼可购买月卡，周额度 200,000 点/周（普通用户的 200 倍）；暂不支持季卡和年卡' },
+  { id: 'free', name: '免费版 Free', monthlyPriceCny: 0, period: 'daily', dailyUsd: DEFAULT_FREE_DAILY_USD, note: '每日 $1.00 额度（00:00 重置），可使用 GPT-6 Luna' },
+  { id: 'pro_month', name: '标准月卡 Pro（30 天）', monthlyPriceCny: 29, period: 'weekly', weeklyUsd: DEFAULT_PRO_WEEKLY_USD, note: '¥29 / 月 · 每周 $20.00 额度（周一 00:00 重置）· 解锁 Luna / Terra / Sol' },
+  { id: 'max_month', name: '旗舰月卡 Max（30 天）', monthlyPriceCny: 60, period: 'weekly', weeklyUsd: DEFAULT_MAX_WEEKLY_USD, note: '¥60 / 月 · 每周 $50.00 额度（周一 00:00 重置）· 全模型含旗舰 Astra' },
+  { id: 'pack_15', name: '永久加油包（$15）', monthlyPriceCny: 15, period: 'permanent', topupUsd: 15, note: '¥15 / 份 · +$15.00 永不过期 · 周期额度用完后自动抵扣' },
 ]);
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -74,9 +139,15 @@ function formatMultiplier(multiplier) {
 
 function tierForInputPrice(inputUsdPerM) {
   if (inputUsdPerM < 1.0) return 'light';
-  if (inputUsdPerM < 4.0) return 'standard';
-  if (inputUsdPerM < 7.0) return 'pro';
+  if (inputUsdPerM < 3.0) return 'standard';
+  if (inputUsdPerM < 5.0) return 'pro';
   return 'flagship';
+}
+
+function requiredTierForPrice(inputUsdPerM, tier) {
+  if (tier === 'light' && inputUsdPerM <= 0.35) return 'free';
+  if (tier === 'flagship' || inputUsdPerM >= 4.0) return 'max';
+  return 'pro';
 }
 
 function parseOverrides(raw) {
@@ -91,18 +162,22 @@ function parseOverrides(raw) {
   }
 }
 
-function buildPricingRecord(model, { tier, tierLabel, inputUsdPerM, cachedReadUsdPerM, cachedWriteUsdPerM, outputUsdPerM }) {
+function buildPricingRecord(model, { tier, tierLabel, requiredTier, longContext = false, inputUsdPerM, cachedReadUsdPerM, cachedWriteUsdPerM, outputUsdPerM }) {
   const inPrice = Math.max(0, Number(inputUsdPerM) || 0);
   const cacheRead = cachedReadUsdPerM != null ? Math.max(0, Number(cachedReadUsdPerM) || 0) : Math.round(inPrice * 0.1 * 10000) / 10000;
-  const cacheWrite = cachedWriteUsdPerM != null ? Math.max(0, Number(cachedWriteUsdPerM) || 0) : Math.round(inPrice * 1.25 * 10000) / 10000;
+  const cacheWrite = cachedWriteUsdPerM != null ? Math.max(0, Number(cachedWriteUsdPerM) || 0) : 0;
   const outPrice = outputUsdPerM != null ? Math.max(0, Number(outputUsdPerM) || 0) : Math.round(inPrice * 5 * 10000) / 10000;
   const resolvedTier = tier && TIER_LABELS[tier] ? tier : tierForInputPrice(inPrice);
   const resolvedLabel = typeof tierLabel === 'string' && tierLabel.trim() ? tierLabel.trim() : TIER_LABELS[resolvedTier];
+  const reqTier = ['free', 'pro', 'max'].includes(requiredTier) ? requiredTier : requiredTierForPrice(inPrice, resolvedTier);
   const multiplier = Math.round((inPrice / BASE_INPUT_USD_PER_M) * 100) / 100;
   return {
     model,
     tier: resolvedTier,
     tierLabel: resolvedLabel,
+    requiredTier: reqTier,
+    requiredTierLabel: reqTier === 'free' ? '免费' : PLAN_TIER_SHORT[reqTier],
+    longContext: Boolean(longContext),
     multiplier,
     rateLabel: formatMultiplier(multiplier),
     inputUsdPerM: inPrice,
@@ -115,11 +190,11 @@ function buildPricingRecord(model, { tier, tierLabel, inputUsdPerM, cachedReadUs
 
 function normalizeOverrideEntry(model, entry) {
   if (typeof entry === 'number' && Number.isFinite(entry) && entry > 0) {
-    // Simple multiplier relative to Luna baseline ($0.10 / $0.01 / $0.50)
     const inputUsdPerM = Math.round(BASE_INPUT_USD_PER_M * entry * 10000) / 10000;
     return buildPricingRecord(model, {
       inputUsdPerM,
       cachedReadUsdPerM: Math.round(0.01 * entry * 10000) / 10000,
+      cachedWriteUsdPerM: Math.round(0.125 * entry * 10000) / 10000,
       outputUsdPerM: Math.round(0.50 * entry * 10000) / 10000,
     });
   }
@@ -129,6 +204,8 @@ function normalizeOverrideEntry(model, entry) {
       return buildPricingRecord(model, {
         tier: entry.tier,
         tierLabel: entry.tierLabel,
+        requiredTier: entry.requiredTier,
+        longContext: entry.longContext,
         inputUsdPerM: inUsd,
         cachedReadUsdPerM: entry.cachedReadUsdPerM ?? entry.cachedRead,
         cachedWriteUsdPerM: entry.cachedWriteUsdPerM ?? entry.cachedWrite,
@@ -141,8 +218,10 @@ function normalizeOverrideEntry(model, entry) {
       return buildPricingRecord(model, {
         tier: entry.tier,
         tierLabel: entry.tierLabel,
+        requiredTier: entry.requiredTier,
         inputUsdPerM,
         cachedReadUsdPerM: Math.round(0.01 * mult * 10000) / 10000,
+        cachedWriteUsdPerM: Math.round(0.125 * mult * 10000) / 10000,
         outputUsdPerM: Math.round(0.50 * mult * 10000) / 10000,
       });
     }
@@ -152,15 +231,26 @@ function normalizeOverrideEntry(model, entry) {
 
 function builtInPrice(idLower) {
   if (!idLower) return DEFAULT_FALLBACK_PRICE;
-  if (MODEL_PRICE_TABLE[idLower]) return MODEL_PRICE_TABLE[idLower];
-  if (idLower.includes('luna')) return MODEL_PRICE_TABLE['gpt-6-luna'];
-  if (idLower.includes('astra')) return MODEL_PRICE_TABLE['gpt-6.3-astra'];
-  if (idLower.includes('sol')) return MODEL_PRICE_TABLE['gpt-6.1-sol'];
-  if (/(?:^|[-_.])(nano|flash|lite)(?:$|[-_.])/.test(idLower)) return MODEL_PRICE_TABLE['gpt-5.4-nano'];
-  if (/(?:^|[-_.])(mini|haiku)(?:$|[-_.])/.test(idLower)) return MODEL_PRICE_TABLE['gpt-5-mini'];
-  if (/^gpt-oss\b/.test(idLower)) return { tier: 'light', inputUsdPerM: 0.15, cachedReadUsdPerM: 0.015, outputUsdPerM: 0.60 };
-  if (/^claude-opus/.test(idLower)) return { tier: 'flagship', inputUsdPerM: 5.00, cachedReadUsdPerM: 0.50, outputUsdPerM: 25.00 };
-  if (/^claude-sonnet/.test(idLower)) return { tier: 'standard', inputUsdPerM: 3.00, cachedReadUsdPerM: 0.30, outputUsdPerM: 15.00 };
+  const clean = idLower.replace(/^(?:openai|google|anthropic|x-ai)\//, '');
+  if (MODEL_PRICE_TABLE[clean]) return MODEL_PRICE_TABLE[clean];
+  // Strip trailing effort suffixes like -low / -medium / -high / -xhigh
+  const stripped = clean.replace(/-(?:low|medium|high|xhigh)$/, '');
+  if (MODEL_PRICE_TABLE[stripped]) return MODEL_PRICE_TABLE[stripped];
+  if (clean.includes('cyber')) return MODEL_PRICE_TABLE['gpt-6.2-cyber'];
+  if (clean.includes('luna')) return MODEL_PRICE_TABLE['gpt-6-luna'];
+  if (clean.includes('terra')) return MODEL_PRICE_TABLE['gpt-6.1-terra'];
+  if (clean.includes('astra')) return MODEL_PRICE_TABLE['gpt-6.3-astra'];
+  if (clean.includes('sol')) return MODEL_PRICE_TABLE['gpt-6.2-sol'];
+  if (clean.includes('gemini-4-neon') || clean.includes('orchestrator-neon')) return MODEL_PRICE_TABLE['gemini-4-neon'];
+  if (clean.includes('gemini-4-carbon') || clean.includes('gemini-4-argon') || clean.includes('pro-orchestrator')) return MODEL_PRICE_TABLE['gemini-4-carbon'];
+  if (clean.includes('gemini-4-hydrogen') || clean.includes('gemini-helium')) return MODEL_PRICE_TABLE['gemini-4-hydrogen'];
+  if (/^claude-opus-5[.-][56]/.test(clean)) return MODEL_PRICE_TABLE['claude-opus-5.6'];
+  if (/^claude-opus/.test(clean)) return MODEL_PRICE_TABLE['claude-opus-5'];
+  if (/^claude-sonnet-5/.test(clean)) return MODEL_PRICE_TABLE['claude-sonnet-5.6'];
+  if (/^claude-sonnet/.test(clean)) return { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 3.00, cachedReadUsdPerM: 0.30, cachedWriteUsdPerM: 3.75, outputUsdPerM: 15.00 };
+  if (/(?:^|[-_.])(nano|flash-lite|lite)(?:$|[-_.])/.test(clean)) return MODEL_PRICE_TABLE['gpt-5.4-nano'];
+  if (/(?:^|[-_.])(mini|haiku)(?:$|[-_.])/.test(clean)) return MODEL_PRICE_TABLE['gpt-5-mini'];
+  if (/^gpt-oss\b/.test(clean)) return { tier: 'light', requiredTier: 'free', inputUsdPerM: 0.15, cachedReadUsdPerM: 0.015, cachedWriteUsdPerM: 0, outputUsdPerM: 0.60 };
   return DEFAULT_FALLBACK_PRICE;
 }
 
@@ -185,6 +275,18 @@ export function modelPricing(modelId, { overrides = process.env.PLATFORM_MODEL_C
   return buildPricingRecord(model, builtInPrice(idLower));
 }
 
+export function requiredTierForModel(modelId, options = {}) {
+  return modelPricing(modelId, options).requiredTier || 'pro';
+}
+
+export function canTierUseModel(userTier, modelId, { exempt = false, overrides } = {}) {
+  if (exempt) return true;
+  const required = requiredTierForModel(modelId, { overrides });
+  const userRank = PLAN_TIER_ORDER[userTier] ?? 0;
+  const reqRank = PLAN_TIER_ORDER[required] ?? 1;
+  return userRank >= reqRank;
+}
+
 export function calculateCostUsd(usage = {}, options = {}) {
   const n = v => Math.max(0, Number(v) || 0);
   const input = n(usage.inputTokens ?? usage.input_tokens);
@@ -207,10 +309,45 @@ export function calculateCostUsd(usage = {}, options = {}) {
   return costUsd;
 }
 
+export function calculateCostMicroUsd(usage = {}, options = {}) {
+  const costUsd = calculateCostUsd(usage, options);
+  if (costUsd <= 0) return 0;
+  return Math.max(1, Math.round(costUsd * MICRO_USD_PER_USD));
+}
+
 export function calculateCredits(usage = {}, options = {}) {
   const costUsd = calculateCostUsd(usage, options);
   if (costUsd <= 0) return 0;
   return Math.max(1, Math.round(costUsd * CREDITS_PER_USD));
+}
+
+export function microToUsd(microUsd, decimals = 4) {
+  const factor = 10 ** decimals;
+  return Math.round(((Number(microUsd) || 0) / MICRO_USD_PER_USD) * factor) / factor;
+}
+
+export function usdToMicro(usd) {
+  const n = Number(usd);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.round(n * MICRO_USD_PER_USD);
+}
+
+export function formatUsd(usd, { smallPrecision = false } = {}) {
+  const v = Math.max(0, Number(usd) || 0);
+  if (v === 0) return '$0.00';
+  if (smallPrecision && v < 0.01) {
+    return `$${v.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}`;
+  }
+  return `$${v.toFixed(2)}`;
+}
+
+export function formatMicroUsd(microUsd, opts = {}) {
+  return formatUsd((Number(microUsd) || 0) / MICRO_USD_PER_USD, opts);
+}
+
+export function formatCredits(count) {
+  // Legacy helper kept for compatibility; formats USD when passed small decimals or integer credits
+  return `${Math.max(0, Math.round(Number(count) || 0)).toLocaleString('zh-CN')} 点`;
 }
 
 export function resolveCreditsScope({
@@ -237,7 +374,7 @@ export function resolveCreditsScope({
   }
 
   const rawHarness = harness === undefined ? DEFAULT_CREDITS_HARNESS : String(harness || '').trim();
-  let harnesses = null; // null means all harnesses
+  let harnesses = null;
   if (rawHarness && rawHarness.toLowerCase() !== 'all' && rawHarness !== '*') {
     const items = rawHarness.split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
     if (items.length) harnesses = new Set(items);
@@ -253,31 +390,48 @@ function matchesScope(row, scope) {
   return true;
 }
 
-export function resolveWeeklyCreditLimit(raw = process.env.PLATFORM_WEEKLY_CREDIT_LIMIT) {
-  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_WEEKLY_CREDIT_LIMIT;
+function parseUsdEnv(raw, fallback) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
   const s = String(raw).trim().toLowerCase();
   if (['0', 'off', 'none', 'false', 'unlimited'].includes(s)) return 0;
   const n = Number(s);
-  if (!Number.isFinite(n) || n < 0) return DEFAULT_WEEKLY_CREDIT_LIMIT;
-  return Math.floor(n);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.round(n * 100) / 100;
+}
+
+export function resolveQuotaPolicy(store = null, env = process.env) {
+  const stored = store?.get?.('billing:quota-policy');
+  const baseFree = parseUsdEnv(env.PLATFORM_FREE_DAILY_USD, DEFAULT_FREE_DAILY_USD);
+  const basePro = parseUsdEnv(env.PLATFORM_PRO_WEEKLY_USD, DEFAULT_PRO_WEEKLY_USD);
+  const baseMax = parseUsdEnv(env.PLATFORM_MAX_WEEKLY_USD, DEFAULT_MAX_WEEKLY_USD);
+  const freeDailyUsd = stored && typeof stored.freeDailyUsd === 'number' && stored.freeDailyUsd >= 0 ? stored.freeDailyUsd : baseFree;
+  const proWeeklyUsd = stored && typeof stored.proWeeklyUsd === 'number' && stored.proWeeklyUsd >= 0 ? stored.proWeeklyUsd : basePro;
+  const maxWeeklyUsd = stored && typeof stored.maxWeeklyUsd === 'number' && stored.maxWeeklyUsd >= 0 ? stored.maxWeeklyUsd : baseMax;
+  return {
+    freeDailyUsd,
+    proWeeklyUsd,
+    maxWeeklyUsd,
+    freeDailyMicroUsd: usdToMicro(freeDailyUsd),
+    proWeeklyMicroUsd: usdToMicro(proWeeklyUsd),
+    maxWeeklyMicroUsd: usdToMicro(maxWeeklyUsd),
+  };
+}
+
+// Legacy helpers kept for backwards compatibility
+export function resolveWeeklyCreditLimit(raw = process.env.PLATFORM_WEEKLY_CREDIT_LIMIT) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return Math.round(parseUsdEnv(process.env.PLATFORM_FREE_DAILY_USD, DEFAULT_FREE_DAILY_USD) * CREDITS_PER_USD);
+  const s = String(raw).trim().toLowerCase();
+  if (['0', 'off', 'none', 'false', 'unlimited'].includes(s)) return 0;
+  const n = Number(s);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_WEEKLY_CREDIT_LIMIT;
 }
 
 export function resolveMemberWeeklyCreditLimit(raw = process.env.PLATFORM_MEMBER_WEEKLY_CREDIT_LIMIT) {
-  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return Math.round(parseUsdEnv(process.env.PLATFORM_MAX_WEEKLY_USD, DEFAULT_MAX_WEEKLY_USD) * CREDITS_PER_USD);
   const s = String(raw).trim().toLowerCase();
   if (['0', 'off', 'none', 'false', 'unlimited'].includes(s)) return 0;
   const n = Number(s);
-  if (!Number.isFinite(n) || n < 0) return DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT;
-  return Math.floor(n);
-}
-
-export function resolveUserWeeklyCreditLimit({ member = false, baseLimit, memberLimit } = {}) {
-  const base = baseLimit !== undefined ? resolveWeeklyCreditLimit(baseLimit) : resolveWeeklyCreditLimit();
-  if (base <= 0) return 0;
-  if (!member) return base;
-  const m = memberLimit !== undefined ? resolveMemberWeeklyCreditLimit(memberLimit) : resolveMemberWeeklyCreditLimit();
-  if (m <= 0) return 0;
-  return Math.max(base, m);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_MEMBER_WEEKLY_CREDIT_LIMIT;
 }
 
 export function resolveWeeklyQuotaSince(raw = process.env.PLATFORM_WEEKLY_QUOTA_SINCE) {
@@ -304,6 +458,9 @@ export function shanghaiBoundaries(now = Date.now()) {
   const monthKey = todayKey.slice(0, 7);
   const todayStartMs = Date.parse(`${todayKey}T00:00:00.000Z`) - SHANGHAI_OFFSET_MS;
   const todayStart = new Date(todayStartMs).toISOString();
+  const tomorrowResetAt = todayStartMs + 86_400_000;
+  const tomorrowShifted = new Date(tomorrowResetAt + SHANGHAI_OFFSET_MS);
+  const tomorrowResetLabel = `${tomorrowShifted.toISOString().slice(0, 10)} 00:00`;
   const monthStart = new Date(Date.parse(`${monthKey}-01T00:00:00.000Z`) - SHANGHAI_OFFSET_MS).toISOString();
   // Monday 00:00:00 Asia/Shanghai
   const daysSinceMonday = (shifted.getUTCDay() + 6) % 7;
@@ -315,86 +472,202 @@ export function shanghaiBoundaries(now = Date.now()) {
   const weekResetShifted = new Date(weekResetAt + SHANGHAI_OFFSET_MS);
   const weekRangeLabel = `${weekStartShifted.toISOString().slice(5, 10)} ~ ${weekEndShifted.toISOString().slice(5, 10)}`;
   const weekResetLabel = `${weekResetShifted.toISOString().slice(0, 10)} 00:00`;
-  return { todayKey, monthKey, todayStart, monthStart, weekStart, weekResetAt, weekRangeLabel, weekResetLabel };
+  const weekKey = weekStartShifted.toISOString().slice(0, 10);
+  return {
+    todayKey,
+    monthKey,
+    todayStart,
+    tomorrowResetAt,
+    tomorrowResetLabel,
+    monthStart,
+    weekStart,
+    weekKey,
+    weekResetAt,
+    weekRangeLabel,
+    weekResetLabel,
+  };
 }
 
 function emptyBucket() {
-  return { turns: 0, credits: 0, costUsd: 0, totalTokens: 0, inputTokens: 0, cachedReadTokens: 0, outputTokens: 0 };
+  return { turns: 0, microUsd: 0, costUsd: 0, credits: 0, totalTokens: 0, inputTokens: 0, cachedReadTokens: 0, outputTokens: 0 };
 }
 
-function addToBucket(bucket, row, credits, costUsd) {
+function addToBucket(bucket, row, microUsd) {
   bucket.turns += 1;
-  bucket.credits += credits;
-  bucket.costUsd = Math.round((bucket.costUsd + costUsd) * 10000) / 10000;
+  bucket.microUsd += microUsd;
+  bucket.costUsd = microToUsd(bucket.microUsd, 4);
+  bucket.credits = Math.round(bucket.microUsd / 1000);
   bucket.totalTokens += Number(row.total_tokens) || 0;
   bucket.inputTokens += Number(row.input_tokens) || 0;
   bucket.cachedReadTokens += Number(row.cached_read_tokens) || 0;
   bucket.outputTokens += Number(row.output_tokens) || 0;
 }
 
-function resolveWeeklyQuotaWindow({ now = Date.now(), since, harness, quotaSince } = {}) {
-  const { weekStart, weekResetAt, weekRangeLabel, weekResetLabel } = shanghaiBoundaries(now);
+export function resolveQuotaWindows({ now = Date.now(), since, harness, quotaSince } = {}) {
+  const boundaries = shanghaiBoundaries(now);
   const scope = resolveCreditsScope({ since, harness });
   const weeklySince = resolveWeeklyQuotaSince(quotaSince);
-  let floorStart = weekStart;
-  if (scope.sinceIso && scope.sinceIso > floorStart) floorStart = scope.sinceIso;
-  const effectiveSinceLabel = weeklySince && weeklySince.sinceIso > floorStart ? weeklySince.sinceLabel : null;
-  if (weeklySince && weeklySince.sinceIso > floorStart) floorStart = weeklySince.sinceIso;
-  return { weekStart, weekResetAt, weekRangeLabel, weekResetLabel, scope, floorStart, effectiveSinceLabel };
+
+  let dailyFloor = boundaries.todayStart;
+  if (scope.sinceIso && scope.sinceIso > dailyFloor) dailyFloor = scope.sinceIso;
+  if (weeklySince && weeklySince.sinceIso > dailyFloor) dailyFloor = weeklySince.sinceIso;
+
+  let weeklyFloor = boundaries.weekStart;
+  if (scope.sinceIso && scope.sinceIso > weeklyFloor) weeklyFloor = scope.sinceIso;
+  const effectiveSinceLabel = weeklySince && weeklySince.sinceIso > weeklyFloor ? weeklySince.sinceLabel : null;
+  if (weeklySince && weeklySince.sinceIso > weeklyFloor) weeklyFloor = weeklySince.sinceIso;
+
+  return { boundaries, scope, dailyFloor, weeklyFloor, effectiveSinceLabel };
 }
 
-export function buildWeeklyQuotaSummary(user, { used = 0, turns = 0, limit, exempt = false, member = false, window }) {
-  const isMember = Boolean(member);
-  const resolvedLimit = limit !== undefined
-    ? Math.max(0, Math.floor(Number(limit) || 0))
-    : resolveUserWeeklyCreditLimit({ member: isMember });
-  const enabled = resolvedLimit > 0;
+export function buildQuotaSummary(user, {
+  tier = 'free',
+  dailyUsedMicroUsd = 0,
+  dailyTurns = 0,
+  weeklyUsedMicroUsd = 0,
+  weeklyTurns = 0,
+  topupMicroUsd = 0,
+  exempt = false,
+  policy,
+  windows,
+} = {}) {
+  const resolvedTier = ['free', 'pro', 'max'].includes(tier) ? tier : 'free';
+  const isMember = resolvedTier !== 'free';
   const isExempt = Boolean(exempt || user?.role === 'admin');
-  const remaining = enabled ? Math.max(0, resolvedLimit - used) : null;
-  const percent = enabled && resolvedLimit > 0 ? Math.min(100, Math.round((used / resolvedLimit) * 100)) : 0;
-  const exceeded = Boolean(enabled && !isExempt && used >= resolvedLimit);
+  const pol = policy || resolveQuotaPolicy();
+  const win = windows || resolveQuotaWindows();
+  const b = win.boundaries;
+
+  const period = isMember ? 'weekly' : 'daily';
+  const periodLabel = isMember ? '本周' : '今日';
+  const periodKey = isMember ? `week:${b.weekKey}` : `day:${b.todayKey}`;
+  const limitMicroUsd = resolvedTier === 'max'
+    ? pol.maxWeeklyMicroUsd
+    : resolvedTier === 'pro'
+      ? pol.proWeeklyMicroUsd
+      : pol.freeDailyMicroUsd;
+  const usedMicroUsd = isMember ? Math.max(0, Math.round(weeklyUsedMicroUsd)) : Math.max(0, Math.round(dailyUsedMicroUsd));
+  const turns = isMember ? weeklyTurns : dailyTurns;
+  const topup = Math.max(0, Math.round(Number(topupMicroUsd) || 0));
+
+  const enabled = limitMicroUsd > 0;
+  const periodRemainingMicroUsd = enabled ? Math.max(0, limitMicroUsd - usedMicroUsd) : null;
+  const totalRemainingMicroUsd = enabled ? periodRemainingMicroUsd + topup : null;
+  const percent = enabled && limitMicroUsd > 0 ? Math.min(100, Math.round((usedMicroUsd / limitMicroUsd) * 100)) : 0;
+  const exceeded = Boolean(enabled && !isExempt && totalRemainingMicroUsd <= 0);
+  const usingTopup = Boolean(enabled && !isExempt && periodRemainingMicroUsd === 0 && topup > 0);
+  const nearLimit = Boolean(enabled && !isExempt && !exceeded && percent >= 80);
+
+  const resetAt = isMember ? b.weekResetAt : b.tomorrowResetAt;
+  const resetLabel = isMember ? b.weekResetLabel : b.tomorrowResetLabel;
+
   return {
+    unit: 'usd',
     enabled,
     exempt: isExempt,
+    tier: resolvedTier,
+    tierLabel: PLAN_TIER_LABELS[resolvedTier],
     member: isMember,
-    limit: resolvedLimit,
-    memberLimit: resolveMemberWeeklyCreditLimit(),
-    used,
+    period,
+    periodLabel,
+    periodKey,
+    limitMicroUsd,
+    limitUsd: microToUsd(limitMicroUsd, 2),
+    usedMicroUsd,
+    usedUsd: microToUsd(usedMicroUsd, 4),
+    periodRemainingMicroUsd,
+    periodRemainingUsd: periodRemainingMicroUsd == null ? null : microToUsd(periodRemainingMicroUsd, 4),
+    topupMicroUsd: topup,
+    topupUsd: microToUsd(topup, 4),
+    totalRemainingMicroUsd,
+    totalRemainingUsd: totalRemainingMicroUsd == null ? null : microToUsd(totalRemainingMicroUsd, 4),
     turns,
-    remaining,
     percent,
+    nearLimit,
+    usingTopup,
     exceeded,
-    weekStart: window.weekStart,
-    effectiveStart: window.floorStart,
-    effectiveSinceLabel: window.effectiveSinceLabel,
-    weekResetAt: window.weekResetAt,
-    weekRangeLabel: window.weekRangeLabel,
-    weekResetLabel: window.weekResetLabel,
+    resetAt,
+    resetLabel,
+    // Policy summary for UI
+    freeDailyUsd: pol.freeDailyUsd,
+    proWeeklyUsd: pol.proWeeklyUsd,
+    maxWeeklyUsd: pol.maxWeeklyUsd,
+    // Backwards-compatible fields
+    limit: Math.round(limitMicroUsd / 1000),
+    memberLimit: Math.round(pol.maxWeeklyMicroUsd / 1000),
+    used: Math.round(usedMicroUsd / 1000),
+    remaining: totalRemainingMicroUsd == null ? null : Math.round(totalRemainingMicroUsd / 1000),
+    weekStart: b.weekStart,
+    effectiveStart: isMember ? win.weeklyFloor : win.dailyFloor,
+    effectiveSinceLabel: isMember ? win.effectiveSinceLabel : null,
+    weekResetAt: resetAt,
+    weekRangeLabel: isMember ? b.weekRangeLabel : b.todayKey,
+    weekResetLabel: resetLabel,
   };
 }
 
-export function summarizeAllUsersWeeklyCredits(db, { now = Date.now(), overrides, since, harness, quotaSince } = {}) {
-  const window = resolveWeeklyQuotaWindow({ now, since, harness, quotaSince });
+// Backwards-compatible alias
+export function buildWeeklyQuotaSummary(user, opts = {}) {
+  const tier = opts.tier || (opts.member ? 'max' : 'free');
+  const usedMicro = opts.usedMicroUsd != null ? opts.usedMicroUsd : (Number(opts.used) || 0) * 1000;
+  return buildQuotaSummary(user, {
+    tier,
+    dailyUsedMicroUsd: tier === 'free' ? usedMicro : (opts.dailyUsedMicroUsd || 0),
+    dailyTurns: tier === 'free' ? (opts.turns || 0) : (opts.dailyTurns || 0),
+    weeklyUsedMicroUsd: tier !== 'free' ? usedMicro : (opts.weeklyUsedMicroUsd || 0),
+    weeklyTurns: tier !== 'free' ? (opts.turns || 0) : (opts.weeklyTurns || 0),
+    topupMicroUsd: opts.topupMicroUsd || 0,
+    exempt: opts.exempt,
+    policy: opts.policy,
+    windows: opts.windows,
+  });
+}
+
+export function summarizeAllUsersQuota(db, { now = Date.now(), overrides, since, harness, quotaSince } = {}) {
+  const windows = resolveQuotaWindows({ now, since, harness, quotaSince });
+  const earliest = windows.weeklyFloor < windows.dailyFloor ? windows.weeklyFloor : windows.dailyFloor;
   const byUser = new Map();
   const rows = db.prepare(`
     SELECT a.user_id, tu.harness, tu.model, tu.input_tokens, tu.cached_read_tokens, tu.cached_write_tokens, tu.output_tokens, tu.total_tokens, tu.created_at
     FROM token_usage tu
     JOIN assistants a ON a.id = tu.assistant_id
     WHERE tu.created_at >= ?
-  `).all(window.floorStart);
+  `).all(earliest);
   for (const row of rows) {
-    if (!matchesScope(row, window.scope)) continue;
+    if (!matchesScope(row, windows.scope)) continue;
+    const microUsd = calculateCostMicroUsd(row, { overrides });
     let bucket = byUser.get(row.user_id);
-    if (!bucket) { bucket = { used: 0, turns: 0 }; byUser.set(row.user_id, bucket); }
-    bucket.used += calculateCredits(row, { overrides });
-    bucket.turns += 1;
+    if (!bucket) {
+      bucket = { dailyUsedMicroUsd: 0, dailyTurns: 0, weeklyUsedMicroUsd: 0, weeklyTurns: 0 };
+      byUser.set(row.user_id, bucket);
+    }
+    if (row.created_at >= windows.weeklyFloor) {
+      bucket.weeklyUsedMicroUsd += microUsd;
+      bucket.weeklyTurns += 1;
+    }
+    if (row.created_at >= windows.dailyFloor) {
+      bucket.dailyUsedMicroUsd += microUsd;
+      bucket.dailyTurns += 1;
+    }
   }
-  return { window, byUser };
+  return { windows, byUser };
 }
 
-export function summarizeUserWeeklyQuota(db, user, { now = Date.now(), limit, exempt = false, member = false, overrides, since, harness, quotaSince } = {}) {
-  const window = resolveWeeklyQuotaWindow({ now, since, harness, quotaSince });
-  let used = 0;
+export function summarizeUserQuota(db, user, {
+  now = Date.now(),
+  tier = 'free',
+  exempt = false,
+  topupMicroUsd = 0,
+  policy,
+  overrides,
+  since,
+  harness,
+  quotaSince,
+} = {}) {
+  const windows = resolveQuotaWindows({ now, since, harness, quotaSince });
+  const isMember = tier === 'pro' || tier === 'max';
+  const floorStart = isMember ? windows.weeklyFloor : windows.dailyFloor;
+  let usedMicroUsd = 0;
   let turns = 0;
   if (user?.id) {
     const rows = db.prepare(`
@@ -402,18 +675,35 @@ export function summarizeUserWeeklyQuota(db, user, { now = Date.now(), limit, ex
       FROM token_usage tu
       JOIN assistants a ON a.id = tu.assistant_id
       WHERE a.user_id = ? AND tu.created_at >= ?
-    `).all(user.id, window.floorStart);
+    `).all(user.id, floorStart);
     for (const row of rows) {
-      if (!matchesScope(row, window.scope)) continue;
-      used += calculateCredits(row, { overrides });
+      if (!matchesScope(row, windows.scope)) continue;
+      usedMicroUsd += calculateCostMicroUsd(row, { overrides });
       turns += 1;
     }
   }
-  return buildWeeklyQuotaSummary(user, { used, turns, limit, exempt, member, window });
+  return buildQuotaSummary(user, {
+    tier,
+    dailyUsedMicroUsd: isMember ? 0 : usedMicroUsd,
+    dailyTurns: isMember ? 0 : turns,
+    weeklyUsedMicroUsd: isMember ? usedMicroUsd : 0,
+    weeklyTurns: isMember ? turns : 0,
+    topupMicroUsd,
+    exempt,
+    policy,
+    windows,
+  });
 }
 
+// Backwards-compatible aliases
+export const summarizeAllUsersWeeklyCredits = summarizeAllUsersQuota;
+export const summarizeUserWeeklyQuota = (db, user, opts = {}) => {
+  const tier = opts.tier || (opts.member ? 'max' : 'free');
+  return summarizeUserQuota(db, user, { ...opts, tier });
+};
+
 export function assistantCreditPreview(db, assistantId, { now = Date.now(), overrides, since, harness, quotaSince } = {}) {
-  const { todayKey, monthKey, todayStart, monthStart, weekStart, weekRangeLabel, weekResetLabel } = shanghaiBoundaries(now);
+  const { todayKey, monthKey, todayStart, monthStart, weekStart, weekRangeLabel, weekResetLabel, tomorrowResetLabel } = shanghaiBoundaries(now);
   const scope = resolveCreditsScope({ since, harness });
   const weeklySince = resolveWeeklyQuotaSince(quotaSince);
   const weekEffectiveStart = weeklySince && weeklySince.sinceIso > weekStart ? weeklySince.sinceIso : weekStart;
@@ -423,20 +713,20 @@ export function assistantCreditPreview(db, assistantId, { now = Date.now(), over
   const rows = db.prepare(
     'SELECT harness, model, input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, total_tokens, created_at FROM token_usage WHERE assistant_id=? AND created_at>=?'
   ).all(assistantId, floorStart);
-  let todayCredits = 0, weekCredits = 0, monthCredits = 0, todayTurns = 0, weekTurns = 0, monthTurns = 0;
+  let todayMicro = 0, weekMicro = 0, monthMicro = 0, todayTurns = 0, weekTurns = 0, monthTurns = 0;
   for (const row of rows) {
     if (!matchesScope(row, scope)) continue;
-    const c = calculateCredits(row, { overrides });
+    const micro = calculateCostMicroUsd(row, { overrides });
     if (row.created_at >= monthStart) {
-      monthCredits += c;
+      monthMicro += micro;
       monthTurns += 1;
     }
     if (row.created_at >= weekEffectiveStart) {
-      weekCredits += c;
+      weekMicro += micro;
       weekTurns += 1;
     }
     if (row.created_at >= todayStart) {
-      todayCredits += c;
+      todayMicro += micro;
       todayTurns += 1;
     }
   }
@@ -449,9 +739,17 @@ export function assistantCreditPreview(db, assistantId, { now = Date.now(), over
     weekRangeLabel,
     weekEffectiveSinceLabel,
     weekResetLabel,
-    todayCredits,
-    weekCredits,
-    monthCredits,
+    tomorrowResetLabel,
+    todayMicroUsd: todayMicro,
+    weekMicroUsd: weekMicro,
+    monthMicroUsd: monthMicro,
+    todayUsd: microToUsd(todayMicro, 4),
+    weekUsd: microToUsd(weekMicro, 4),
+    monthUsd: microToUsd(monthMicro, 4),
+    // Legacy compatibility fields
+    todayCredits: Math.round(todayMicro / 1000),
+    weekCredits: Math.round(weekMicro / 1000),
+    monthCredits: Math.round(monthMicro / 1000),
     todayTurns,
     weekTurns,
     monthTurns,
@@ -459,7 +757,7 @@ export function assistantCreditPreview(db, assistantId, { now = Date.now(), over
 }
 
 export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), overrides, since, harness, quotaSince } = {}) {
-  const { todayKey, monthKey, todayStart, monthStart, weekStart, weekRangeLabel, weekResetLabel } = shanghaiBoundaries(now);
+  const { todayKey, monthKey, todayStart, monthStart, weekStart, weekRangeLabel, weekResetLabel, tomorrowResetLabel } = shanghaiBoundaries(now);
   const scope = resolveCreditsScope({ since, harness });
   const weeklySince = resolveWeeklyQuotaSince(quotaSince);
   const weekEffectiveStart = weeklySince && weeklySince.sinceIso > weekStart ? weeklySince.sinceIso : weekStart;
@@ -480,14 +778,13 @@ export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), o
 
   for (const row of rows) {
     if (!matchesScope(row, scope)) continue;
-    const costUsd = calculateCostUsd(row, { overrides });
-    const credits = costUsd > 0 ? Math.max(1, Math.round(costUsd * CREDITS_PER_USD)) : 0;
-    addToBucket(total, row, credits, costUsd);
+    const microUsd = calculateCostMicroUsd(row, { overrides });
+    addToBucket(total, row, microUsd);
     if (row.created_at >= weekEffectiveStart) {
-      addToBucket(week, row, credits, costUsd);
+      addToBucket(week, row, microUsd);
     }
     if (row.created_at >= monthStart) {
-      addToBucket(month, row, credits, costUsd);
+      addToBucket(month, row, microUsd);
       const modelId = String(row.model || 'unknown');
       let entry = monthModelMap.get(modelId);
       if (!entry) {
@@ -496,28 +793,32 @@ export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), o
           model: modelId,
           tier: p.tier,
           tierLabel: p.tierLabel,
+          requiredTier: p.requiredTier,
+          requiredTierLabel: p.requiredTierLabel,
           multiplier: p.multiplier,
           rateLabel: p.rateLabel,
           priceLabel: p.priceLabel,
           turns: 0,
-          credits: 0,
+          microUsd: 0,
           costUsd: 0,
+          credits: 0,
           totalTokens: 0,
         };
         monthModelMap.set(modelId, entry);
       }
       entry.turns += 1;
-      entry.credits += credits;
-      entry.costUsd = Math.round((entry.costUsd + costUsd) * 10000) / 10000;
+      entry.microUsd += microUsd;
+      entry.costUsd = microToUsd(entry.microUsd, 4);
+      entry.credits = Math.round(entry.microUsd / 1000);
       entry.totalTokens += Number(row.total_tokens) || 0;
     }
     if (row.created_at >= todayStart) {
-      addToBucket(today, row, credits, costUsd);
+      addToBucket(today, row, microUsd);
     }
   }
 
   const monthByModel = [...monthModelMap.values()]
-    .sort((a, b) => b.credits - a.credits || b.turns - a.turns);
+    .sort((a, b) => b.microUsd - a.microUsd || b.turns - a.turns);
 
   return {
     billingMode: BILLING_MODE,
@@ -527,6 +828,7 @@ export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), o
     weekRangeLabel,
     weekEffectiveSinceLabel,
     weekResetLabel,
+    tomorrowResetLabel,
     today,
     week,
     month,
@@ -534,7 +836,7 @@ export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), o
     monthByModel,
     tiers: TIER_SUMMARY,
     formula: {
-      creditsPerUsd: CREDITS_PER_USD,
+      unit: 'USD',
       pricingSource: 'OpenRouter',
     },
   };
@@ -550,108 +852,130 @@ export function summarizePlatformCredits(db, { todayStart, day7Start, day30Start
       'SELECT assistant_id, harness, model, input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, total_tokens, created_at FROM token_usage'
     ).all();
 
-  let totalCredits = 0, todayCredits = 0, last7dCredits = 0, last30dCredits = 0;
-  let totalCostUsd = 0, todayCostUsd = 0, last7dCostUsd = 0, last30dCostUsd = 0;
+  let totalMicro = 0, todayMicro = 0, last7dMicro = 0, last30dMicro = 0;
   const byAssistant = new Map();
   const byModel = new Map();
 
   for (const row of rows) {
     if (!matchesScope(row, scope)) continue;
-    const costUsd = calculateCostUsd(row, { overrides });
-    const c = costUsd > 0 ? Math.max(1, Math.round(costUsd * CREDITS_PER_USD)) : 0;
-    totalCredits += c;
-    totalCostUsd += costUsd;
+    const micro = calculateCostMicroUsd(row, { overrides });
+    totalMicro += micro;
     const isToday = todayStart && row.created_at >= todayStart;
     const is7d = day7Start && row.created_at >= day7Start;
     const is30d = day30Start && row.created_at >= day30Start;
-    if (isToday) { todayCredits += c; todayCostUsd += costUsd; }
-    if (is7d) { last7dCredits += c; last7dCostUsd += costUsd; }
-    if (is30d) { last30dCredits += c; last30dCostUsd += costUsd; }
+    if (isToday) todayMicro += micro;
+    if (is7d) last7dMicro += micro;
+    if (is30d) last30dMicro += micro;
 
     let a = byAssistant.get(row.assistant_id);
     if (!a) {
-      a = { totalCredits: 0, todayCredits: 0, last7dCredits: 0, totalCostUsd: 0, todayCostUsd: 0, last7dCostUsd: 0 };
+      a = {
+        totalMicroUsd: 0, todayMicroUsd: 0, last7dMicroUsd: 0,
+        totalCredits: 0, todayCredits: 0, last7dCredits: 0,
+        totalCostUsd: 0, todayCostUsd: 0, last7dCostUsd: 0,
+      };
       byAssistant.set(row.assistant_id, a);
     }
-    a.totalCredits += c;
-    a.totalCostUsd += costUsd;
-    if (isToday) { a.todayCredits += c; a.todayCostUsd += costUsd; }
-    if (is7d) { a.last7dCredits += c; a.last7dCostUsd += costUsd; }
+    a.totalMicroUsd += micro;
+    a.totalCostUsd = microToUsd(a.totalMicroUsd, 4);
+    a.totalCredits = Math.round(a.totalMicroUsd / 1000);
+    if (isToday) {
+      a.todayMicroUsd += micro;
+      a.todayCostUsd = microToUsd(a.todayMicroUsd, 4);
+      a.todayCredits = Math.round(a.todayMicroUsd / 1000);
+    }
+    if (is7d) {
+      a.last7dMicroUsd += micro;
+      a.last7dCostUsd = microToUsd(a.last7dMicroUsd, 4);
+      a.last7dCredits = Math.round(a.last7dMicroUsd / 1000);
+    }
 
     const modelKey = String(row.model || 'unknown');
     let m = byModel.get(modelKey);
     if (!m) {
-      m = { totalCredits: 0, todayCredits: 0, last7dCredits: 0, totalCostUsd: 0 };
+      m = {
+        totalMicroUsd: 0, todayMicroUsd: 0, last7dMicroUsd: 0,
+        totalCredits: 0, todayCredits: 0, last7dCredits: 0,
+        totalCostUsd: 0, todayCostUsd: 0, last7dCostUsd: 0,
+      };
       byModel.set(modelKey, m);
     }
-    m.totalCredits += c;
-    m.totalCostUsd += costUsd;
-    if (isToday) m.todayCredits += c;
-    if (is7d) m.last7dCredits += c;
+    m.totalMicroUsd += micro;
+    m.totalCostUsd = microToUsd(m.totalMicroUsd, 4);
+    m.totalCredits = Math.round(m.totalMicroUsd / 1000);
+    if (isToday) {
+      m.todayMicroUsd += micro;
+      m.todayCostUsd = microToUsd(m.todayMicroUsd, 4);
+      m.todayCredits = Math.round(m.todayMicroUsd / 1000);
+    }
+    if (is7d) {
+      m.last7dMicroUsd += micro;
+      m.last7dCostUsd = microToUsd(m.last7dMicroUsd, 4);
+      m.last7dCredits = Math.round(m.last7dMicroUsd / 1000);
+    }
   }
-
-  const roundUsd = v => Math.round(v * 100) / 100;
 
   return {
     scope: { since: scope.sinceLabel, harness: scope.harnessLabel },
-    totalCredits,
-    todayCredits,
-    last7dCredits,
-    last30dCredits,
-    totalCostUsd: roundUsd(totalCostUsd),
-    todayCostUsd: roundUsd(todayCostUsd),
-    last7dCostUsd: roundUsd(last7dCostUsd),
-    last30dCostUsd: roundUsd(last30dCostUsd),
+    totalCredits: Math.round(totalMicro / 1000),
+    todayCredits: Math.round(todayMicro / 1000),
+    last7dCredits: Math.round(last7dMicro / 1000),
+    last30dCredits: Math.round(last30dMicro / 1000),
+    totalCostUsd: microToUsd(totalMicro, 2),
+    todayCostUsd: microToUsd(todayMicro, 2),
+    last7dCostUsd: microToUsd(last7dMicro, 2),
+    last30dCostUsd: microToUsd(last30dMicro, 2),
     byAssistant,
     byModel,
   };
-}
-
-export function formatCredits(count) {
-  return `${Math.max(0, Math.round(Number(count) || 0)).toLocaleString('zh-CN')} 点`;
 }
 
 function mdCell(value) {
   return String(value ?? '').replace(/[\r\n]+/g, ' ').replace(/\|/g, '\\|').trim();
 }
 
-export function formatUsageCommandText(summary, { currentModel, isGuest = false, guestTurns = null, membershipLine = '', weeklyQuota = null } = {}) {
+export function formatUsageCommandText(summary, { currentModel, isGuest = false, guestTurns = null, membershipLine = '', weeklyQuota = null, quota = null } = {}) {
+  const q = quota || weeklyQuota;
   const curPricing = modelPricing(currentModel);
   const lines = [
-    '点数用量统计',
-    `当前模型：${currentModel || '默认'} [${curPricing.tierLabel}·${curPricing.rateLabel} · ${curPricing.priceLabel}]`,
+    'API 额度与用量统计（美元 · OpenRouter 口径）',
+    `当前模型：${currentModel || '默认'} [${curPricing.tierLabel} · ${curPricing.priceLabel}/1M]`,
   ];
-  if (weeklyQuota?.enabled) {
-    const sincePart = weeklyQuota.effectiveSinceLabel ? `${weeklyQuota.effectiveSinceLabel} 起计，` : '';
-    const memberPart = weeklyQuota.member ? '月卡专享，' : '';
-    if (weeklyQuota.exempt) {
-      lines.push(`每周额度：本周已用 ${formatCredits(weeklyQuota.used)}（管理员 / 白名单不限额，${sincePart}重置时间：${weeklyQuota.weekResetLabel} 北京时间）`);
-    } else if (weeklyQuota.exceeded) {
-      lines.push(`每周额度：已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}（${memberPart}已达上限，${sincePart}将于 ${weeklyQuota.weekResetLabel} 北京时间自动重置）`);
+  if (q?.enabled) {
+    const periodTitle = q.period === 'daily' ? '每日免费额度' : `${q.tierLabel}每周额度`;
+    if (q.exempt) {
+      lines.push(`${periodTitle}：${q.periodLabel}已用 ${formatUsd(q.usedUsd, { smallPrecision: true })}（管理员 / 白名单不限额）`);
+    } else if (q.exceeded) {
+      lines.push(`${periodTitle}：${q.periodLabel}已用 ${formatUsd(q.usedUsd, { smallPrecision: true })} / ${formatUsd(q.limitUsd)}（已达上限，将于 ${q.resetLabel} 北京时间自动重置）`);
+    } else if (q.usingTopup) {
+      lines.push(`${periodTitle}：${q.periodLabel}已用完（${formatUsd(q.limitUsd)}），正在使用永久加油包（剩余 ${formatUsd(q.topupUsd)}）`);
     } else {
-      lines.push(`每周额度：已用 ${formatCredits(weeklyQuota.used)} / ${formatCredits(weeklyQuota.limit)}（${memberPart}剩余 ${formatCredits(weeklyQuota.remaining)} · ${weeklyQuota.percent}%，${sincePart}${weeklyQuota.weekResetLabel} 北京时间重置）`);
+      lines.push(`${periodTitle}：${q.periodLabel}已用 ${formatUsd(q.usedUsd, { smallPrecision: true })} / ${formatUsd(q.limitUsd)}（剩余 ${formatUsd(q.periodRemainingUsd, { smallPrecision: true })} · ${q.percent}%，${q.resetLabel} 重置）`);
+    }
+    if (!q.exempt && q.topupUsd > 0 && !q.usingTopup) {
+      lines.push(`永久加油包余额：${formatUsd(q.topupUsd)}（永不过期，周期额度用尽后自动抵扣）`);
     }
   }
   lines.push(
-    '| 周期 | 已用点数 | 对话轮数 |',
+    '| 周期 | 已用金额（USD） | 对话轮数 |',
     '| --- | --- | --- |',
-    `| 今日（${mdCell(summary.todayKey)}） | ${mdCell(formatCredits(summary.today.credits))} | ${summary.today.turns} 轮 |`,
-    ...(summary.week ? [`| 本周（${mdCell(summary.weekEffectiveSinceLabel ? `${summary.weekEffectiveSinceLabel} 起` : summary.weekRangeLabel)}） | ${mdCell(formatCredits(summary.week.credits))} | ${summary.week.turns} 轮 |`] : []),
-    `| 本月（${mdCell(summary.monthKey)}） | ${mdCell(formatCredits(summary.month.credits))} | ${summary.month.turns} 轮 |`,
-    `| 累计 | ${mdCell(formatCredits(summary.total.credits))} | ${summary.total.turns} 轮 |`,
+    `| 今日（${mdCell(summary.todayKey)}） | ${mdCell(formatUsd(summary.today.costUsd, { smallPrecision: true }))} | ${summary.today.turns} 轮 |`,
+    ...(summary.week ? [`| 本周（${mdCell(summary.weekEffectiveSinceLabel ? `${summary.weekEffectiveSinceLabel} 起` : summary.weekRangeLabel)}） | ${mdCell(formatUsd(summary.week.costUsd, { smallPrecision: true }))} | ${summary.week.turns} 轮 |`] : []),
+    `| 本月（${mdCell(summary.monthKey)}） | ${mdCell(formatUsd(summary.month.costUsd, { smallPrecision: true }))} | ${summary.month.turns} 轮 |`,
+    `| 累计 | ${mdCell(formatUsd(summary.total.costUsd, { smallPrecision: true }))} | ${summary.total.turns} 轮 |`,
   );
   if (isGuest && guestTurns) {
-    lines.push(`游客体验额度：已用 ${guestTurns.used}/${guestTurns.limit} 轮（剩余 ${guestTurns.remaining} 轮），绑定正式账号后解锁全模型切换。`);
+    lines.push(`游客体验额度：已用 ${guestTurns.used}/${guestTurns.limit} 轮（剩余 ${guestTurns.remaining} 轮），绑定正式账号可永久保留资料。`);
   }
   if (summary.monthByModel.length) {
     lines.push('本月模型明细');
-    lines.push('| 模型 | 档位/倍率 | 已用点数 | 轮数 |');
+    lines.push('| 模型 | 单价（/1M） | 已用金额 | 轮数 |');
     lines.push('| --- | --- | --- | --- |');
     for (const item of summary.monthByModel.slice(0, 6)) {
-      lines.push(`| ${mdCell(item.model)} | ${mdCell(`${item.tierLabel}·${item.rateLabel}`)} | ${mdCell(formatCredits(item.credits))} | ${item.turns} 轮 |`);
+      lines.push(`| ${mdCell(item.model)} | ${mdCell(item.priceLabel)} | ${mdCell(formatUsd(item.costUsd, { smallPrecision: true }))} | ${item.turns} 轮 |`);
     }
   }
   if (membershipLine) lines.push(membershipLine);
-  lines.push('发送 /modellist 查看全部模型倍率。');
+  lines.push('发送 /modellist 查看模型与单价，/pay 查看月卡与加油包。');
   return lines.join('\n');
 }

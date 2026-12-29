@@ -78,18 +78,19 @@ test('/modellist 与 /model 切换、跨重启持久化、用户隔离、不打�
     const bob = await register(f, 'bob');
     const bid = await create(bob, 'Bob助手');
     setUserModelSwitchAccess(f.app.store, f.app.store.assistant(aid).user_id, true);
+    f.app.store.set(`billing:exempt:${f.app.store.assistant(aid).user_id}`, true);
 
     // /modellist & /models alias work before WeChat pairing
     const listRes = await post(alice, aid, '/modellist');
     assert.equal(listRes.status, 202);
-    assert.match(listRes.data.reply.text, /可选模型（共 5 个）/);
-    assert.match(listRes.data.reply.text, /\| 编号 \| 模型 \| 档位\/倍率 \| 单价（\/1M） \| 状态 \|\n\| --- \| --- \| --- \| --- \| --- \|/);
-    assert.match(listRes.data.reply.text, /\| 1 \| gemini-4-neon-high — Gemini 4 Neon \(High\) \| 标准·20x \| \$2\/\$10 \| 当前·默认 \|/);
-    assert.match(listRes.data.reply.text, /\| 3 \| claude-opus-5-5-high — Claude Opus 5\.5 \(High\) \| 旗舰·50x \| \$5\/\$25 \| - \|/);
+    assert.match(listRes.data.reply.text, /可选模型（共 5 个/);
+    assert.match(listRes.data.reply.text, /\| 编号 \| 模型 \| 单价（输入\/输出 \/1M） \| 状态 \|\n\| --- \| --- \| --- \| --- \|/);
+    assert.match(listRes.data.reply.text, /\| 1 \| gemini-4-neon-high — Gemini 4 Neon \(High\) \| \$3\/\$15 \| 当前·默认 \|/);
+    assert.match(listRes.data.reply.text, /\| 3 \| claude-opus-5-5-high — Claude Opus 5\.5 \(High\) \| \$4\/\$20 \| 可用 \|/);
 
     const aliasRes = await post(alice, aid, '/models refresh');
     assert.equal(aliasRes.status, 202);
-    assert.match(aliasRes.data.reply.text, /可选模型（共 5 个）/);
+    assert.match(aliasRes.data.reply.text, /可选模型（共 5 个/);
     assert.equal(fetchCount, 2);
 
     // /model with no args shows current default
@@ -133,7 +134,7 @@ test('/modellist 与 /model 切换、跨重启持久化、用户隔离、不打�
     await f.restart();
     attachList();
     assert.equal(f.app.engine.runtimes.get(aid).harness.model, 'claude-sonnet-5-5-high');
-    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /\| 4 \| claude-sonnet-5-5-high — Claude Sonnet 5\.5 \(High\) \| 标准·30x \| \$3\/\$15 \| 当前 \|/);
+    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /\| 4 \| claude-sonnet-5-5-high — Claude Sonnet 5\.5 \(High\) \| \$2\/\$10 \| 当前 \|/);
 
     // Unknown model & invalid args return helpful error without changing model
     const badRes = await post(alice, aid, '/model does-not-exist');
@@ -162,6 +163,7 @@ test('/model 事务失败回滚且重放幂等，带附件不执行', async () =
     const c = await register(f);
     const id = await create(c);
     setUserModelSwitchAccess(f.app.store, f.app.store.assistant(id).user_id, true);
+    f.app.store.set(`billing:exempt:${f.app.store.assistant(id).user_id}`, true);
     const r = f.app.engine.runtimes.get(id);
     await r.channel.pair();
 
@@ -293,6 +295,7 @@ test('/model 与 /modellist 默认向正式注册用户开放、引导游客绑�
     const alice = await register(f, 'alice');
     const aid = await create(alice, '普通用户助手');
     const aliceUid = f.app.store.assistant(aid).user_id;
+    f.app.store.set(`billing:exempt:${aliceUid}`, true);
 
     const guest = f.client();
     assert.equal((await guest.request('/api/guest', {})).status, 200);
@@ -307,18 +310,18 @@ test('/model 与 /modellist 默认向正式注册用户开放、引导游客绑�
     // 1. Default policy (registered): registered user & admin can switch models; guest gets bind nudge
     assert.equal((await alice.request(`/api/assistants/${aid}`)).data.assistant.canSwitchModel, true);
     assert.match((await post(alice, aid, '/help')).data.reply.text, /\/modellist/);
-    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /可选模型（共 5 个）/);
+    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /可选模型（共 5 个/);
     const aliceModelsApi = await alice.request(`/api/assistants/${aid}/models`);
     assert.equal(aliceModelsApi.status, 200);
-    assert.equal(aliceModelsApi.data.models[2].rateLabel, '50x');
-    assert.match((await post(alice, aid, '/model claude-opus-5-5-high')).data.reply.text, /已切换模型为.*\[旗舰·50x\]/);
+    assert.equal(aliceModelsApi.data.models[2].priceLabel, '$4/$20');
+    assert.match((await post(alice, aid, '/model claude-opus-5-5-high')).data.reply.text, /已切换模型为.*\[旗舰 · \$4\/\$20\/1M\]/);
 
     // Guest under default policy: cannot switch via API/model, but CAN view /modellist
     assert.equal((await guest.request(`/api/assistants/${gid}`)).data.assistant.canSwitchModel, false);
     assert.equal((await guest.request(`/api/assistants/${gid}/models`)).status, 403);
     assert.equal((await guest.request(`/api/assistants/${gid}/model`, { model: 'claude-opus-5-5-high' })).status, 403);
     const guestList = await post(guest, gid, '/modellist');
-    assert.match(guestList.data.reply.text, /可选模型（共 5 个）/);
+    assert.match(guestList.data.reply.text, /可选模型（共 5 个/);
     assert.match(guestList.data.reply.text, /绑定正式账号/);
     assert.match((await post(guest, gid, '/model')).data.reply.text, /绑定正式账号/);
 
@@ -333,7 +336,7 @@ test('/model 与 /modellist 默认向正式注册用户开放、引导游客绑�
     assert.equal(afterRevokeInReg.canSwitchModel, false);
     assert.equal(afterRevokeInReg.model, 'gpt-6-luna');
     assert.equal((await alice.request(`/api/assistants/${aid}/models`)).status, 403);
-    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /可选模型（共 5 个）/);
+    assert.match((await post(alice, aid, '/modellist')).data.reply.text, /可选模型（共 5 个/);
     assert.match((await post(alice, aid, '/model')).data.reply.text, /未知命令/);
 
     // Resetting override restores policy default for alice
@@ -363,7 +366,7 @@ test('/model 与 /modellist 默认向正式注册用户开放、引导游客绑�
       for (const cmd of ['/modellist', '/models']) {
         const res = await post(client, id, cmd);
         assert.equal(res.status, 202);
-        assert.match(res.data.reply.text, /可选模型（共 5 个）/);
+        assert.match(res.data.reply.text, /可选模型（共 5 个/);
       }
       for (const cmd of ['/model', '/model claude-opus-5-5-high']) {
         const res = await post(client, id, cmd);
@@ -380,7 +383,7 @@ test('/model 与 /modellist 默认向正式注册用户开放、引导游客绑�
     assert.equal(adminSnap.canSwitchModel, true);
     assert.match((await post(admin, adminAid, '/help')).data.reply.text, /\/modellist/);
     assert.match((await post(admin, adminAid, '/settings')).data.reply.text, /\/modellist/);
-    assert.match((await post(admin, adminAid, '/modellist')).data.reply.text, /可选模型（共 5 个）/);
+    assert.match((await post(admin, adminAid, '/modellist')).data.reply.text, /可选模型（共 5 个/);
     assert.match((await post(admin, adminAid, '/model claude-opus-5-5-high')).data.reply.text, /已切换模型为/);
     assert.equal((await admin.request(`/api/assistants/${adminAid}/models`)).status, 200);
 
@@ -434,6 +437,7 @@ test('PLATFORM_MODELS 白名单生效：禁止切到已下线旗舰模型，存�
   try {
     const alice = await register(f, 'alice');
     const aid = await create(alice);
+    f.app.store.set(`billing:exempt:${f.app.store.assistant(aid).user_id}`, true);
     // Simulate a legacy user who had previously saved gpt-6.3-astra
     f.app.store.set(`assistant-model:${aid}`, 'gpt-6.3-astra');
     f.app.store.set(`assistant-model-harness:${aid}`, 'codex');

@@ -504,6 +504,46 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
   const recentFeedbacks = engine.store.listFeedbacks({ limit: 20 });
   const feedbacksTotal = engine.store.feedbackCount();
 
+  // 9c. Commercialization, Liability, Referrals & Actionable Ops Cohorts
+  const liability = engine.payments?.liabilitySummary ? engine.payments.liabilitySummary(now) : {
+    activeMembers: 0, activeProMembers: 0, activeMaxMembers: 0, topupHolders: 0, unspentTopupUsd: 0, totalTopupUsd: 0, totalTopupSpentUsd: 0,
+  };
+  const redeemSummary = engine.payments?.adminListRedeemCodes ? engine.payments.adminListRedeemCodes({ limit: 1 }).stats : { active: 0, used: 0, byPlan: [] };
+  const referralSummary = engine.referrals?.adminSummary ? engine.referrals.adminSummary() : { totalInvited: 0, rewardedCount: 0, pendingCount: 0, totalRewardUsd: 0, totalTrialDays: 0 };
+  const cohorts = {
+    highIntentFree: [],
+    expiringSoon: [],
+    inactive7d: [],
+  };
+  for (const u of adminUsers) {
+    if (u.role === 'admin') continue;
+    const q = u.quota || u.weeklyQuota;
+    const w = u.wallet;
+    if (!w?.active && (q?.percent >= 70 || (msg7dByAssistant[u.assistantId] || 0) >= 10)) {
+      cohorts.highIntentFree.push({ id: u.id, username: u.username, usedUsd: q?.usedUsd || 0, limitUsd: q?.limitUsd || 1, percent: q?.percent || 0, messages7d: msg7dByAssistant[u.assistantId] || 0 });
+    }
+    if (w?.expiringSoon) {
+      cohorts.expiringSoon.push({ id: u.id, username: u.username, tierLabel: w.tierLabel, remainingDays: w.remainingDays, planExpiresLabel: w.planExpiresLabel, email: Boolean(u.email) });
+    }
+    if (u.role === 'user' && u.email && u.lastUsedAt && (now - Date.parse(u.lastUsedAt)) >= 7 * 86400000) {
+      cohorts.inactive7d.push({ id: u.id, username: u.username, lastUsedAt: u.lastUsedAt, tierLabel: w?.tierLabel || '免费版' });
+    }
+  }
+  const commercial = {
+    quotaPolicy: engine.payments?.quotaPolicy ? engine.payments.quotaPolicy() : null,
+    liability,
+    redeemStats: redeemSummary,
+    referrals: referralSummary,
+    cohorts: {
+      highIntentFreeCount: cohorts.highIntentFree.length,
+      expiringSoonCount: cohorts.expiringSoon.length,
+      inactive7dCount: cohorts.inactive7d.length,
+      highIntentFree: cohorts.highIntentFree.slice(0, 10),
+      expiringSoon: cohorts.expiringSoon.slice(0, 10),
+      inactive7d: cohorts.inactive7d.slice(0, 10),
+    },
+  };
+
   // 10. System & Node process metrics
   const mem = readMemInfo();
   const procMem = process.memoryUsage();
@@ -607,5 +647,6 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     recentFailures,
     feedbacksTotal,
     recentFeedbacks,
+    commercial,
   };
 }
