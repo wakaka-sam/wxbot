@@ -35,7 +35,7 @@ export const DEFAULT_RECHARGE_PLANS = Object.freeze([
     topupMicroUsd: 0,
     credits: 30,
     badge: '推荐',
-    note: '¥29 / 月 · 每周 $20.00 额度（周一 00:00 重置）· 解锁 Luna / Terra / Sol',
+    note: '¥29 / 月 · 每周 $20.00 额度（首次使用起 7 天重置）· 解锁 Luna / Terra / Sol',
   },
   {
     id: 'max_month',
@@ -50,7 +50,7 @@ export const DEFAULT_RECHARGE_PLANS = Object.freeze([
     topupMicroUsd: 0,
     credits: 30,
     badge: '旗舰',
-    note: '¥60 / 月 · 每周 $50.00 额度（周一 00:00 重置）· 全模型含旗舰 Astra',
+    note: '¥60 / 月 · 每周 $50.00 额度（首次使用起 7 天重置）· 全模型含旗舰 Astra',
   },
   {
     id: 'pack_15',
@@ -348,14 +348,14 @@ export class Payments {
         return {
           ...p,
           weeklyUsd: pol.proWeeklyUsd,
-          note: `¥${p.priceYuan.replace(/\.00$/, '')} / ${p.durationDays} 天 · 每周 ${formatUsd(pol.proWeeklyUsd)} 额度（周一 00:00 重置）· 解锁 Luna / Terra / Sol`,
+          note: `¥${p.priceYuan.replace(/\.00$/, '')} / ${p.durationDays} 天 · 每周 ${formatUsd(pol.proWeeklyUsd)} 额度（首次使用起 7 天重置）· 解锁 Luna / Terra / Sol`,
         };
       }
       if (p.kind === 'membership' && p.tier === 'max') {
         return {
           ...p,
           weeklyUsd: pol.maxWeeklyUsd,
-          note: `¥${p.priceYuan.replace(/\.00$/, '')} / ${p.durationDays} 天 · 每周 ${formatUsd(pol.maxWeeklyUsd)} 额度（周一 00:00 重置）· 全模型含旗舰 Astra`,
+          note: `¥${p.priceYuan.replace(/\.00$/, '')} / ${p.durationDays} 天 · 每周 ${formatUsd(pol.maxWeeklyUsd)} 额度（首次使用起 7 天重置）· 全模型含旗舰 Astra`,
         };
       }
       return p;

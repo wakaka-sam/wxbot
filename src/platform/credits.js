@@ -127,8 +127,8 @@ export const TIER_SUMMARY = Object.freeze([
 
 export const SUGGESTED_PLANS = Object.freeze([
   { id: 'free', name: '免费版 Free', monthlyPriceCny: 0, period: 'daily', dailyUsd: DEFAULT_FREE_DAILY_USD, note: '每日 $1.00 额度（00:00 重置），可使用 GPT-6 Luna' },
-  { id: 'pro_month', name: '标准月卡 Pro（30 天）', monthlyPriceCny: 29, period: 'weekly', weeklyUsd: DEFAULT_PRO_WEEKLY_USD, note: '¥29 / 月 · 每周 $20.00 额度（周一 00:00 重置）· 解锁 Luna / Terra / Sol' },
-  { id: 'max_month', name: '旗舰月卡 Max（30 天）', monthlyPriceCny: 60, period: 'weekly', weeklyUsd: DEFAULT_MAX_WEEKLY_USD, note: '¥60 / 月 · 每周 $50.00 额度（周一 00:00 重置）· 全模型含旗舰 Astra' },
+  { id: 'pro_month', name: '标准月卡 Pro（30 天）', monthlyPriceCny: 29, period: 'weekly', weeklyUsd: DEFAULT_PRO_WEEKLY_USD, note: '¥29 / 月 · 每周 $20.00 额度（首次使用起 7 天重置）· 解锁 Luna / Terra / Sol' },
+  { id: 'max_month', name: '旗舰月卡 Max（30 天）', monthlyPriceCny: 60, period: 'weekly', weeklyUsd: DEFAULT_MAX_WEEKLY_USD, note: '¥60 / 月 · 每周 $50.00 额度（首次使用起 7 天重置）· 全模型含旗舰 Astra' },
   { id: 'pack_15', name: '永久加油包（$15）', monthlyPriceCny: 15, period: 'permanent', topupUsd: 15, note: '¥15 / 份 · +$15.00 永不过期 · 周期额度用完后自动抵扣' },
 ]);
 
@@ -967,7 +967,8 @@ export function formatUsageCommandText(summary, { currentModel, isGuest = false,
     } else if (q.usingTopup) {
       lines.push(`${periodTitle}：${q.periodLabel}已用完（${formatUsd(q.limitUsd)}），正在使用永久加油包（剩余 ${formatUsd(q.topupUsd)}）`);
     } else {
-      lines.push(`${periodTitle}：${q.periodLabel}已用 ${formatUsd(q.usedUsd, { smallPrecision: true })} / ${formatUsd(q.limitUsd)}（剩余 ${formatUsd(q.periodRemainingUsd, { smallPrecision: true })} · ${q.percent}%，${q.resetLabel} 重置）`);
+      const resetText = q.resetAt ? `${q.resetLabel} 重置` : '首次使用起 7 天重置';
+      lines.push(`${periodTitle}：${q.periodLabel}已用 ${formatUsd(q.usedUsd, { smallPrecision: true })} / ${formatUsd(q.limitUsd)}（剩余 ${formatUsd(q.periodRemainingUsd, { smallPrecision: true })} · ${q.percent}%，${resetText}）`);
     }
     if (!q.exempt && q.topupUsd > 0 && !q.usingTopup) {
       lines.push(`永久加油包余额：${formatUsd(q.topupUsd)}（永不过期，周期额度用尽后自动抵扣）`);

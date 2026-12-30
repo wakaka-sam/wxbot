@@ -5,6 +5,18 @@ import { microToUsd, usdToMicro } from './credits.js';
 
 const nowIso = (ms = Date.now()) => new Date(ms).toISOString();
 const LIVE_CACHE_TTL_MS = 5000;
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+function formatShanghaiDateTime(ms) {
+  const shifted = new Date(ms + SHANGHAI_OFFSET_MS);
+  const iso = shifted.toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, 16)}`;
+}
+
+function formatShanghaiMonthDay(ms) {
+  return new Date(ms + SHANGHAI_OFFSET_MS).toISOString().slice(5, 10);
+}
 
 function sqlStr(value) {
   if (value === null || value === undefined) return 'NULL';
@@ -72,8 +84,8 @@ function parseGroupConfig(env = process.env) {
     proGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_PRO_GROUP_ID) || 17),
     maxGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_MAX_GROUP_ID) || 18),
     balanceGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_BALANCE_GROUP_ID) || 8),
-    extProWeeklyCapUsd: Math.max(0, Number(env.PLATFORM_SUB2API_EXT_PRO_WEEKLY_USD ?? 5)),
-    extMaxWeeklyCapUsd: Math.max(0, Number(env.PLATFORM_SUB2API_EXT_MAX_WEEKLY_USD ?? 12)),
+    extProWeeklyCapUsd: Math.max(0, Number(env.PLATFORM_SUB2API_EXT_PRO_WEEKLY_USD ?? 0)),
+    extMaxWeeklyCapUsd: Math.max(0, Number(env.PLATFORM_SUB2API_EXT_MAX_WEEKLY_USD ?? 0)),
     publicBaseUrl: String(env.PLATFORM_SUB2API_PUBLIC_URL || 'https://sub2api.wakaka007.cn').replace(/\/+$/, ''),
     dbName: String(env.PLATFORM_SUB2API_DB || 'sub2api').trim() || 'sub2api',
   };
@@ -633,6 +645,7 @@ export class Sub2ApiBridge {
               'expires_at', s.expires_at,
               'daily_usage_usd', CASE WHEN s.daily_window_start IS NOT NULL AND s.daily_window_start < (date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai') THEN 0 ELSE s.daily_usage_usd END,
               'weekly_usage_usd', CASE WHEN s.weekly_window_start IS NOT NULL AND s.weekly_window_start + interval '7 days' <= now() THEN 0 ELSE s.weekly_usage_usd END,
+              'weekly_window_start', s.weekly_window_start,
               'daily_limit_usd', g.daily_limit_usd,
               'weekly_limit_usd', g.weekly_limit_usd
             )
@@ -666,6 +679,13 @@ export class Sub2ApiBridge {
     const isDaily = link.active_tier === 'free';
     const subUsedUsd = Math.max(0, Number(isDaily ? sub?.daily_usage_usd : sub?.weekly_usage_usd) || 0);
     const subLimitUsd = Math.max(0, Number(isDaily ? sub?.daily_limit_usd : sub?.weekly_limit_usd) || 0);
+    const parsedWeeklyStart = !isDaily && sub?.weekly_window_start ? Date.parse(sub.weekly_window_start) : NaN;
+    const weeklyWindowActive = Number.isFinite(parsedWeeklyStart) && (parsedWeeklyStart + SEVEN_DAYS_MS) > Date.now();
+    const weeklyResetAt = weeklyWindowActive ? parsedWeeklyStart + SEVEN_DAYS_MS : null;
+    const weeklyResetLabel = weeklyResetAt ? formatShanghaiDateTime(weeklyResetAt) : null;
+    const weeklyRangeLabel = weeklyWindowActive
+      ? `${formatShanghaiMonthDay(parsedWeeklyStart)} ~ ${formatShanghaiMonthDay(weeklyResetAt)}`
+      : null;
     const extKeyInfo = row?.ext_key || null;
     const extActive = Boolean(extKeyInfo?.status === 'active' && link.active_tier !== 'free');
 
@@ -689,13 +709,17 @@ export class Sub2ApiBridge {
         limitUsd: Math.round(subLimitUsd * 100) / 100,
         expiresAt: sub?.expires_at || null,
         status: sub?.status || 'active',
+        windowStart: weeklyWindowActive ? new Date(parsedWeeklyStart).toISOString() : null,
+        resetAt: weeklyResetAt,
+        resetLabel: weeklyResetLabel,
+        rangeLabel: weeklyRangeLabel,
       },
       balKey: link.bal_key,
       balKeyMasked: maskKey(link.bal_key),
       extSubKey: extActive ? link.ext_sub_key : null,
       extSubKeyMasked: extActive ? maskKey(link.ext_sub_key) : null,
       extSubKeyActive: extActive,
-      extSubKeyLimit7dUsd: Number(extKeyInfo?.rate_limit_7d) || this.extWeeklyCapForTier(link.active_tier),
+      extSubKeyLimit7dUsd: extKeyInfo?.rate_limit_7d != null ? Number(extKeyInfo.rate_limit_7d) : this.extWeeklyCapForTier(link.active_tier),
       extSubKeyUsed7dUsd: Math.round((Number(extKeyInfo?.usage_7d) || 0) * 10000) / 10000,
       extCaps: { proWeeklyUsd: cfg.extProWeeklyCapUsd, maxWeeklyUsd: cfg.extMaxWeeklyCapUsd },
     };

@@ -238,7 +238,7 @@ export function createBillingManager({ api, toast, onPaid }) {
     if (!s2.linked) {
       const p = document.createElement('p');
       p.className = 'muted';
-      p.textContent = '开通后，你的永久加油包余额与 Sub2API（咔咔词元）100% 互通；Pro/Max 月卡用户还可获赠外部 CLI/IDE 体验 Key（与 wxbot 共用周额度池）。';
+      p.textContent = '开通后，你的永久加油包余额与 Sub2API（咔咔词元）100% 互通；Pro/Max 月卡用户还可直接使用外部 CLI/IDE 直连 Key（与 wxbot 共用完整 7 天额度池）。';
       const acts = document.createElement('div');
       acts.className = 'billing-sub2api-actions';
       const provBtn = document.createElement('button');
@@ -300,17 +300,28 @@ export function createBillingManager({ api, toast, onPaid }) {
       subRow.className = 'billing-sub2api-key-row';
       const subInfo = document.createElement('div');
       if (s2.extSubKeyActive && s2.extSubKey) {
-        subInfo.innerHTML = `<strong>月卡外部直连 Key（周限 ${fmtUsd(s2.extSubKeyLimit7dUsd)} · 共用周池）</strong><small class="muted">${s2.extSubKeyMasked} · 本周外部已用 ${fmtUsd(s2.extSubKeyUsed7dUsd)}</small>`;
+        const capLabel = s2.extSubKeyLimit7dUsd > 0
+          ? `周限 ${fmtUsd(s2.extSubKeyLimit7dUsd)} · 共用 7 天周池`
+          : '与 wxbot 共用完整 7 天额度池';
+        const usedSub = s2.extSubKeyLimit7dUsd > 0
+          ? ` · 本周外部已用 ${fmtUsd(s2.extSubKeyUsed7dUsd)}`
+          : (s2.subscription?.limitUsd > 0 ? ` · 本周期共用已用 ${fmtUsd(s2.subscription.usedUsd)} / ${fmtUsd(s2.subscription.limitUsd)}` : '');
+        subInfo.innerHTML = `<strong>月卡外部直连 Key（${capLabel}）</strong><small class="muted">${s2.extSubKeyMasked}${usedSub}</small>`;
         const subCopy = document.createElement('button');
         subCopy.type = 'button';
         subCopy.className = 'secondary';
         subCopy.textContent = '复制 Key';
         subCopy.onclick = async () => {
-          if (await copyClipboard(s2.extSubKey)) toast('已复制月卡外部体验 Key（与 wxbot 共用每周总额度）');
+          if (await copyClipboard(s2.extSubKey)) toast('已复制月卡外部直连 Key（与 wxbot 共用 7 天总额度）');
         };
         subRow.append(subInfo, subCopy);
       } else {
-        subInfo.innerHTML = `<strong>月卡外部直连 Key</strong><small class="muted">升级 Pro（外部限 $${s2.extCaps?.proWeeklyUsd ?? 5}/周）或 Max（限 $${s2.extCaps?.maxWeeklyUsd ?? 12}/周）后自动解锁</small>`;
+        const proCap = Number(s2.extCaps?.proWeeklyUsd) || 0;
+        const maxCap = Number(s2.extCaps?.maxWeeklyUsd) || 0;
+        const unlockDesc = (proCap > 0 || maxCap > 0)
+          ? `升级 Pro（外部限 $${proCap}/7天）或 Max（限 $${maxCap}/7天）后自动解锁`
+          : '升级标准月卡 Pro（$20/7天）或旗舰月卡 Max（$50/7天）后自动解锁，与 wxbot 共用完整额度';
+        subInfo.innerHTML = `<strong>月卡外部直连 Key</strong><small class="muted">${unlockDesc}</small>`;
         subRow.append(subInfo);
       }
       children.push(subRow);

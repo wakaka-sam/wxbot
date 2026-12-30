@@ -93,6 +93,7 @@ function createFakeSub2ApiPg() {
       const balCharge = Math.min(Math.max(0, u.balance), overflow);
       sub.daily_usage_usd = Number((sub.daily_usage_usd + subCharge).toFixed(8));
       sub.weekly_usage_usd = Number((sub.weekly_usage_usd + subCharge).toFixed(8));
+      if (!sub.weekly_window_start) sub.weekly_window_start = new Date().toISOString();
       u.balance = Number(Math.max(0, u.balance - balCharge).toFixed(8));
       return JSON.stringify({
         sub_charge: subCharge,
@@ -125,6 +126,7 @@ function createFakeSub2ApiPg() {
           expires_at: sub.expires_at,
           daily_usage_usd: sub.daily_usage_usd,
           weekly_usage_usd: sub.weekly_usage_usd,
+          weekly_window_start: sub.weekly_window_start || null,
           daily_limit_usd: g.daily_limit_usd,
           weekly_limit_usd: g.weekly_limit_usd,
         } : null,
@@ -156,6 +158,7 @@ function createFakeSub2ApiPg() {
           expires_at: exp,
           daily_usage_usd: cur?.daily_usage_usd || 0,
           weekly_usage_usd: cur?.weekly_usage_usd || 0,
+          weekly_window_start: cur?.weekly_window_start || null,
         });
       }
 
@@ -247,13 +250,14 @@ test('Sub2ApiBridge 完整生命周期：自动建号、升级切组与外部周
     assert.equal(liveFree.extSubKey, null);
     assert.ok(liveFree.balKey.startsWith('sk-'));
 
-    // 2. Upgrade to Pro ($20/wk internal, $5/wk external cap)
+    // 2. Upgrade to Pro ($20/7d shared pool, external key uncapped by default)
     bridge.syncRedeemMembership(aliceUser, { tier: 'pro', planExpiresAt: Date.now() + 30 * 86400000 });
     const livePro = bridge.getLiveState(aliceUser, null, { forceRefresh: true });
     assert.equal(livePro.activeTier, 'pro');
     assert.equal(livePro.activeGroupId, 17);
     assert.equal(livePro.extSubKeyActive, true);
-    assert.equal(livePro.extSubKeyLimit7dUsd, 5);
+    assert.equal(livePro.extSubKeyLimit7dUsd, 0);
+    assert.equal(livePro.subscription.resetAt, null);
 
     // 3. Credit $15 permanent top-up (idempotent by refId)
     const c1 = bridge.syncCreditBalance(aliceUser, { addUsd: 15, refId: 'redeem:r1', note: 'pack_15' });
@@ -270,11 +274,16 @@ test('Sub2ApiBridge 完整生命周期：自动建号、升级切组与外部周
     assert.equal(kBal.mode, 'balance');
     assert.equal(kBal.key, liveAfterTopup.balKey);
 
-    // 5. Upgrade to Max ($50/wk internal, $12/wk external cap)
+    // 5. Upgrade to Max ($50/7d shared pool, external key uncapped by default; rolling 7d window starts on first use)
     bridge.syncRedeemMembership(aliceUser, { tier: 'max', planExpiresAt: Date.now() + 30 * 86400000 });
+    const maxSub = fakePg.subs.get(`${livePro.sub2apiUserId}:18`);
+    const rollingStart = new Date(Date.now() - 2 * 86400000).toISOString();
+    maxSub.weekly_window_start = rollingStart;
     const liveMax = bridge.getLiveState(aliceUser, null, { forceRefresh: true });
     assert.equal(liveMax.activeGroupId, 18);
-    assert.equal(liveMax.extSubKeyLimit7dUsd, 12);
+    assert.equal(liveMax.extSubKeyLimit7dUsd, 0);
+    assert.equal(liveMax.subscription.resetAt, Date.parse(rollingStart) + 7 * 86400000);
+    assert.ok(liveMax.subscription.resetLabel);
 
     // 6. Bind to existing Sub2API account (#42 with $30 balance) using its API key
     const bob = await register(f, 'bob');

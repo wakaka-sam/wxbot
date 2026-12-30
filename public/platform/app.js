@@ -549,7 +549,7 @@ async function openUsageDialog(){
   modelLine.textContent=`当前模型：${data.currentModel||'默认'}${cp?` [${cp.tierLabel} · ${cp.priceLabel}/1M]`:''} · 当前套餐：${q?.exempt?'白名单':(q?.tierLabel||'免费版')}`;
   const makeKpi=(label,usdVal,sub)=>{const box=document.createElement('div');box.className='usage-kpi';const l=document.createElement('span');l.textContent=label;const s=document.createElement('strong');s.textContent=fmtUsdShort(usdVal);const m=document.createElement('small');m.textContent=sub;box.append(l,s,m);return box;};
   const periodSub=q?.enabled?(q.exempt?`${q.turns||0} 轮 · 不限额`:`上限 $${Number(q.limitUsd||0).toFixed(2)} · 剩 ${fmtUsdShort(q.periodRemainingUsd)}`):`${u.today.turns} 轮`;
-  const periodTitle=q?.period==='weekly'?(u.weekEffectiveSinceLabel?`本周（${u.weekEffectiveSinceLabel} 起）`:`本周（${u.weekRangeLabel||'本周'}）`):`今日免费额度（${u.todayKey}）`;
+  const periodTitle=q?.period==='weekly'?(q.sub2apiLinked?`7 天周期（${q.weekRangeLabel||'首次使用起 7 天'}）`:(u.weekEffectiveSinceLabel?`本周（${u.weekEffectiveSinceLabel} 起）`:`本周（${u.weekRangeLabel||'本周'}）`)):`今日免费额度（${u.todayKey}）`;
   kpis.replaceChildren(
    makeKpi(periodTitle,q?.usedUsd??u.today.costUsd,periodSub),
    makeKpi('永久加油包余额',q?.topupUsd||0,q?.topupUsd>0?'永不过期 · 自动顺延抵扣':'¥15 可购 $15 永不过期'),
@@ -569,9 +569,10 @@ async function openUsageDialog(){
     row.append(left,right);return row;
    }));
   }
-  const resetNote=q?.period==='weekly'?`每周一 00:00（北京时间）重置`:`每日 00:00（北京时间）重置`;
+  const resetNote=q?.period==='weekly'?`首次使用起每 7 天重置`:`每日 00:00（北京时间）重置`;
+  const nextResetStr=q?.resetAt?`（下次：${q.resetLabel}）`:(q?.period==='weekly'?'（首次使用后开始计时）':`（下次：${q.resetLabel}）`);
   const upNote=q?.tier==='free'?`升级标准月卡 Pro（¥29/月，每周 $${Number(q.proWeeklyUsd||20).toFixed(0)}）可解锁 Terra / Sol；`:'';
-  note.textContent=q?.enabled?(q.exempt?'管理员/白名单免额度限制，按 OpenRouter 官方美元实时单价统计。':`${q.tierLabel}额度 $${Number(q.limitUsd||0).toFixed(2)}，${resetNote}（下次：${q.resetLabel}）；${upNote}发送 /quota 可随时查询。`):'按 OpenRouter 官方美元实时单价统计。';
+  note.textContent=q?.enabled?(q.exempt?'管理员/白名单免额度限制，按 OpenRouter 官方美元实时单价统计。':`${q.tierLabel}额度 $${Number(q.limitUsd||0).toFixed(2)}，${resetNote}${nextResetStr}；${upNote}发送 /quota 可随时查询。`):'按 OpenRouter 官方美元实时单价统计。';
  }catch(error){
   modelLine.textContent=error.message||'读取美元用量明细失败';
  }

@@ -194,6 +194,10 @@ export class Engine extends EventEmitter {
         const periodRemMicro=Math.max(0,limitMicro-usedMicro);
         const totalRemMicro=periodRemMicro+topupMicro;
         const pct=limitMicro>0?Math.min(100,Math.round((usedMicro/limitMicro)*100)):0;
+        const rollingWeekly=base.period==='weekly';
+        const resetAt=rollingWeekly?(live.subscription?.resetAt||null):base.resetAt;
+        const resetLabel=rollingWeekly?(live.subscription?.resetLabel||'首次使用起 7 天'):base.resetLabel;
+        const weekRangeLabel=rollingWeekly?(live.subscription?.rangeLabel||'首次使用起 7 天'):base.weekRangeLabel;
         return {
           ...base,
           usedMicroUsd:usedMicro,
@@ -210,6 +214,13 @@ export class Engine extends EventEmitter {
           nearLimit:Boolean(base.enabled&&usedMicro>=Math.round(limitMicro*0.8)&&periodRemMicro>0),
           usingTopup:Boolean(base.enabled&&periodRemMicro<=0&&topupMicro>0),
           exceeded:Boolean(base.enabled&&totalRemMicro<=0),
+          resetAt,
+          resetLabel,
+          weekStart:rollingWeekly?(live.subscription?.windowStart||null):base.weekStart,
+          weekResetAt:resetAt,
+          weekResetLabel:resetLabel,
+          weekRangeLabel,
+          rollingWindow:rollingWeekly,
           sub2apiLinked:true,
           sub2apiBalanceUsd:live.balanceUsd,
         };
