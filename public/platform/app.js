@@ -416,7 +416,7 @@ function renderChat(){
  $('#send').textContent=sending?'…':pendingSend?'重试':'↑';
  $('#interrupt').hidden=disabled||!a.running;
  $('#chat-input').placeholder=limitReached?'游客 30 轮体验已用完，请绑定账号继续对话（仍可输入 /account）…':!connected?'可输入 /help 或 /status，连接微信后聊天…':a.running?'补充新的想法…':'给助手发消息…';
- $('#composer-hint').textContent=limitReached?'绑定正式账号即可解除上限，资料完整保留':!connected?'输入 / 查看快捷命令':a.running?'正在回复 · 可以继续补充':a.connection.waitingForFirstMessage?'请先在微信发送第一条消息，收到后即可接收微信回复':'Enter 发送 · / 快捷命令';
+ $('#composer-hint').textContent=limitReached?'绑定正式账号即可解除上限，资料完整保留':!connected?'输入 / 查看快捷命令':a.running?'正在回复 · 可以继续补充':a.connection.waitingForFirstMessage?'受微信限制，新绑定可能要 24 小时后才能在微信收到回复；请先在微信发第一条消息，也可先直接在网页端使用':'Enter 发送 · / 快捷命令';
  const latestDeliveryErr=a.deliveryErrors?.[0];
  $('#chat-status').textContent=!connected?'':a.running?'正在处理你的消息…':latestDeliveryErr?(latestDeliveryErr.state==='unknown'?'部分微信回复未收到微信送达回执（可能被微信侧静默拦截），请在网页查看完整回复。':'部分微信消息发送未成功，可在网页查看完整回复。'):'';
  $('#chat-status').hidden=!$('#chat-status').textContent;$('#chat-form').hidden=disabled;renderPair();
@@ -714,7 +714,7 @@ function renderPair(){
  const c=selected.connection,connected=c.phase==='connected'&&Boolean(c.account?.userId);
  if(connected&&(selected.lastWechatMessageSeq||0)>pairMessageSeq){autoCloseDialogs.add($('#pair-dialog'));$('#pair-dialog').close();return;}
  $('#pair-title').textContent=connected?'微信连接成功':`连接「${selected.name}」`;
- $('#pair-detail').textContent=connected?'现在可以直接在微信中输入消息，与助手对话。':c.detail;
+ $('#pair-detail').textContent=connected?'现在可以直接在微信中输入消息，与助手对话（受微信限制，新绑定可能要 24 小时后才能收到微信回复，可先在网页端使用）。':c.detail;
  $('#pair-success').hidden=!connected;$('#pair-qr-panel').hidden=connected;
  $('#qr').hidden=!c.qr;if(c.qr&&$('#qr').src!==c.qr)$('#qr').src=c.qr;
  $('#qr-placeholder').hidden=Boolean(c.qr);$('#qr-placeholder').textContent=c.account?'正在连接微信…':'▦ 连接微信';
