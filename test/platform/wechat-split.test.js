@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { splitWechatText } from '../../src/platform/wechat-split.js';
+import {
+  splitWechatText,
+  detectRepetitionLoop,
+  collapseRepetitiveSpans,
+  capWechatChunks,
+} from '../../src/platform/wechat-split.js';
 
 test('prefers paragraph breaks and pulls orphan headings into the next chunk', () => {
   const p1 = '第一段内容。'.repeat(120); // 720 chars
@@ -48,4 +53,42 @@ test('preserveExact mode keeps lossless concatenation and respects emoji codepoi
   const exactChunks = splitWechatText(prose, 1000, { preserveExact: true });
   assert.equal(exactChunks.join(''), prose);
   assert.ok(exactChunks[0].endsWith('\n\n'));
+});
+
+test('detectRepetitionLoop and collapseRepetitiveSpans catch degenerate URL/token loops without false positives', () => {
+  const unit = 'XOxTt1XnnF6wLTDTG9PYy4rW-qpJUhLbsZh';
+  const brokenPrefix = '核心账算不清：按[《风景名胜区条例》及地方条例](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQEnap-Mv__OkSly5S2Macaf';
+  const looping = brokenPrefix + unit.repeat(50);
+
+  const detected = detectRepetitionLoop(looping);
+  assert.ok(detected, 'should detect degenerate repeating token loop');
+  assert.equal(detected.period, unit.length);
+  assert.ok(detected.repeats >= 50);
+
+  const withTail = looping + '\n\n后续正常结论：需要透明反哺机制。';
+  const collapsed = collapseRepetitiveSpans(withTail);
+  assert.equal(collapsed.collapsed, true);
+  assert.ok(collapsed.removedChars >= 1500);
+  assert.ok(collapsed.text.includes('核心账算不清：按《风景名胜区条例》及地方条例'));
+  assert.ok(!collapsed.text.includes('grounding-api-redirect'));
+  assert.ok(!collapsed.text.includes(unit + unit));
+  assert.ok(collapsed.text.includes('后续正常结论：需要透明反哺机制。'));
+
+  // Normal long prose and markdown tables must not trigger false positives
+  const normal = Array.from({ length: 40 }, (_, i) => `第 ${i + 1} 条分析：不同城市与行业在财政结构、资产折旧周期和公共服务标准方面存在显著差异。`).join('\n');
+  assert.equal(detectRepetitionLoop(normal), null);
+  assert.equal(collapseRepetitiveSpans(normal).collapsed, false);
+});
+
+test('capWechatChunks limits oversized replies to avoid flooding the WeChat outbox', () => {
+  const chunks = Array.from({ length: 35 }, (_, i) => `分段 ${i + 1}：` + '正常正文内容。'.repeat(150));
+  const capped = capWechatChunks(chunks, { maxChunks: 20 });
+  assert.equal(capped.length, 20);
+  assert.equal(capped[0], chunks[0]);
+  assert.equal(capped[18], chunks[18]);
+  assert.match(capped[19], /内容过长/);
+  assert.match(capped[19], /网页端查看/);
+
+  const small = chunks.slice(0, 8);
+  assert.deepEqual(capWechatChunks(small, { maxChunks: 20 }), small);
 });

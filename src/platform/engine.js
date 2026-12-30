@@ -4,7 +4,7 @@ import { mkdir } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { AppError } from './store.js';
 import { RUNTIME_LIMITS } from './runtime-limits.js';
-import { splitWechatText } from './wechat-split.js';
+import { splitWechatText, collapseRepetitiveSpans, capWechatChunks } from './wechat-split.js';
 import { parseCommand,submitCommand } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
 import {submitModelCommand,assistantModel,savedAssistantModel,assistantEffort,savedAssistantEffort,defaultReasoningEffort,defaultScheduleEffort,defaultScheduleModel,canAssistantSwitchModel,defaultHarnessKind,harnessKindFor,resolveUserHarness,setUserHarnessOverride,userHarnessOverride,resolveUserTierAccess} from './models.js';
@@ -406,8 +406,15 @@ export class Engine extends EventEmitter {
     const r=this.runtimes.get(id),binding=r?.channel.snapshot().account||this.store.get(`assistant-binding:${id}`);
     if(!binding||!text.trim())return [];
     const size=1200-Array.from(prefix).length;
-    const chunks=splitWechatText(text,size,{preserveExact:Boolean(prefix)});
-    return chunks.map((chunk,i)=>({id:uuidFor(`${key}:${i}`),payload:{text:prefix+chunk,binding:{accountId:binding.id,userId:binding.userId}}}));
+    if(prefix){
+      const chunks=splitWechatText(text,size,{preserveExact:true});
+      return chunks.map((chunk,i)=>({id:uuidFor(`${key}:${i}`),payload:{text:prefix+chunk,binding:{accountId:binding.id,userId:binding.userId}}}));
+    }
+    const sanitized=collapseRepetitiveSpans(text).text;
+    const rawMax=Number(process.env.PLATFORM_WECHAT_MAX_CHUNKS||20);
+    const maxChunks=Number.isFinite(rawMax)&&rawMax>=2?Math.floor(rawMax):20;
+    const chunks=capWechatChunks(splitWechatText(sanitized,size,{preserveExact:false}),{maxChunks,totalChars:Array.from(sanitized).length});
+    return chunks.map((chunk,i)=>({id:uuidFor(`${key}:${i}`),payload:{text:chunk,binding:{accountId:binding.id,userId:binding.userId}}}));
   }
   notifyAdminsFeedback(feedback){
     if(!feedback?.id)return;

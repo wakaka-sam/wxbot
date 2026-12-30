@@ -367,3 +367,51 @@ rl.on("line", line => {
     await client.close();
   }
 });
+
+test('AgyClient 流式检测到异常重复循环时立即熔断、清理乱码并取消子进程本轮输出', async () => {
+  const loopAcpScript = `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = obj => process.stdout.write(JSON.stringify(obj) + "\\n");
+let cancelled = false;
+rl.on("line", line => {
+  if (!line.trim()) return;
+  const m = JSON.parse(line);
+  if (m.method === "initialize") return send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+  if (m.method === "session/new") return send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-loop" } });
+  if (m.method === "session/cancel") { cancelled = true; return; }
+  if (m.method === "session/prompt") {
+    const sid = m.params.sessionId;
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "前半段正常分析。参考[条例](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQ" } } } });
+    const unit = "XOxTt1XnnF6wLTDTG9PYy4rW-qpJUhLbsZh";
+    let n = 0;
+    const timer = setInterval(() => {
+      if (cancelled || n >= 200) { clearInterval(timer); return; }
+      n++;
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: unit.repeat(4) } } } });
+    }, 5);
+  }
+});
+`;
+  const client = new AgyClient({
+    command: process.execPath,
+    args: ['-e', loopAcpScript],
+  });
+  try {
+    await client.initialize();
+    const s = await client.newSession({ cwd: '/workspace' });
+    const events = [];
+    await assert.rejects(
+      client.run({ sessionId: s.sessionId, prompt: [{ type: 'text', text: 'LOOP' }], onEvent: e => events.push(e) }),
+      err => err.code === 'repetition_loop' && err.message.includes('异常重复循环')
+    );
+    const finalMsg = events.filter(e => e.type === 'message').at(-1);
+    assert.ok(finalMsg, 'should emit trimmed message event before aborting');
+    assert.ok(finalMsg.text.includes('前半段正常分析'));
+    assert.ok(finalMsg.text.includes('参考条例'));
+    assert.ok(!finalMsg.text.includes('XOxTt1XnnF6wLTDTG9PYy4rW-qpJUhLbsZh'));
+    assert.ok(!finalMsg.text.includes('grounding-api-redirect'));
+  } finally {
+    await client.close();
+  }
+});

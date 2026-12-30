@@ -127,3 +127,25 @@ test('首次微信输入前文本和附件均不投递，网页输入和重启�
     assert.equal(sent.length,1);
   }finally{await engine.close();store.close();await rm(dir,{recursive:true,force:true});}
 });
+
+test('Engine.textDeliveries 自动折叠复读乱码并限制单条回复最大微信分段数',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'wxbot-cap-')),sent=[];
+  const store=new PlatformStore(dir),user=store.addUser('cap-user','unused'),assistant=store.assistants(user.id)[0];
+  store.activate(assistant.id,user);
+  const api={async sendText(a,text){sent.push(text);}};
+  const engine=new Engine(store,dir,{channelFactory:({dir})=>setupChannel(dir,api),harnessFactory:()=>({async close(){}})});
+  const r=await engine.runtime(assistant);engine.wake=()=>{};
+  try{
+    const gibberish='开头正常分析。\n'+'XOxTt1XnnF6wLTDTG9PYy4rW-qpJUhLbsZh'.repeat(5000)+'\n结尾正常结论。';
+    const d1=engine.textDeliveries(assistant.id,gibberish,'gib-1');
+    assert.equal(d1.length,1);
+    assert.match(d1[0].payload.text,/开头正常分析/);
+    assert.match(d1[0].payload.text,/已自动折叠/);
+    assert.match(d1[0].payload.text,/结尾正常结论/);
+
+    const huge=Array.from({length:800},(_,i)=>`第 ${i+1} 节独立内容：这里分析第 ${i+1} 个完全不同的案例细节与数字 ${i*97+13}。`).join('\n\n');
+    const d2=engine.textDeliveries(assistant.id,huge,'huge-1');
+    assert.equal(d2.length,20);
+    assert.match(d2[19].payload.text,/内容过长/);
+  }finally{await engine.close();store.close();await rm(dir,{recursive:true,force:true});}
+});

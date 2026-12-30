@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
+import { detectRepetitionLoop, trimBrokenUrlTail } from './platform/wechat-split.js';
 
 const ACTIVITY_LABELS = {
   execute: '正在执行命令…',
@@ -73,7 +74,7 @@ function toolFailed(update) {
 }
 
 export class AgyClient {
-  constructor({ command = 'agy', args = [], cwd, env, requestTimeout = 30000, turnTimeout = 20 * 60 * 1000, stallTimeout = 0, maxToolFailures = 0, upstreamMaxRetries = 1, upstreamRetryDelayMs = 1500 } = {}) {
+  constructor({ command = 'agy', args = [], cwd, env, requestTimeout = 30000, turnTimeout = 20 * 60 * 1000, stallTimeout = 0, maxToolFailures = 0, upstreamMaxRetries = 1, upstreamRetryDelayMs = 1500, repetitionGuard = true } = {}) {
     this.nextId = 1;
     this.pending = new Map();
     this.active = null;
@@ -84,6 +85,7 @@ export class AgyClient {
     this.maxToolFailures = maxToolFailures;
     this.upstreamMaxRetries = upstreamMaxRetries;
     this.upstreamRetryDelayMs = upstreamRetryDelayMs;
+    this.repetitionGuard = repetitionGuard;
     const finalArgs = args.length ? args : ['acp', '--stdio', '--dangerously-skip-permissions', '--disable-telemetry'];
     this.child = spawn(command, finalArgs, {
       cwd,
@@ -222,12 +224,30 @@ export class AgyClient {
           phase: undefined,
           completed: false,
           buffered: couldBeUpstreamWarning(delta),
+          lastLoopCheck: 0,
         };
         active.currentItem = item;
         active.items.push(item);
       }
       const item = active.currentItem;
       item.text += delta;
+      if (this.repetitionGuard && item.text.length >= 1200 && (item.text.length - item.lastLoopCheck) >= 256) {
+        item.lastLoopCheck = item.text.length;
+        const loop = detectRepetitionLoop(item.text);
+        if (loop) {
+          const prefix = trimBrokenUrlTail(item.text.slice(0, loop.start)).trimEnd();
+          item.text = prefix ? `${prefix}…` : '';
+          item.buffered = false;
+          item.completed = true;
+          active.currentItem = null;
+          active.onEvent?.({ type: 'message', itemId: item.id, text: item.text, phase: item.phase });
+          this.abortTurn(Object.assign(
+            new Error('模型输出出现异常重复循环，已自动中止；请重试或切换模型'),
+            { code: 'repetition_loop', period: loop.period, repeats: loop.repeats }
+          ));
+          return;
+        }
+      }
       if (item.buffered) {
         if (couldBeUpstreamWarning(item.text)) return;
         item.buffered = false;

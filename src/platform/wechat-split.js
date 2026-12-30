@@ -201,3 +201,89 @@ export function splitWechatText(text, maxLen = 1200, { preserveExact = false } =
 
   return chunks;
 }
+
+function distinctCodepoints(str) {
+  const seen = new Set();
+  for (const ch of str) {
+    seen.add(ch);
+    if (seen.size >= 3) return seen.size;
+  }
+  return seen.size;
+}
+
+function findPeriodicRunAt(text, anchor, maxPeriod, minChars, minRepeats, singleCharMinChars = 6000) {
+  const len = text.length;
+  for (let p = 1; p <= maxPeriod; p++) {
+    if (anchor - p < 0 || text[anchor - 1] !== text[anchor - 1 - p]) continue;
+    let start = anchor - p;
+    while (start > 0 && text[start - 1] === text[start - 1 + p]) start--;
+    let end = anchor;
+    while (end < len && text[end] === text[end - p]) end++;
+    const span = end - start;
+    const repeats = Math.floor(span / p);
+    if (span < minChars || repeats < minRepeats) continue;
+    const unit = text.slice(start, start + p);
+    const simpleUnit = p < 4 || distinctCodepoints(unit) < 3;
+    if (simpleUnit && span < singleCharMinChars) continue;
+    return { start, end, period: p, repeats, span };
+  }
+  return null;
+}
+
+export function trimBrokenUrlTail(prefix) {
+  const s = String(prefix ?? '');
+  // Trim trailing broken markdown link URL or bare URL immediately preceding a repetition loop.
+  const mdLink = s.match(/^(.*)\[([^\]\n]{1,120})\]\(https?:\/\/[^\s)]*$/s);
+  if (mdLink) return mdLink[1] + mdLink[2];
+  const bareUrl = s.match(/^(.*)https?:\/\/[^\s<>"'`）)】」》]*$/s);
+  if (bareUrl) return bareUrl[1];
+  return s;
+}
+
+export function detectRepetitionLoop(text, { minChars = 1200, minRepeats = 12, maxPeriod = 160 } = {}) {
+  const raw = String(text ?? '');
+  if (raw.length < minChars) return null;
+  const maxP = Math.min(maxPeriod, Math.floor(raw.length / Math.max(2, minRepeats)));
+  if (maxP < 1) return null;
+  return findPeriodicRunAt(raw, raw.length, maxP, minChars, minRepeats);
+}
+
+export function collapseRepetitiveSpans(text, {
+  minChars = 800,
+  minRepeats = 10,
+  maxPeriod = 160,
+  marker = '…[检测到异常重复输出已自动折叠]',
+} = {}) {
+  const raw = String(text ?? '');
+  if (raw.length < minChars) return { text: raw, collapsed: false, removedChars: 0 };
+  const step = Math.max(128, Math.min(256, Math.floor(minChars / 4)));
+  let out = '';
+  let cursor = 0;
+  let removedChars = 0;
+  let collapsed = false;
+
+  for (let probe = minChars; probe <= raw.length; probe += step) {
+    if (probe <= cursor) continue;
+    const match = findPeriodicRunAt(raw, probe, maxPeriod, minChars, minRepeats);
+    if (!match) continue;
+    const safeStart = Math.max(cursor, match.start);
+    const before = trimBrokenUrlTail(raw.slice(cursor, safeStart));
+    out += before + marker;
+    removedChars += (match.end - safeStart) + (raw.slice(cursor, safeStart).length - before.length);
+    cursor = match.end;
+    collapsed = true;
+    probe = cursor;
+  }
+
+  if (!collapsed) return { text: raw, collapsed: false, removedChars: 0 };
+  out += raw.slice(cursor);
+  return { text: out, collapsed: true, removedChars };
+}
+
+export function capWechatChunks(chunks, { maxChunks = 20, totalChars = 0 } = {}) {
+  if (!Array.isArray(chunks) || !maxChunks || maxChunks < 2 || chunks.length <= maxChunks) return chunks;
+  const kept = chunks.slice(0, maxChunks - 1);
+  const approx = totalChars || chunks.reduce((sum, c) => sum + Array.from(String(c)).length, 0);
+  kept.push(`……（本条回复内容过长，共约 ${approx} 字，为避免微信连续刷屏已自动折叠后续内容；完整内容请前往网页端查看，或让我整理为精简版/文件发送。）`);
+  return kept;
+}
