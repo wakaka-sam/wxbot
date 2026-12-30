@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { agentConfig, parseCodexProviderToml } from '../../src/platform/adapters/codex-policy.js';
 import { Sub2ApiBridge } from '../../src/platform/sub2api-bridge.js';
+import { buildAdminDashboard } from '../../src/platform/dashboard.js';
 import { fixture, register, create } from './helpers.js';
 
 function createFakeSub2ApiPg() {
@@ -9,6 +10,7 @@ function createFakeSub2ApiPg() {
   const users = new Map(); // id -> { id, email, balance, total_recharged, status, username }
   const apiKeys = new Map(); // key -> { user_id, key, name, group_id, status, rate_limit_7d, usage_7d }
   const subs = new Map(); // `${user_id}:${group_id}` -> { user_id, group_id, status, expires_at, daily_usage_usd, weekly_usage_usd }
+  const usageLogs = []; // { api_key, model, input_tokens, cache_read_tokens, cache_creation_tokens, output_tokens, actual_cost, created_at }
   const groups = new Map([
     [8, { id: 8, daily_limit_usd: null, weekly_limit_usd: null }],
     [16, { id: 16, daily_limit_usd: 1, weekly_limit_usd: null }],
@@ -104,6 +106,42 @@ function createFakeSub2ApiPg() {
       });
     }
 
+    // 6a. Batch live state query (getBatchLiveState)
+    if (s.includes('AS sub2api_user_id') && s.includes('AS subs') && s.includes('WHERE u.id IN (')) {
+      const ids = (s.match(/WHERE u\.id IN \(([^)]+)\)/)?.[1] || '').split(',').map(x => Number(x.trim())).filter(Boolean);
+      const out = [];
+      for (const uid of ids) {
+        const u = users.get(uid);
+        if (!u) continue;
+        const userSubs = [];
+        for (const sub of subs.values()) {
+          if (sub.user_id !== uid) continue;
+          const g = groups.get(sub.group_id) || {};
+          userSubs.push({
+            group_id: sub.group_id,
+            status: sub.status,
+            expires_at: sub.expires_at,
+            daily_usage_usd: sub.daily_usage_usd,
+            weekly_usage_usd: sub.weekly_usage_usd,
+            weekly_window_start: sub.weekly_window_start || null,
+            daily_limit_usd: g.daily_limit_usd,
+            weekly_limit_usd: g.weekly_limit_usd,
+          });
+        }
+        out.push({ sub2api_user_id: uid, email: u.email, balance: u.balance, status: u.status, subs: userSubs });
+      }
+      return JSON.stringify(out);
+    }
+
+    // 6b. Managed key usage_logs query (getManagedUsageRows)
+    if (s.includes('FROM usage_logs ul') && s.includes('WHERE k.key IN (')) {
+      const keysPart = s.match(/WHERE k\.key IN \(([^)]+)\)/)?.[1] || '';
+      const allowed = new Set([...keysPart.matchAll(/'([^']+)'/g)].map(x => x[1]));
+      const since = s.match(/ul\.created_at >= '([^']+)'::timestamptz/)?.[1] || null;
+      const out = usageLogs.filter(r => allowed.has(r.api_key) && (!since || r.created_at >= since));
+      return JSON.stringify(out);
+    }
+
     // 6. Live state query
     m = s.match(/WHERE u\.id = (\d+) AND u\.deleted_at IS NULL/);
     if (m && s.includes('json_build_object')) {
@@ -195,7 +233,7 @@ function createFakeSub2ApiPg() {
     return '';
   }
 
-  return { users, apiKeys, subs, calls, runner };
+  return { users, apiKeys, subs, usageLogs, calls, runner };
 }
 
 test('agentConfig apiKeyOverride 精确替换 experimental_bearer_token 且保留其他 provider 配置', () => {
@@ -519,6 +557,136 @@ test('Sub2ApiBridge 上游 5h/7d 水位 90% 熔断外部 API Key、保留内部/
     // Pre-existing inactive keys (free external & manually disabled) stay inactive!
     assert.equal(apiKeys.get(7).status, 'inactive');
     assert.equal(apiKeys.get(8).status, 'inactive');
+  } finally {
+    await f.close();
+  }
+});
+
+test('统一计费单一真源：运营平台、看板与 /usage 合并 Sub2API 实时额度与托管 Key 外部消耗，排除旧个人 Key 且不重复计费', async () => {
+  const f = await fixture();
+  try {
+    const fakePg = createFakeSub2ApiPg();
+    fakePg.users.set(11, { id: 11, email: 'jojo@example.com', balance: 12.5, total_recharged: 20, status: 'active' });
+    fakePg.apiKeys.set('sk-legacy-personal-key-00000000000000015', {
+      user_id: 11,
+      key: 'sk-legacy-personal-key-00000000000000015',
+      name: 'JOJO',
+      group_id: 8,
+      status: 'active',
+      rate_limit_7d: 0,
+      usage_7d: 0,
+    });
+
+    const bridge = new Sub2ApiBridge(f.app.store, {
+      env: { PLATFORM_SUB2API_SYNC: '1' },
+      pgRunner: fakePg.runner,
+    });
+    f.app.engine.sub2api = bridge;
+
+    const jojo = await register(f, 'jojo');
+    const aid = await create(jojo, 'DIO');
+    const jojoUser = f.app.store.userByName('jojo');
+    const adminUser = f.app.store.userByName('admin');
+
+    // Grant 30d Max membership ($50/week) and bind to existing Sub2API account #11
+    const adj = f.app.engine.payments.adminAdjustWallet(adminUser, jojoUser.id, { days: 30, tier: 'max' });
+    bridge.bindByExistingApiKey(jojoUser, 'sk-legacy-personal-key-00000000000000015', adj.wallet);
+    const link = bridge.getLink(jojoUser.id);
+
+    const nowMs = Date.now();
+    const preLinkIso = new Date(Date.parse(link.created_at) - 60_000).toISOString();
+    const postLinkIso = new Date(Math.max(nowMs, Date.parse(link.created_at) + 1000)).toISOString();
+
+    // 1. Pre-link local Codex turn: $2.00 (gpt-6.2-sol: 1M input = $2.00) -> MUST be included
+    f.app.store.recordTokenUsage(aid, {
+      harness: 'codex', model: 'gpt-6.2-sol',
+      inputTokens: 1_000_000, cachedReadTokens: 0, outputTokens: 0, totalTokens: 1_000_000, createdAt: preLinkIso,
+    });
+
+    // 2. Post-link internal Codex turn: recorded BOTH in local token_usage ($0.50) AND Sub2API sub_key ($0.50)
+    //    -> MUST be counted ONCE (from Sub2API usage_logs, shadowing local codex turn)
+    f.app.store.recordTokenUsage(aid, {
+      harness: 'codex', model: 'gpt-6-luna',
+      inputTokens: 0, cachedReadTokens: 0, outputTokens: 1_000_000, totalTokens: 1_000_000, createdAt: postLinkIso,
+    });
+    fakePg.usageLogs.push({
+      api_key: link.sub_key,
+      model: 'gpt-6-luna',
+      input_tokens: 0,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      output_tokens: 1_000_000,
+      actual_cost: 0.5,
+      created_at: postLinkIso,
+    });
+
+    // 3. External API Key usage (wxbot-external-sub): $15.00 on gpt-6.3-astra -> MUST be included everywhere
+    fakePg.usageLogs.push({
+      api_key: link.ext_sub_key,
+      model: 'gpt-6.3-astra',
+      input_tokens: 1_000_000,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      output_tokens: 175_000,
+      actual_cost: 15.0,
+      created_at: postLinkIso,
+    });
+
+    // 4. Legacy non-managed personal key #15 ($299.00) -> MUST be excluded from wxbot spend
+    fakePg.usageLogs.push({
+      api_key: 'sk-legacy-personal-key-00000000000000015',
+      model: 'gpt-6.3-astra',
+      input_tokens: 10_000_000,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      output_tokens: 5_000_000,
+      actual_cost: 299.0,
+      created_at: postLinkIso,
+    });
+
+    // 5. Post-link Gemini (agy) turn ($1.50) & Botmux turn ($3.00) -> MUST NOT be shadowed
+    f.app.store.recordTokenUsage(aid, {
+      harness: 'agy', model: 'gemini-helium-high',
+      inputTokens: 1_000_000, cachedReadTokens: 0, outputTokens: 0, totalTokens: 1_000_000, createdAt: postLinkIso,
+    });
+    f.app.store.recordTokenUsage(aid, {
+      jobId: 'botmux:ev-1', harness: 'codex', model: 'gpt-6.1-terra',
+      inputTokens: 3_000_000, cachedReadTokens: 0, outputTokens: 0, totalTokens: 3_000_000, createdAt: postLinkIso,
+    });
+
+    // Set Sub2API live subscription weekly_usage_usd = $20.00 ($0.50 internal + $15.00 external + $1.50 agy + $3.00 botmux)
+    const maxSub = fakePg.subs.get('11:18');
+    maxSub.weekly_usage_usd = 20.0;
+    maxSub.weekly_window_start = postLinkIso;
+    bridge.invalidateCache();
+
+    // Expected total spend = $2.00 (pre-link) + $0.50 (internal) + $15.00 (external) + $1.50 (agy) + $3.00 (botmux) = $22.00
+    // (NOT $22.50 double-counted, NOT $321 with legacy key!)
+    const liveQuota = f.app.engine.quotaForUser(jojoUser);
+    assert.equal(liveQuota.usedUsd, 20);
+    assert.equal(liveQuota.topupUsd, 12.5);
+    assert.equal(liveQuota.percent, 40);
+
+    const adminRow = f.app.engine.adminUsers().find(u => u.username === 'jojo');
+    assert.equal(adminRow.quota.usedUsd, 20);
+    assert.equal(adminRow.quota.percent, 40);
+    assert.equal(adminRow.wallet.topupUsd, 12.5);
+    assert.equal(adminRow.credits.costUsd, 22);
+
+    const dash = buildAdminDashboard(f.app.engine);
+    const qRow = dash.commercial.userQuotaTable.find(u => u.username === 'jojo');
+    assert.equal(qRow.quotaUsedUsd, 20);
+    assert.equal(qRow.quotaPercent, 40);
+    assert.equal(qRow.topupUsd, 12.5);
+    assert.equal(qRow.costTotalUsd, 22);
+    const tokRow = dash.tokens.byUser.find(u => u.username === 'jojo');
+    assert.equal(tokRow.costUsd, 22);
+    assert.equal(dash.tokens.total.costUsd, 22);
+
+    const creditsSummary = f.app.engine.assistantCreditsFor(aid);
+    assert.equal(creditsSummary.total.costUsd, 22);
+    assert.equal(creditsSummary.monthByModel[0].model, 'gpt-6.3-astra');
+    assert.equal(creditsSummary.monthByModel[0].costUsd, 15);
   } finally {
     await f.close();
   }

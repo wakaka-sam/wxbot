@@ -123,6 +123,8 @@ export class Sub2ApiBridge {
     this.pgRunner = pgRunner || defaultPgRunner;
     this.redisEvictor = redisEvictor || (pgRunner ? () => {} : defaultRedisEvictor);
     this.liveCache = new Map(); // userId -> { state, fetchedAt }
+    this.batchLiveCache = null; // { map, fetchedAt }
+    this.managedUsageCache = new Map(); // cacheKey -> { data, fetchedAt }
     this.extGuardTimer = null;
     this.initSchema();
   }
@@ -220,6 +222,8 @@ export class Sub2ApiBridge {
   invalidateCache(userId) {
     if (userId) this.liveCache.delete(userId);
     else this.liveCache.clear();
+    this.batchLiveCache = null;
+    this.managedUsageCache.clear();
   }
 
   groupIdForTier(tier) {
@@ -1103,6 +1107,204 @@ export class Sub2ApiBridge {
 
     this.liveCache.set(wxUser.id, { state, fetchedAt: Date.now() });
     return state;
+  }
+
+  // Batch-read live subscription usage and balance for all linked wxbot users in ONE Postgres query.
+  // Used by adminUsers() and dashboard so ops/admin views share the exact same SSOT as quotaForUser().
+  getBatchLiveState({ now = Date.now(), forceRefresh = false } = {}) {
+    const empty = new Map();
+    if (!this.enabled) return empty;
+    if (!forceRefresh && this.batchLiveCache && (Date.now() - this.batchLiveCache.fetchedAt) < LIVE_CACHE_TTL_MS) {
+      return this.batchLiveCache.map;
+    }
+    const links = this.db.prepare('SELECT user_id, sub2api_user_id, sub2api_email, active_tier, active_group_id FROM sub2api_links').all();
+    if (!links.length) {
+      this.batchLiveCache = { map: empty, fetchedAt: Date.now() };
+      return empty;
+    }
+    const bySubId = new Map();
+    for (const l of links) bySubId.set(Number(l.sub2api_user_id), l);
+    const idList = [...bySubId.keys()].map(id => sqlInt(id)).join(',');
+
+    let rows = null;
+    try {
+      rows = this.queryJson(`
+        SELECT coalesce(json_agg(t), '[]'::json) FROM (
+          SELECT
+            u.id AS sub2api_user_id,
+            u.email,
+            u.balance,
+            u.status,
+            (
+              SELECT coalesce(json_agg(json_build_object(
+                'group_id', s.group_id,
+                'status', s.status,
+                'expires_at', s.expires_at,
+                'daily_usage_usd', CASE WHEN s.daily_window_start IS NOT NULL AND s.daily_window_start < (date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai') THEN 0 ELSE s.daily_usage_usd END,
+                'weekly_usage_usd', CASE WHEN s.weekly_window_start IS NOT NULL AND s.weekly_window_start + interval '7 days' <= now() THEN 0 ELSE s.weekly_usage_usd END,
+                'weekly_window_start', s.weekly_window_start,
+                'daily_limit_usd', g.daily_limit_usd,
+                'weekly_limit_usd', g.weekly_limit_usd
+              )), '[]'::json)
+              FROM user_subscriptions s
+              JOIN groups g ON g.id = s.group_id
+              WHERE s.user_id = u.id AND s.deleted_at IS NULL
+            ) AS subs
+          FROM users u
+          WHERE u.id IN (${idList}) AND u.deleted_at IS NULL
+        ) t;
+      `);
+    } catch {
+      rows = null;
+    }
+    if (!Array.isArray(rows)) return empty;
+
+    const map = new Map();
+    for (const row of rows) {
+      const link = bySubId.get(Number(row.sub2api_user_id));
+      if (!link) continue;
+      const balanceUsd = Math.max(0, Math.round((Number(row.balance) || 0) * 10000) / 10000);
+      const subs = Array.isArray(row.subs) ? row.subs : (row.sub ? [row.sub] : []);
+      const sub = subs.find(s => Number(s.group_id) === Number(link.active_group_id))
+        || subs.find(s => s.status === 'active')
+        || subs[0]
+        || null;
+      const isDaily = link.active_tier === 'free';
+      const subUsedUsd = Math.max(0, Number(isDaily ? sub?.daily_usage_usd : sub?.weekly_usage_usd) || 0);
+      const subLimitUsd = Math.max(0, Number(isDaily ? sub?.daily_limit_usd : sub?.weekly_limit_usd) || 0);
+      const parsedWeeklyStart = !isDaily && sub?.weekly_window_start ? Date.parse(sub.weekly_window_start) : NaN;
+      const weeklyWindowActive = Number.isFinite(parsedWeeklyStart) && (parsedWeeklyStart + SEVEN_DAYS_MS) > now;
+      const weeklyResetAt = weeklyWindowActive ? parsedWeeklyStart + SEVEN_DAYS_MS : null;
+      const weeklyResetLabel = weeklyResetAt ? formatShanghaiDateTime(weeklyResetAt) : null;
+      const weeklyRangeLabel = weeklyWindowActive
+        ? `${formatShanghaiMonthDay(parsedWeeklyStart)} ~ ${formatShanghaiMonthDay(weeklyResetAt)}`
+        : null;
+      map.set(link.user_id, {
+        enabled: true,
+        linked: true,
+        reachable: true,
+        sub2apiUserId: link.sub2api_user_id,
+        sub2apiEmail: row.email || link.sub2api_email,
+        activeTier: link.active_tier,
+        activeGroupId: link.active_group_id,
+        balanceUsd,
+        balanceMicroUsd: usdToMicro(balanceUsd),
+        subscription: {
+          period: isDaily ? 'daily' : 'weekly',
+          usedUsd: Math.round(subUsedUsd * 10000) / 10000,
+          usedMicroUsd: usdToMicro(subUsedUsd),
+          limitUsd: Math.round(subLimitUsd * 100) / 100,
+          expiresAt: sub?.expires_at || null,
+          status: sub?.status || 'active',
+          windowStart: weeklyWindowActive ? new Date(parsedWeeklyStart).toISOString() : null,
+          resetAt: weeklyResetAt,
+          resetLabel: weeklyResetLabel,
+          rangeLabel: weeklyRangeLabel,
+        },
+      });
+    }
+    this.batchLiveCache = { map, fetchedAt: Date.now() };
+    return map;
+  }
+
+  // Read Sub2API usage_logs strictly for wxbot-managed keys (wxbot-internal-sub, wxbot-external-sub, wxbot-balance).
+  // Excludes unrelated pre-existing personal keys on bound Sub2API accounts.
+  getManagedUsageRows({ sinceIso = null, userId = null, forceRefresh = false } = {}) {
+    const empty = { reachable: false, rows: [], linkedAtByUser: new Map(), linkedAtByAssistant: new Map() };
+    if (!this.enabled) return empty;
+    const cacheKey = `${userId || '*'}|${sinceIso || ''}`;
+    const cached = this.managedUsageCache.get(cacheKey);
+    if (!forceRefresh && cached && (Date.now() - cached.fetchedAt) < LIVE_CACHE_TTL_MS) {
+      return cached.data;
+    }
+
+    const links = userId
+      ? this.db.prepare('SELECT user_id, sub2api_user_id, sub_key, ext_sub_key, bal_key, created_at FROM sub2api_links WHERE user_id=?').all(userId)
+      : this.db.prepare('SELECT user_id, sub2api_user_id, sub_key, ext_sub_key, bal_key, created_at FROM sub2api_links').all();
+    if (!links.length) {
+      const data = { reachable: true, rows: [], linkedAtByUser: new Map(), linkedAtByAssistant: new Map() };
+      this.managedUsageCache.set(cacheKey, { data, fetchedAt: Date.now() });
+      return data;
+    }
+
+    const assistantByUser = new Map();
+    for (const a of this.db.prepare('SELECT id, user_id FROM assistants ORDER BY created_at ASC').all()) {
+      if (!assistantByUser.has(a.user_id)) assistantByUser.set(a.user_id, a.id);
+    }
+
+    const keyMeta = new Map();
+    const linkedAtByUser = new Map();
+    const linkedAtByAssistant = new Map();
+    const keyLiterals = [];
+    for (const l of links) {
+      const aid = assistantByUser.get(l.user_id) || null;
+      linkedAtByUser.set(l.user_id, l.created_at);
+      if (aid) linkedAtByAssistant.set(aid, l.created_at);
+      for (const [k, channel] of [[l.sub_key, 'internal'], [l.ext_sub_key, 'external'], [l.bal_key, 'balance']]) {
+        if (!k) continue;
+        keyMeta.set(k, { userId: l.user_id, assistantId: aid, channel });
+        keyLiterals.push(sqlStr(k));
+      }
+    }
+    if (!keyLiterals.length) {
+      const data = { reachable: true, rows: [], linkedAtByUser, linkedAtByAssistant };
+      this.managedUsageCache.set(cacheKey, { data, fetchedAt: Date.now() });
+      return data;
+    }
+
+    const sinceClause = sinceIso ? `AND ul.created_at >= ${sqlStr(sinceIso)}::timestamptz` : '';
+    let rawRows = null;
+    try {
+      rawRows = this.queryJson(`
+        SELECT coalesce(json_agg(t), '[]'::json) FROM (
+          SELECT
+            k.key AS api_key,
+            ul.model,
+            ul.input_tokens,
+            ul.cache_read_tokens,
+            ul.cache_creation_tokens,
+            ul.output_tokens,
+            ul.actual_cost,
+            to_char(ul.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at
+          FROM usage_logs ul
+          JOIN api_keys k ON k.id = ul.api_key_id
+          WHERE k.key IN (${keyLiterals.join(',')})
+            ${sinceClause}
+        ) t;
+      `);
+    } catch {
+      rawRows = null;
+    }
+    if (!Array.isArray(rawRows)) return empty;
+
+    const rows = [];
+    for (const r of rawRows) {
+      const meta = keyMeta.get(r.api_key);
+      if (!meta) continue;
+      const inp = Math.max(0, Number(r.input_tokens) || 0);
+      const cr = Math.max(0, Number(r.cache_read_tokens) || 0);
+      const cw = Math.max(0, Number(r.cache_creation_tokens) || 0);
+      const outp = Math.max(0, Number(r.output_tokens) || 0);
+      const costMicro = Math.max(0, Math.round((Number(r.actual_cost) || 0) * 1_000_000));
+      rows.push({
+        user_id: meta.userId,
+        assistant_id: meta.assistantId,
+        harness: 'sub2api',
+        channel: meta.channel,
+        model: String(r.model || 'unknown'),
+        input_tokens: inp,
+        cached_read_tokens: cr,
+        cached_write_tokens: cw,
+        output_tokens: outp,
+        thought_tokens: 0,
+        total_tokens: inp + cr + cw + outp,
+        cost_micro_usd: costMicro,
+        created_at: String(r.created_at || ''),
+      });
+    }
+    const data = { reachable: true, rows, linkedAtByUser, linkedAtByAssistant };
+    this.managedUsageCache.set(cacheKey, { data, fetchedAt: Date.now() });
+    return data;
   }
 
   // Decide which Sub2API key CodexHarness should use for this user's next turn.

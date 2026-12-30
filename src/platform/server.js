@@ -842,13 +842,15 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
       const tierAccess=resolveUserTierAccess(engine,store,a.user_id);
       const currentModel=assistantModel(store,id,runtime,tierAccess);
       const quota=engine.quotaForUser(owner);
+      const rawWallet=engine.payments.walletSummary(a.user_id);
+      const wallet=rawWallet&&quota?.sub2apiLinked?{...rawWallet,topupUsd:quota.topupUsd,topupMicroUsd:quota.topupMicroUsd}:rawWallet;
       return send(200,{
         currentModel,
         currentPricing:modelPricing(currentModel),
-        usage:summarizeAssistantCredits(store.db,id),
+        usage:engine.assistantCreditsFor?engine.assistantCreditsFor(id):summarizeAssistantCredits(store.db,id),
         quota,
         weeklyQuota:quota,
-        wallet:engine.payments.walletSummary(a.user_id),
+        wallet,
         plans:engine.payments.plansWithPolicy(),
         suggestedPlans:SUGGESTED_PLANS,
       });

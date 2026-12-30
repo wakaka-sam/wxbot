@@ -8,7 +8,7 @@ import { splitWechatText, collapseRepetitiveSpans, capWechatChunks } from './wec
 import { parseCommand,submitCommand } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
 import {submitModelCommand,assistantModel,savedAssistantModel,assistantEffort,savedAssistantEffort,defaultReasoningEffort,defaultScheduleEffort,defaultScheduleModel,canAssistantSwitchModel,defaultHarnessKind,harnessKindFor,resolveUserHarness,setUserHarnessOverride,userHarnessOverride,resolveUserTierAccess} from './models.js';
-import {assistantCreditPreview,buildQuotaSummary,calculateCostMicroUsd,formatUsd,modelPricing,shanghaiBoundaries,summarizeAllUsersQuota,summarizePlatformCredits,summarizeUserQuota} from './credits.js';
+import {assistantCreditPreview,buildQuotaSummary,calculateCostMicroUsd,formatUsd,modelPricing,resolveCreditsScope,shanghaiBoundaries,summarizeAllUsersQuota,summarizeAssistantCredits,summarizePlatformCredits,summarizeUserQuota} from './credits.js';
 import {Payments} from './payments.js';
 import {BotmuxBilling} from './botmux-billing.js';
 import {Sub2ApiBridge} from './sub2api-bridge.js';
@@ -181,55 +181,77 @@ export class Engine extends EventEmitter {
     const quota=this.quotaForUser(owner);
     return this.sub2api.resolveCodexApiKey(owner,wallet,quota);
   }
+  applySub2ApiLiveQuota(base,live){
+    if(!live?.linked||!live.reachable)return base;
+    const usedMicro=Math.max(0,Number(live.subscription?.usedMicroUsd)||0);
+    const topupMicro=Math.max(0,Number(live.balanceMicroUsd)||0);
+    const limitMicro=base.limitMicroUsd;
+    const periodRemMicro=Math.max(0,limitMicro-usedMicro);
+    const totalRemMicro=periodRemMicro+topupMicro;
+    const pct=limitMicro>0?Math.min(100,Math.round((usedMicro/limitMicro)*100)):0;
+    const rollingWeekly=base.period==='weekly';
+    const resetAt=rollingWeekly?(live.subscription?.resetAt||null):base.resetAt;
+    const resetLabel=rollingWeekly?(live.subscription?.resetLabel||'首次使用起 7 天'):base.resetLabel;
+    const weekRangeLabel=rollingWeekly?(live.subscription?.rangeLabel||'首次使用起 7 天'):base.weekRangeLabel;
+    return {
+      ...base,
+      usedMicroUsd:usedMicro,
+      usedUsd:Math.round((usedMicro/1e6)*10000)/10000,
+      periodRemainingMicroUsd:periodRemMicro,
+      periodRemainingUsd:Math.round((periodRemMicro/1e6)*10000)/10000,
+      topupMicroUsd:topupMicro,
+      topupUsd:live.balanceUsd,
+      totalRemainingMicroUsd:totalRemMicro,
+      totalRemainingUsd:Math.round((totalRemMicro/1e6)*10000)/10000,
+      used:Math.round(usedMicro/1000),
+      remaining:Math.round(totalRemMicro/1000),
+      percent:pct,
+      nearLimit:Boolean(base.enabled&&usedMicro>=Math.round(limitMicro*0.8)&&periodRemMicro>0),
+      usingTopup:Boolean(base.enabled&&periodRemMicro<=0&&topupMicro>0),
+      exceeded:Boolean(base.enabled&&totalRemMicro<=0),
+      resetAt,
+      resetLabel,
+      weekStart:rollingWeekly?(live.subscription?.windowStart||null):base.weekStart,
+      weekResetAt:resetAt,
+      weekResetLabel:resetLabel,
+      weekRangeLabel,
+      rollingWindow:rollingWeekly,
+      sub2apiLinked:true,
+      sub2apiBalanceUsd:live.balanceUsd,
+    };
+  }
+  managedUsageForPlatform({sinceIso=null,forceRefresh=false}={}){
+    if(!this.sub2api?.enabled)return null;
+    return this.sub2api.getManagedUsageRows({sinceIso,forceRefresh});
+  }
+  managedUsageForUser(userId,{sinceIso=null,forceRefresh=false}={}){
+    if(!this.sub2api?.enabled||!userId)return null;
+    return this.sub2api.getManagedUsageRows({sinceIso,userId,forceRefresh});
+  }
+  assistantCreditPreviewFor(id,{now=Date.now()}={}){
+    const a=this.store.assistant(id);
+    const scope=resolveCreditsScope();
+    const sub2apiUsage=a?.user_id?this.managedUsageForUser(a.user_id,{sinceIso:scope.sinceIso}):null;
+    return assistantCreditPreview(this.store.db,id,{now,sub2apiUsage});
+  }
+  assistantCreditsFor(id,{now=Date.now()}={}){
+    const a=this.store.assistant(id);
+    const scope=resolveCreditsScope();
+    const sub2apiUsage=a?.user_id?this.managedUsageForUser(a.user_id,{sinceIso:scope.sinceIso}):null;
+    return summarizeAssistantCredits(this.store.db,id,{now,sub2apiUsage});
+  }
   quotaForUser(user,now=Date.now()){
     if(!user)return null;
     const access=this.payments.checkAccess(user,now);
     const base=summarizeUserQuota(this.store.db,user,{now,tier:access.tier,exempt:access.exempt,topupMicroUsd:access.topupMicroUsd,policy:this.payments.quotaPolicy()});
     if(this.sub2api?.enabled&&user.role!=='guest'&&!access.exempt){
       const live=this.sub2api.getLiveState(user);
-      if(live?.linked&&live.reachable){
-        const usedMicro=Math.max(0,Number(live.subscription?.usedMicroUsd)||0);
-        const topupMicro=Math.max(0,Number(live.balanceMicroUsd)||0);
-        const limitMicro=base.limitMicroUsd;
-        const periodRemMicro=Math.max(0,limitMicro-usedMicro);
-        const totalRemMicro=periodRemMicro+topupMicro;
-        const pct=limitMicro>0?Math.min(100,Math.round((usedMicro/limitMicro)*100)):0;
-        const rollingWeekly=base.period==='weekly';
-        const resetAt=rollingWeekly?(live.subscription?.resetAt||null):base.resetAt;
-        const resetLabel=rollingWeekly?(live.subscription?.resetLabel||'首次使用起 7 天'):base.resetLabel;
-        const weekRangeLabel=rollingWeekly?(live.subscription?.rangeLabel||'首次使用起 7 天'):base.weekRangeLabel;
-        return {
-          ...base,
-          usedMicroUsd:usedMicro,
-          usedUsd:Math.round((usedMicro/1e6)*10000)/10000,
-          periodRemainingMicroUsd:periodRemMicro,
-          periodRemainingUsd:Math.round((periodRemMicro/1e6)*10000)/10000,
-          topupMicroUsd:topupMicro,
-          topupUsd:live.balanceUsd,
-          totalRemainingMicroUsd:totalRemMicro,
-          totalRemainingUsd:Math.round((totalRemMicro/1e6)*10000)/10000,
-          used:Math.round(usedMicro/1000),
-          remaining:Math.round(totalRemMicro/1000),
-          percent:pct,
-          nearLimit:Boolean(base.enabled&&usedMicro>=Math.round(limitMicro*0.8)&&periodRemMicro>0),
-          usingTopup:Boolean(base.enabled&&periodRemMicro<=0&&topupMicro>0),
-          exceeded:Boolean(base.enabled&&totalRemMicro<=0),
-          resetAt,
-          resetLabel,
-          weekStart:rollingWeekly?(live.subscription?.windowStart||null):base.weekStart,
-          weekResetAt:resetAt,
-          weekResetLabel:resetLabel,
-          weekRangeLabel,
-          rollingWindow:rollingWeekly,
-          sub2apiLinked:true,
-          sub2apiBalanceUsd:live.balanceUsd,
-        };
-      }
+      if(live?.linked&&live.reachable)return this.applySub2ApiLiveQuota(base,live);
     }
     return base;
   }
   weeklyQuotaForUser(user,now=Date.now()){return this.quotaForUser(user,now);}
-  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0,tierAccess=resolveUserTierAccess(this,this.store,a?.user_id),curModel=assistantModel(this.store,id,r,tierAccess),curHarness=harnessKindFor(r,this.store,id),quota=owner?this.quotaForUser(owner):null;return {...a,harness:curHarness,harnessOverride:a?userHarnessOverride(this.store,a.user_id):null,model:curModel,effort:assistantEffort(this.store,id,r),defaultEffort:defaultReasoningEffort(),modelPricing:modelPricing(curModel),usageSummary:assistantCreditPreview(this.store.db,id),quota,weeklyQuota:quota,wallet:owner?this.payments.walletSummary(owner.id):null,canSwitchModel:canAssistantSwitchModel(this.store,id),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
+  snapshot(id){const a=this.store.assistant(id),r=this.runtimes.get(id),owner=a&&this.store.user(a.user_id),limit=RUNTIME_LIMITS.guestTurnLimit||30,used=owner?.role==='guest'?this.store.guestTurnsUsed(id):0,tierAccess=resolveUserTierAccess(this,this.store,a?.user_id),curModel=assistantModel(this.store,id,r,tierAccess),curHarness=harnessKindFor(r,this.store,id),quota=owner?this.quotaForUser(owner):null,rawWallet=owner?this.payments.walletSummary(owner.id):null,wallet=rawWallet&&quota?.sub2apiLinked?{...rawWallet,topupUsd:quota.topupUsd,topupMicroUsd:quota.topupMicroUsd}:rawWallet;return {...a,harness:curHarness,harnessOverride:a?userHarnessOverride(this.store,a.user_id):null,model:curModel,effort:assistantEffort(this.store,id,r),defaultEffort:defaultReasoningEffort(),modelPricing:modelPricing(curModel),usageSummary:this.assistantCreditPreviewFor(id),quota,weeklyQuota:quota,wallet,canSwitchModel:canAssistantSwitchModel(this.store,id),guestTurns:owner?.role==='guest'?{used,limit,remaining:Math.max(0,limit-used),exceeded:used>=limit}:null,active:Boolean(a.active),running:Boolean(r?.active),pending:this.store.pending(id).length,lastWechatMessageSeq:this.store.lastWechatMessageSeq(id),connection:r?.channel.snapshot()||{phase:'offline',detail:'助手尚未激活',qr:null,account:null},deliveryErrors:this.store.deliveryErrors(id)};}
   list(userId){return this.store.assistants(userId).map(a=>{const s=this.snapshot(a.id);return {...s,connection:{...s.connection,qr:undefined}};});}
   async switchUserHarness(userId,targetHarness){
     return this.lock(userId,async()=>{
@@ -262,9 +284,12 @@ export class Engine extends EventEmitter {
     const stats=new Map(this.store.conversationStats().map(s=>[s.assistant_id,s]));
     const nowMs=Date.now();
     const {todayStart}=shanghaiBoundaries(nowMs);
-    const day7Start=new Date(nowMs-6*86400000).toISOString();
-    const day30Start=new Date(nowMs-29*86400000).toISOString();
-    const creditStats=summarizePlatformCredits(this.store.db,{todayStart,day7Start,day30Start});
+    const day7Start=shanghaiBoundaries(nowMs-6*86400000).todayStart;
+    const day30Start=shanghaiBoundaries(nowMs-29*86400000).todayStart;
+    const scope=resolveCreditsScope();
+    const sub2apiUsage=this.managedUsageForPlatform({sinceIso:scope.sinceIso});
+    const liveBatch=this.sub2api?.enabled?this.sub2api.getBatchLiveState({now:nowMs}):null;
+    const creditStats=summarizePlatformCredits(this.store.db,{todayStart,day7Start,day30Start,sub2apiUsage});
     const quotaBatch=summarizeAllUsersQuota(this.store.db,{now:nowMs});
     const policy=this.payments.quotaPolicy();
     const users=this.store.users();
@@ -284,19 +309,22 @@ export class Engine extends EventEmitter {
         todayCostUsd:cu?Math.round(cu.todayCostUsd*100)/100:0,
         last7dCostUsd:cu?Math.round(cu.last7dCostUsd*100)/100:0,
       };
-      const wallet=walletsByUser.get(u.id);
+      const baseWallet=walletsByUser.get(u.id);
       const qUsage=quotaBatch.byUser.get(u.id);
-      const quota=buildQuotaSummary(u,{
-        tier:wallet.tier,
+      const baseQuota=buildQuotaSummary(u,{
+        tier:baseWallet.tier,
         dailyUsedMicroUsd:qUsage?.dailyUsedMicroUsd||0,
         dailyTurns:qUsage?.dailyTurns||0,
         weeklyUsedMicroUsd:qUsage?.weeklyUsedMicroUsd||0,
         weeklyTurns:qUsage?.weeklyTurns||0,
-        topupMicroUsd:wallet.topupMicroUsd||0,
-        exempt:wallet.exempt,
+        topupMicroUsd:baseWallet.topupMicroUsd||0,
+        exempt:baseWallet.exempt,
         policy,
         windows:quotaBatch.windows,
       });
+      const live=u.role!=='guest'&&!baseWallet.exempt?liveBatch?.get(u.id):null;
+      const quota=live?this.applySub2ApiLiveQuota(baseQuota,live):baseQuota;
+      const wallet=live?{...baseWallet,topupUsd:live.balanceUsd,topupMicroUsd:live.balanceMicroUsd}:baseWallet;
       const harness=a?harnessKindFor(runtime,this.store,a.id):resolveUserHarness(this.store,u.id);
       const harnessOverride=userHarnessOverride(this.store,u.id);
       return {...u,assistantId:a?.id||null,assistantName:a?.name||null,harness,harnessOverride,defaultHarness:defaultHarnessKind(),

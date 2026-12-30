@@ -2,7 +2,7 @@ import os from 'node:os';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { assistantModel } from './models.js';
-import { calculateCostUsd, modelPricing, summarizePlatformCredits } from './credits.js';
+import { isShadowedBySub2Api, modelPricing, resolveCreditsScope, rowCostMicroUsd, summarizePlatformCredits } from './credits.js';
 import { RUNTIME_LIMITS } from './runtime-limits.js';
 import { resolveAgyAuthFile } from './adapters/agy-auth.js';
 
@@ -262,10 +262,22 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
       bucket.assistantMessages++;
     }
   }
-  const recentTokens = db.prepare(
-    'SELECT model, input_tokens, output_tokens, cached_read_tokens, cached_write_tokens, total_tokens, created_at FROM token_usage WHERE created_at>=?'
-  ).all(day14Start);
-  for (const row of recentTokens) {
+  const creditScope = resolveCreditsScope();
+  const sub2apiUsage = engine.managedUsageForPlatform?.({ sinceIso: creditScope.sinceIso }) || null;
+  const allLocalTokenRows = db.prepare(
+    'SELECT assistant_id, job_id, harness, model, input_tokens, output_tokens, cached_read_tokens, cached_write_tokens, thought_tokens, total_tokens, created_at FROM token_usage'
+  ).all();
+  const mergedTokenRows = [];
+  for (const row of allLocalTokenRows) {
+    if (isShadowedBySub2Api(row, sub2apiUsage)) continue;
+    mergedTokenRows.push(row);
+  }
+  if (sub2apiUsage?.reachable) {
+    for (const row of sub2apiUsage.rows) mergedTokenRows.push(row);
+  }
+
+  for (const row of mergedTokenRows) {
+    if (String(row.created_at || '') < day14Start) continue;
     const ms = Date.parse(row.created_at);
     if (!Number.isFinite(ms)) continue;
     const bucket = dailyMap.get(shanghaiDayKey(ms));
@@ -274,13 +286,7 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     bucket.inputTokens += Number(row.input_tokens) || 0;
     bucket.outputTokens += Number(row.output_tokens) || 0;
     bucket.cachedReadTokens += Number(row.cached_read_tokens) || 0;
-    bucket.costUsd += calculateCostUsd({
-      model: row.model,
-      inputTokens: Number(row.input_tokens) || 0,
-      cachedReadTokens: Number(row.cached_read_tokens) || 0,
-      cachedWriteTokens: Number(row.cached_write_tokens) || 0,
-      outputTokens: Number(row.output_tokens) || 0,
-    });
+    bucket.costUsd += rowCostMicroUsd(row) / 1_000_000;
   }
   const day14Key = shanghaiDayKey(now - 13 * 86400000);
   for (const row of db.prepare('SELECT day, COUNT(*) uv, COALESCE(SUM(views),0) pv FROM web_visits WHERE day>=? GROUP BY day').all(day14Key)) {
@@ -296,90 +302,84 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
     activeUsers: _activeSet.size,
   }));
 
-  // 4b. Token usage summary, per-user and per-model breakdown
-  const sumTokens = (since = null) => {
-    const sql = since
-      ? `SELECT COUNT(*) turns,
-          COALESCE(SUM(input_tokens), 0) inputTokens,
-          COALESCE(SUM(output_tokens), 0) outputTokens,
-          COALESCE(SUM(cached_read_tokens), 0) cachedReadTokens,
-          COALESCE(SUM(cached_write_tokens), 0) cachedWriteTokens,
-          COALESCE(SUM(thought_tokens), 0) thoughtTokens,
-          COALESCE(SUM(total_tokens), 0) totalTokens
-         FROM token_usage WHERE created_at>=?`
-      : `SELECT COUNT(*) turns,
-          COALESCE(SUM(input_tokens), 0) inputTokens,
-          COALESCE(SUM(output_tokens), 0) outputTokens,
-          COALESCE(SUM(cached_read_tokens), 0) cachedReadTokens,
-          COALESCE(SUM(cached_write_tokens), 0) cachedWriteTokens,
-          COALESCE(SUM(thought_tokens), 0) thoughtTokens,
-          COALESCE(SUM(total_tokens), 0) totalTokens
-         FROM token_usage`;
-    const r = since ? db.prepare(sql).get(since) : db.prepare(sql).get();
-    return {
-      turns: Number(r.turns) || 0,
-      inputTokens: Number(r.inputTokens) || 0,
-      outputTokens: Number(r.outputTokens) || 0,
-      cachedReadTokens: Number(r.cachedReadTokens) || 0,
-      cachedWriteTokens: Number(r.cachedWriteTokens) || 0,
-      thoughtTokens: Number(r.thoughtTokens) || 0,
-      totalTokens: Number(r.totalTokens) || 0,
-    };
+  // 4b. Token usage summary, per-user and per-model breakdown (unified wxbot + Sub2API managed keys)
+  const emptyTok = () => ({ turns: 0, inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 0 });
+  const addTok = (dst, r) => {
+    dst.turns += 1;
+    dst.inputTokens += Number(r.input_tokens) || 0;
+    dst.outputTokens += Number(r.output_tokens) || 0;
+    dst.cachedReadTokens += Number(r.cached_read_tokens) || 0;
+    dst.cachedWriteTokens += Number(r.cached_write_tokens) || 0;
+    dst.thoughtTokens += Number(r.thought_tokens) || 0;
+    dst.totalTokens += Number(r.total_tokens) || 0;
   };
-  const creditStats = summarizePlatformCredits(db, { todayStart, day7Start, day30Start });
-  const tokensTotal = { ...sumTokens(), credits: creditStats.totalCredits, costUsd: creditStats.totalCostUsd };
-  const tokensToday = { ...sumTokens(todayStart), credits: creditStats.todayCredits, costUsd: creditStats.todayCostUsd };
-  const tokens7d = { ...sumTokens(day7Start), credits: creditStats.last7dCredits, costUsd: creditStats.last7dCostUsd };
-  const tokens30d = { ...sumTokens(day30Start), credits: creditStats.last30dCredits, costUsd: creditStats.last30dCostUsd };
+  const aggTotal = emptyTok(), aggToday = emptyTok(), agg7d = emptyTok(), agg30d = emptyTok();
+  const tokenRowsByAssistant = new Map();
+  const modelAggMap = new Map();
+  for (const r of mergedTokenRows) {
+    const ts = String(r.created_at || '');
+    const isToday = ts >= todayStart;
+    const is7d = ts >= day7Start;
+    const is30d = ts >= day30Start;
+    addTok(aggTotal, r);
+    if (isToday) addTok(aggToday, r);
+    if (is7d) addTok(agg7d, r);
+    if (is30d) addTok(agg30d, r);
+
+    if (r.assistant_id) {
+      let a = tokenRowsByAssistant.get(r.assistant_id);
+      if (!a) {
+        a = {
+          assistant_id: r.assistant_id,
+          turns: 0, inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 0, totalTokens: 0,
+          todayTurns: 0, todayInputTokens: 0, todayOutputTokens: 0, todayCachedReadTokens: 0, todayTokens: 0,
+          last7dTurns: 0, last7dInputTokens: 0, last7dOutputTokens: 0, last7dCachedReadTokens: 0, last7dTokens: 0,
+          lastUsageAt: null,
+        };
+        tokenRowsByAssistant.set(r.assistant_id, a);
+      }
+      addTok(a, r);
+      if (isToday) {
+        a.todayTurns += 1;
+        a.todayInputTokens += Number(r.input_tokens) || 0;
+        a.todayOutputTokens += Number(r.output_tokens) || 0;
+        a.todayCachedReadTokens += Number(r.cached_read_tokens) || 0;
+        a.todayTokens += Number(r.total_tokens) || 0;
+      }
+      if (is7d) {
+        a.last7dTurns += 1;
+        a.last7dInputTokens += Number(r.input_tokens) || 0;
+        a.last7dOutputTokens += Number(r.output_tokens) || 0;
+        a.last7dCachedReadTokens += Number(r.cached_read_tokens) || 0;
+        a.last7dTokens += Number(r.total_tokens) || 0;
+      }
+      if (!a.lastUsageAt || ts > a.lastUsageAt) a.lastUsageAt = ts;
+    }
+
+    const mKey = String(r.model || 'unknown');
+    let m = modelAggMap.get(mKey);
+    if (!m) {
+      m = { model: mKey, ...emptyTok(), todayTokens: 0, last7dTokens: 0 };
+      modelAggMap.set(mKey, m);
+    }
+    addTok(m, r);
+    if (isToday) m.todayTokens += Number(r.total_tokens) || 0;
+    if (is7d) m.last7dTokens += Number(r.total_tokens) || 0;
+  }
+
+  const creditStats = summarizePlatformCredits(db, { todayStart, day7Start, day30Start, sub2apiUsage });
+  const tokensTotal = { ...aggTotal, credits: creditStats.totalCredits, costUsd: creditStats.totalCostUsd };
+  const tokensToday = { ...aggToday, credits: creditStats.todayCredits, costUsd: creditStats.todayCostUsd };
+  const tokens7d = { ...agg7d, credits: creditStats.last7dCredits, costUsd: creditStats.last7dCostUsd };
+  const tokens30d = { ...agg30d, credits: creditStats.last30dCredits, costUsd: creditStats.last30dCostUsd };
   const cacheDenominator = tokensTotal.inputTokens + tokensTotal.cachedReadTokens;
   const cacheHitRate = cacheDenominator
     ? Math.round((tokensTotal.cachedReadTokens / cacheDenominator) * 1000) / 10
     : 0;
 
-  const tokenRowsByAssistant = new Map(
-    db.prepare(`
-      SELECT assistant_id,
-        COUNT(*) turns,
-        COALESCE(SUM(input_tokens), 0) inputTokens,
-        COALESCE(SUM(output_tokens), 0) outputTokens,
-        COALESCE(SUM(cached_read_tokens), 0) cachedReadTokens,
-        COALESCE(SUM(cached_write_tokens), 0) cachedWriteTokens,
-        COALESCE(SUM(thought_tokens), 0) thoughtTokens,
-        COALESCE(SUM(total_tokens), 0) totalTokens,
-        COALESCE(SUM(CASE WHEN created_at>=? THEN 1 ELSE 0 END), 0) todayTurns,
-        COALESCE(SUM(CASE WHEN created_at>=? THEN input_tokens ELSE 0 END), 0) todayInputTokens,
-        COALESCE(SUM(CASE WHEN created_at>=? THEN output_tokens ELSE 0 END), 0) todayOutputTokens,
-        COALESCE(SUM(CASE WHEN created_at>=? THEN cached_read_tokens ELSE 0 END), 0) todayCachedReadTokens,
-        COALESCE(SUM(CASE WHEN created_at>=? THEN total_tokens ELSE 0 END), 0) todayTokens,
-        COALESCE(SUM(CASE WHEN created_at>=? THEN 1 ELSE 0 END), 0) last7dTurns,
-        COALESCE(SUM(CASE WHEN created_at>=? THEN input_tokens ELSE 0 END), 0) last7dInputTokens,
-        COALESCE(SUM(CASE WHEN created_at>=? THEN output_tokens ELSE 0 END), 0) last7dOutputTokens,
-        COALESCE(SUM(CASE WHEN created_at>=? THEN cached_read_tokens ELSE 0 END), 0) last7dCachedReadTokens,
-        COALESCE(SUM(CASE WHEN created_at>=? THEN total_tokens ELSE 0 END), 0) last7dTokens,
-        MAX(created_at) lastUsageAt
-      FROM token_usage
-      GROUP BY assistant_id
-    `).all(
-      todayStart, todayStart, todayStart, todayStart, todayStart,
-      day7Start, day7Start, day7Start, day7Start, day7Start
-    ).map(r => [r.assistant_id, r])
-  );
-
-  const tokensByModel = db.prepare(`
-    SELECT model,
-      COUNT(*) turns,
-      COALESCE(SUM(input_tokens), 0) inputTokens,
-      COALESCE(SUM(output_tokens), 0) outputTokens,
-      COALESCE(SUM(cached_read_tokens), 0) cachedReadTokens,
-      COALESCE(SUM(cached_write_tokens), 0) cachedWriteTokens,
-      COALESCE(SUM(thought_tokens), 0) thoughtTokens,
-      COALESCE(SUM(total_tokens), 0) totalTokens,
-      COALESCE(SUM(CASE WHEN created_at>=? THEN total_tokens ELSE 0 END), 0) todayTokens,
-      COALESCE(SUM(CASE WHEN created_at>=? THEN total_tokens ELSE 0 END), 0) last7dTokens
-    FROM token_usage
-    GROUP BY model
-    ORDER BY totalTokens DESC, turns DESC
-  `).all(todayStart, day7Start).map(r => {
+  const tokensByModel = [...modelAggMap.values()]
+    .sort((a, b) => b.totalTokens - a.totalTokens || b.turns - a.turns)
+    .map(r => {
     const cm = creditStats.byModel.get(String(r.model || 'unknown')) || { totalCredits: 0, todayCredits: 0, last7dCredits: 0 };
     const p = modelPricing(r.model);
     return {

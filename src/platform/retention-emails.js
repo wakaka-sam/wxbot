@@ -152,7 +152,7 @@ export class RetentionMailer {
             'SELECT COUNT(*) n FROM token_usage WHERE assistant_id=? AND created_at>=?'
           ).get(asst.id, prevWeekStart).n;
           if (prevTurns > 0) {
-            const summary = summarizeAssistantCredits(this.store.db, asst.id, { now });
+            const summary = engine.assistantCreditsFor ? engine.assistantCreditsFor(asst.id, { now }) : summarizeAssistantCredits(this.store.db, asst.id, { now });
             const q = engine.quotaForUser(u, now);
             const topModel = summary.monthByModel[0]?.model || 'gpt-6-luna';
             const ok = await this.sendTracked({

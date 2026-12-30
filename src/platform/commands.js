@@ -199,7 +199,7 @@ function perform(engine,id,command,requestId,now,source){
  }
  if(name==='usage'){
   const u=engine.store.user(a.user_id),tierAccess=resolveUserTierAccess(engine,engine.store,a.user_id),curModel=assistantModel(engine.store,id,runtime,tierAccess);
-  const summary=summarizeAssistantCredits(engine.store.db,id,{now});
+  const summary=engine.assistantCreditsFor?engine.assistantCreditsFor(id,{now}):summarizeAssistantCredits(engine.store.db,id,{now});
   const limit=RUNTIME_LIMITS.guestTurnLimit||30,used=u?.role==='guest'?engine.store.guestTurnsUsed(id):0;
   const w=engine.payments.walletSummary(u.id);
   const quota=engine.quotaForUser(u,now);
@@ -229,7 +229,7 @@ function perform(engine,id,command,requestId,now,source){
   const u=engine.store.user(a.user_id);
   const userLabel=u?.role==='guest'?'游客（尚未绑定账号）':(u?.username||'未知');
   const counts=engine.store.db.prepare('SELECT state,COUNT(*) n FROM outbox WHERE assistant_id=? GROUP BY state').all(id),count=state=>counts.find(r=>r.state===state)?.n||0;
-  const budget=connection?.replyBudget,active=runtime?.active,creditPreview=assistantCreditPreview(engine.store.db,id,{now}),quota=engine.quotaForUser(u,now);
+  const budget=connection?.replyBudget,active=runtime?.active,creditPreview=engine.assistantCreditPreviewFor?engine.assistantCreditPreviewFor(id,{now}):assistantCreditPreview(engine.store.db,id,{now}),quota=engine.quotaForUser(u,now);
   const rows=[
    ['用户名',userLabel],
    ['助手',a.name],

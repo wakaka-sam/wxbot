@@ -401,10 +401,36 @@ export function resolveCreditsScope({
 
 function matchesScope(row, scope) {
   const h = String(row.harness || '').toLowerCase();
+  if (h === 'sub2api') {
+    if (scope.harnesses && !scope.harnesses.has('codex') && !scope.harnesses.has('sub2api')) return false;
+    if (scope.sinceIso && String(row.created_at || '') < scope.sinceIso) return false;
+    return true;
+  }
   if (scope.harnesses && !scope.harnesses.has(h)) return false;
   const floorIso = h === 'agy' ? (scope.agySinceIso || scope.sinceIso) : scope.sinceIso;
   if (floorIso && String(row.created_at || '') < floorIso) return false;
   return true;
+}
+
+// Local SQLite Codex turns (excluding botmux) executed after a user was linked to Sub2API
+// are already billed verbatim in Sub2API managed-key usage_logs; skip them when merging
+// Sub2API managed rows so every request is counted exactly once.
+export function isShadowedBySub2Api(row, sub2apiUsage) {
+  if (!sub2apiUsage?.reachable) return false;
+  if (String(row.harness || '').toLowerCase() !== 'codex') return false;
+  if (String(row.job_id || '').startsWith('botmux:')) return false;
+  const linkedAt = (row.assistant_id && sub2apiUsage.linkedAtByAssistant?.get(row.assistant_id))
+    || (row.user_id && sub2apiUsage.linkedAtByUser?.get(row.user_id))
+    || null;
+  if (!linkedAt) return false;
+  return String(row.created_at || '') >= linkedAt;
+}
+
+export function rowCostMicroUsd(row, options = {}) {
+  if (row && typeof row.cost_micro_usd === 'number' && Number.isFinite(row.cost_micro_usd)) {
+    return Math.max(0, Math.round(row.cost_micro_usd));
+  }
+  return calculateCostMicroUsd(row, options);
 }
 
 function parseUsdEnv(raw, fallback) {
@@ -719,7 +745,7 @@ export const summarizeUserWeeklyQuota = (db, user, opts = {}) => {
   return summarizeUserQuota(db, user, { ...opts, tier });
 };
 
-export function assistantCreditPreview(db, assistantId, { now = Date.now(), overrides, since, harness, quotaSince } = {}) {
+export function assistantCreditPreview(db, assistantId, { now = Date.now(), overrides, since, harness, quotaSince, sub2apiUsage = null } = {}) {
   const { todayKey, monthKey, todayStart, monthStart, weekStart, weekRangeLabel, weekResetLabel, tomorrowResetLabel } = shanghaiBoundaries(now);
   const scope = resolveCreditsScope({ since, harness });
   const weeklySince = resolveWeeklyQuotaSince(quotaSince);
@@ -727,13 +753,17 @@ export function assistantCreditPreview(db, assistantId, { now = Date.now(), over
   const weekEffectiveSinceLabel = weeklySince && weeklySince.sinceIso > weekStart ? weeklySince.sinceLabel : null;
   const earliestWindow = weekStart < monthStart ? weekStart : monthStart;
   const floorStart = scope.sinceIso && scope.sinceIso > earliestWindow ? scope.sinceIso : earliestWindow;
-  const rows = db.prepare(
-    'SELECT harness, model, input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, total_tokens, created_at FROM token_usage WHERE assistant_id=? AND created_at>=?'
+  const localRows = db.prepare(
+    'SELECT assistant_id, job_id, harness, model, input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, total_tokens, created_at FROM token_usage WHERE assistant_id=? AND created_at>=?'
   ).all(assistantId, floorStart);
+  const extraRows = sub2apiUsage?.reachable
+    ? sub2apiUsage.rows.filter(r => r.assistant_id === assistantId && String(r.created_at || '') >= floorStart)
+    : [];
   let todayMicro = 0, weekMicro = 0, monthMicro = 0, todayTurns = 0, weekTurns = 0, monthTurns = 0;
-  for (const row of rows) {
+  for (const row of [...localRows, ...extraRows]) {
+    if (isShadowedBySub2Api(row, sub2apiUsage)) continue;
     if (!matchesScope(row, scope)) continue;
-    const micro = calculateCostMicroUsd(row, { overrides });
+    const micro = rowCostMicroUsd(row, { overrides });
     if (row.created_at >= monthStart) {
       monthMicro += micro;
       monthTurns += 1;
@@ -773,19 +803,22 @@ export function assistantCreditPreview(db, assistantId, { now = Date.now(), over
   };
 }
 
-export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), overrides, since, harness, quotaSince } = {}) {
+export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), overrides, since, harness, quotaSince, sub2apiUsage = null } = {}) {
   const { todayKey, monthKey, todayStart, monthStart, weekStart, weekRangeLabel, weekResetLabel, tomorrowResetLabel } = shanghaiBoundaries(now);
   const scope = resolveCreditsScope({ since, harness });
   const weeklySince = resolveWeeklyQuotaSince(quotaSince);
   const weekEffectiveStart = weeklySince && weeklySince.sinceIso > weekStart ? weeklySince.sinceIso : weekStart;
   const weekEffectiveSinceLabel = weeklySince && weeklySince.sinceIso > weekStart ? weeklySince.sinceLabel : null;
-  const rows = scope.sinceIso
+  const localRows = scope.sinceIso
     ? db.prepare(
-      'SELECT harness, model, input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, total_tokens, created_at FROM token_usage WHERE assistant_id=? AND created_at>=?'
+      'SELECT assistant_id, job_id, harness, model, input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, total_tokens, created_at FROM token_usage WHERE assistant_id=? AND created_at>=?'
     ).all(assistantId, scope.sinceIso)
     : db.prepare(
-      'SELECT harness, model, input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, total_tokens, created_at FROM token_usage WHERE assistant_id=?'
+      'SELECT assistant_id, job_id, harness, model, input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, total_tokens, created_at FROM token_usage WHERE assistant_id=?'
     ).all(assistantId);
+  const extraRows = sub2apiUsage?.reachable
+    ? sub2apiUsage.rows.filter(r => r.assistant_id === assistantId && (!scope.sinceIso || String(r.created_at || '') >= scope.sinceIso))
+    : [];
 
   const today = emptyBucket();
   const week = emptyBucket();
@@ -793,9 +826,10 @@ export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), o
   const total = emptyBucket();
   const monthModelMap = new Map();
 
-  for (const row of rows) {
+  for (const row of [...localRows, ...extraRows]) {
+    if (isShadowedBySub2Api(row, sub2apiUsage)) continue;
     if (!matchesScope(row, scope)) continue;
-    const microUsd = calculateCostMicroUsd(row, { overrides });
+    const microUsd = rowCostMicroUsd(row, { overrides });
     addToBucket(total, row, microUsd);
     if (row.created_at >= weekEffectiveStart) {
       addToBucket(week, row, microUsd);
@@ -859,23 +893,27 @@ export function summarizeAssistantCredits(db, assistantId, { now = Date.now(), o
   };
 }
 
-export function summarizePlatformCredits(db, { todayStart, day7Start, day30Start, overrides, since, harness } = {}) {
+export function summarizePlatformCredits(db, { todayStart, day7Start, day30Start, overrides, since, harness, sub2apiUsage = null } = {}) {
   const scope = resolveCreditsScope({ since, harness });
-  const rows = scope.sinceIso
+  const localRows = scope.sinceIso
     ? db.prepare(
-      'SELECT assistant_id, harness, model, input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, total_tokens, created_at FROM token_usage WHERE created_at>=?'
+      'SELECT assistant_id, job_id, harness, model, input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, total_tokens, created_at FROM token_usage WHERE created_at>=?'
     ).all(scope.sinceIso)
     : db.prepare(
-      'SELECT assistant_id, harness, model, input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, total_tokens, created_at FROM token_usage'
+      'SELECT assistant_id, job_id, harness, model, input_tokens, cached_read_tokens, cached_write_tokens, output_tokens, total_tokens, created_at FROM token_usage'
     ).all();
+  const extraRows = sub2apiUsage?.reachable
+    ? sub2apiUsage.rows.filter(r => !scope.sinceIso || String(r.created_at || '') >= scope.sinceIso)
+    : [];
 
   let totalMicro = 0, todayMicro = 0, last7dMicro = 0, last30dMicro = 0;
   const byAssistant = new Map();
   const byModel = new Map();
 
-  for (const row of rows) {
+  for (const row of [...localRows, ...extraRows]) {
+    if (isShadowedBySub2Api(row, sub2apiUsage)) continue;
     if (!matchesScope(row, scope)) continue;
-    const micro = calculateCostMicroUsd(row, { overrides });
+    const micro = rowCostMicroUsd(row, { overrides });
     totalMicro += micro;
     const isToday = todayStart && row.created_at >= todayStart;
     const is7d = day7Start && row.created_at >= day7Start;
