@@ -34,7 +34,7 @@ const invalid=message=>{throw new AppError(400,message);};
 function help(name='',{canSwitchModel=false}={}){
  const available=visibleCommands({canSwitchModel});
  name=name.replace(/^\//,'').toLowerCase();name=COMMAND_ALIASES[name]||name;
- if(name){const all=visibleCommands({canSwitchModel,includeHidden:true});const c=all.find(c=>c.name===name);if(!c)invalid('没有这个命令。发送 /help 查看常用命令。');return `${c.summary}\n用法：${c.usage}\n示例：${c.example}`+(name==='task'?'\nID 支持至少 8 位的唯一前缀，先用 /tasks 查询。run 会真实执行并发送结果，不改变原计划；cancel 取消整个规则，pause 暂停后可恢复。history 返回最近 3 次执行，带游标可翻页。':name==='stop'?'\n保留会话和文件；周期规则仍启用，暂停周期请用 /task ID pause。已经产生的外部操作不会撤销。':name==='remind'?'\n默认北京时间。m=分钟，h=小时，d=天。workdays 仅周一至周五，不判断法定节假日。正文原样发送，不调用模型。':name==='settings'?(canSwitchModel?'\n参数只读，不能通过 /settings 修改；切换模型请用 /model 与 /modellist。':'\n参数只读，不能通过 /settings 修改。'):name==='model'?'\n支持输入模型 ID、显示名或 /modellist 中的编号；/model default 恢复默认模型。切换不打断当前回复，从下一轮对话生效并保留上下文。':name==='modellist'?'\n默认缓存 5 分钟；加 refresh（/modellist refresh）可立即重新拉取，并展示各模型 OpenRouter 美元单价与解锁档位。':name==='effort'?`\n可选 low（低）、medium（中）、high（高）、xhigh（极高）或 default（当前默认：${formatEffortLabel(defaultReasoningEffort())}）；别名 /think。切换不打断当前回复，从下一轮生效。`:name==='feedback'?'\n直接将建议、Bug 或体验问题提交给管理员；别名 /fb。':name==='invite'?'\n获取专属邀请链接与邀请码：好友注册并绑定微信后，好友获赠 3 天标准月卡 Pro 体验，你获赠 +$3.00 永久加油包（每月上限 10 次）。':name==='usage'?'\n查看免费每日额度（$1.00/天）、月卡每周额度（Pro $20/周 · Max $50/周）、永久加油包余额及各模型美元消耗明细。别名：/quota、/credits。':name==='pay'?'\n查看标准月卡（¥29）、旗舰月卡（¥60）、永久加油包（¥15=$15）与闲鱼购码入口。别名：/recharge、/billing、/topup。':name==='redeem'?'\n输入月卡或加油包兑换码秒到账（支持直接粘贴整段闲鱼发货消息自动识别）。别名：/code、/cdk。':'');}
+ if(name){const all=visibleCommands({canSwitchModel,includeHidden:true});const c=all.find(c=>c.name===name);if(!c)invalid('没有这个命令。发送 /help 查看常用命令。');return `${c.summary}\n用法：${c.usage}\n示例：${c.example}`+(name==='task'?'\nID 支持至少 8 位的唯一前缀，先用 /tasks 查询。run 会真实执行并发送结果，不改变原计划；cancel 取消整个规则，pause 暂停后可恢复。history 返回最近 3 次执行，带游标可翻页。':name==='stop'?'\n保留会话和文件；周期规则仍启用，暂停周期请用 /task ID pause。已经产生的外部操作不会撤销。':name==='remind'?'\n默认北京时间。m=分钟，h=小时，d=天。workdays 仅周一至周五，不判断法定节假日。正文原样发送，不调用模型。':name==='settings'?(canSwitchModel?'\n参数只读，不能通过 /settings 修改；切换模型请用 /model 与 /modellist。':'\n参数只读，不能通过 /settings 修改。'):name==='model'?'\n支持输入模型 ID、显示名或 /modellist 中的编号；/model default 恢复默认模型。切换不打断当前回复，从下一轮对话生效并保留上下文。':name==='modellist'?'\n默认缓存 5 分钟；加 refresh（/modellist refresh）可立即重新拉取，并展示各模型 OpenRouter 美元单价与解锁档位。':name==='effort'?`\n可选 low（低）、medium（中）、high（高）、xhigh（极高）或 default（当前默认：${formatEffortLabel(defaultReasoningEffort())}）；别名 /think。切换不打断当前回复，从下一轮生效。`:name==='feedback'?'\n直接将建议、Bug 或体验问题提交给管理员；别名 /fb。':name==='invite'?'\n获取专属邀请链接与邀请码：好友注册并绑定微信后，好友获赠 3 天标准月卡 Pro 体验，你获赠 +$3.00 永久加油包（每月上限 10 次）。':name==='usage'?'\n查看免费每日额度（$1.00/天）、月卡每周额度（Pro $20/周 · Max $50/周）、永久加油包余额及各模型美元消耗明细。别名：/quota、/credits。':name==='pay'?'\n查看标准月卡（¥29）、旗舰月卡（¥60）、永久加油包（¥15=$15）与闲鱼购码入口。别名：/recharge、/billing、/topup。':name==='apikey'?'\n获取第三方工具（Codex CLI、Cursor、Cherry Studio、OpenAI SDK 等）直连所需的接口地址（Base URL）与 API Key，与当前账号共用同一份额度，无需访问其他网站。如 Key 泄露可发送 /apikey rotate（重置月卡 Key）或 /apikey rotate balance（重置加油包 Key）。别名：/key、/api。':name==='redeem'?'\n输入月卡或加油包兑换码秒到账（支持直接粘贴整段闲鱼发货消息自动识别）。别名：/code、/cdk。':'');}
  return '常用快捷命令\n'+available.map(c=>`/${c.displayName||c.name} — ${c.summary}`).join('\n')+'\n\n/help 命令名 查看示例；例如 /help remind。\n命令请单独发送，不携带附件。查询不会打断当前回复。\n如需把 / 开头的内容当普通聊天，使用双斜杠，例如 //status。';
 }
 function resolveTask(engine,id,ref){
@@ -196,6 +196,56 @@ function perform(engine,id,command,requestId,now,source){
   extra.push('已有兑换码直接发送：/redeem 兑换码');
   if(link)extra.push(`网页开通与兑换入口（30 分钟内有效）：\n${link}`);
   return {text:`月卡套餐与永久加油包\n当前状态：${memberLine}${topupLine}\n额度策略：${quotaLine}\n\n可选方案：\n${planLines}\n\n${extra.join('\n')}`};
+ }
+ if(name==='apikey'){
+  const u=engine.store.user(a.user_id);
+  if(!u||u.role==='guest'){
+   return {text:'游客账号暂不支持获取外部 API Key。请先发送 /account 绑定正式账号，绑定后即可在此获取第三方工具直连 Key。'};
+  }
+  if(!engine.sub2api?.enabled){
+   return {text:'当前服务暂未启用第三方工具 API Key 通道。'};
+  }
+  const w=engine.payments.walletSummary(u.id);
+  const parts=args?args.split(/\s+/).filter(Boolean):[];
+  const subCmd=(parts[0]||'').toLowerCase();
+  if(['rotate','reset','refresh','重置','刷新'].includes(subCmd)){
+   const targetArg=(parts[1]||'').toLowerCase();
+   const kind=['balance','bal','topup','余额','加油包'].includes(targetArg)
+    ?'balance'
+    :(['sub','plan','member','月卡','订阅'].includes(targetArg)?'ext_sub':(w.active?'ext_sub':'balance'));
+   const state=engine.sub2api.rotateManagedKey(u,kind,w);
+   const newKey=kind==='balance'?state.balKey:state.extSubKey;
+   const label=kind==='balance'?'永久加油包 API Key':'月卡直连 API Key';
+   return {text:`已重置你的${label}（旧 Key 已立即失效）：\n\n接口地址（Base URL）：\n${state.baseUrl}\n\n新 ${label}：\n${newKey}\n\n请及时更新你在第三方工具中的配置，勿泄露给他人。`};
+  }
+  if(!engine.sub2api.getLink(u.id)){
+   engine.sub2api.ensureUserLinked(u,w,{forceSync:true});
+  }
+  const state=engine.sub2api.getLiveState(u,w,{forceRefresh:true});
+  if(!state?.linked||!state.reachable){
+   return {text:'暂时无法读取你的 API Key，请稍后重试。'};
+  }
+  const quota=engine.quotaForUser(u,now);
+  const lines=[
+   '第三方工具直连 API Key（OpenAI 兼容协议）',
+   '可直接用于 Codex CLI、Cursor、Cherry Studio、OpenAI SDK 等，与本助手共用同一份额度。',
+   '',
+   `接口地址（Base URL）：${state.baseUrl}`,
+  ];
+  if(state.extSubKeyActive&&state.extSubKey){
+   const guardNote=state.extSubKeyPausedByGuard
+    ?`（当前上游高峰保护中${state.extGuard?.reset5hLabel||state.extGuard?.reset7dLabel?`，预计 ${state.extGuard.reset5hLabel||state.extGuard.reset7dLabel} 恢复`:''}）`
+    :'';
+   const usageNote=quota?.enabled&&!quota.exempt
+    ?`（${quota.tierLabel} · 本周期已用 ${formatUsd(quota.usedUsd,{smallPrecision:true})} / ${formatUsd(quota.limitUsd)}）`
+    :`（${w.tierLabel||'月卡会员'}）`;
+   lines.push('',`月卡直连 Key${usageNote}${guardNote}：`,state.extSubKey);
+  }else{
+   lines.push('',`月卡直连 Key：未解锁（升级标准月卡 Pro $20/7天 或旗舰月卡 Max $50/7天 后自动开启，发送 /pay 查看）`);
+  }
+  lines.push('',`永久加油包 Key（余额 ${formatUsd(state.balanceUsd)} · 不限周额）：`,state.balKey);
+  lines.push('','安全提示：Key 仅限本人使用；如怀疑泄露，发送 /apikey rotate 重置月卡 Key，或 /apikey rotate balance 重置加油包 Key。');
+  return {text:lines.join('\n')};
  }
  if(name==='usage'){
   const u=engine.store.user(a.user_id),tierAccess=resolveUserTierAccess(engine,engine.store,a.user_id),curModel=assistantModel(engine.store,id,runtime,tierAccess);

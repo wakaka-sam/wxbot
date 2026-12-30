@@ -23,7 +23,7 @@ import { describeMedia } from '../media.js';
 import { Downloads, handleDownloads } from '../downloads.js';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const publicFiles={'/router.js':['router.js','text/javascript; charset=utf-8'],'/markdown.js':['markdown.js','text/javascript; charset=utf-8'],'/organizer.js':['organizer.js','text/javascript; charset=utf-8'],'/workspace-tools.js':['workspace-tools.js','text/javascript; charset=utf-8'],'/webhooks.js':['webhooks.js','text/javascript; charset=utf-8'],'/billing.js':['billing.js','text/javascript; charset=utf-8'],'/task-templates.js':['../../src/platform/task-templates.js','text/javascript; charset=utf-8'],'/':['index.html','text/html; charset=utf-8'],'/commands.js':['commands.js','text/javascript; charset=utf-8'],'/command-catalog.js':['../../src/platform/command-catalog.js','text/javascript; charset=utf-8'],'/app.js':['app.js','text/javascript; charset=utf-8'],'/dashboard.js':['dashboard.js','text/javascript; charset=utf-8'],'/ops.js':['ops.js','text/javascript; charset=utf-8'],'/uploads.js':['uploads.js','text/javascript; charset=utf-8'],'/files.js':['files.js','text/javascript; charset=utf-8'],'/schedules.js':['schedules.js','text/javascript; charset=utf-8'],'/style.css':['style.css','text/css; charset=utf-8'],'/favicon.svg':['../favicon.svg','image/svg+xml']};
-const appRoutePatterns=[/^\/$/,/^\/(?:login|register|dashboard|schedules|todos|collections|files|history|notifications|webhooks|billing|pair|password|account)$/,/^\/admin\/ops$/,/^\/admin\/users$/,/^\/admin\/users\/[a-f0-9-]+(?:\/files)?$/i];
+const appRoutePatterns=[/^\/$/,/^\/(?:login|register|dashboard|schedules|todos|collections|files|history|notifications|webhooks|billing|apikey|pair|password|account)$/,/^\/admin\/ops$/,/^\/admin\/users$/,/^\/admin\/users\/[a-f0-9-]+(?:\/files)?$/i];
 const isAppRoute=p=>{const c=p.length>1?p.replace(/\/+$/,''):p;return appRoutePatterns.some(r=>r.test(c));};
 async function readLimitedBody(req,maxBytes,overMsg='请求体过大'){
  const declared=Number(req.headers['content-length']);
@@ -559,10 +559,28 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     }
     return send(200,{...overview,sub2api});
    }
-   if(path==='/api/payments/sub2api'){
+   if(path==='/api/payments/sub2api'||path==='/api/payments/apikey'){
     if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
-    const wallet=engine.payments.walletSummary(user.id);
-    return send(200,{sub2api:engine.sub2api.getLiveState(user,wallet,{forceRefresh:url.searchParams.get('refresh')==='1'})});
+    const rawWallet=engine.payments.walletSummary(user.id);
+    const autoProvision=path==='/api/payments/apikey'||url.searchParams.get('autoProvision')==='1';
+    if(autoProvision&&engine.sub2api.enabled&&user.role!=='guest'&&!engine.sub2api.getLink(user.id)){
+     try{engine.sub2api.ensureUserLinked(user,rawWallet,{forceSync:true});}catch{}
+    }
+    const sub2api=engine.sub2api.getLiveState(user,rawWallet,{forceRefresh:url.searchParams.get('refresh')==='1'});
+    const quota=engine.quotaForUser(user);
+    const wallet=rawWallet&&sub2api?.linked&&sub2api.reachable?{...rawWallet,topupUsd:sub2api.balanceUsd,topupMicroUsd:sub2api.balanceMicroUsd,sub2apiLinked:true}:rawWallet;
+    return send(200,{sub2api,quota,wallet,role:user.role,username:user.username});
+   }
+   if(path==='/api/payments/sub2api/rotate-key'||path==='/api/payments/apikey/rotate'){
+    if(req.method!=='POST')throw new AppError(405,'请求方法不支持');
+    if(user.role==='guest')throw new AppError(403,'游客账号请先绑定正式账号后再管理 API Key','GUEST_BIND_REQUIRED');
+    if(!engine.sub2api.enabled)throw new AppError(503,'外部 API Key 通道尚未启用');
+    auth.rate(`sub2api-rotate:${user.id}`,10,3600000);
+    const rawWallet=engine.payments.walletSummary(user.id);
+    const sub2api=engine.sub2api.rotateManagedKey(user,body.kind==='balance'?'balance':'ext_sub',rawWallet);
+    const quota=engine.quotaForUser(user);
+    const wallet=rawWallet&&sub2api?.linked&&sub2api.reachable?{...rawWallet,topupUsd:sub2api.balanceUsd,topupMicroUsd:sub2api.balanceMicroUsd,sub2apiLinked:true}:rawWallet;
+    return send(200,{ok:true,sub2api,quota,wallet});
    }
    if(path==='/api/payments/sub2api/provision'){
     if(req.method!=='POST')throw new AppError(405,'请求方法不支持');

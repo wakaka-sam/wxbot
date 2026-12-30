@@ -445,6 +445,21 @@ dialog{width:min(440px,calc(100vw - 32px));max-height:90dvh;overflow:auto;border
 .billing-sub2api-bind summary{cursor:pointer;color:#176848;font-weight:550;margin-bottom:6px}
 .billing-sub2api-bind .input-row{display:flex;gap:8px;align-items:center}
 .billing-sub2api-bind input{flex:1;min-width:0;font-size:12px}
+.apikey-dialog{max-width:620px;width:min(92vw,620px)}
+.apikey-body{display:grid;gap:12px;margin-top:12px}
+.apikey-card{padding:12px 14px;border-radius:12px;border:1px solid var(--border);background:var(--surface,#fff);display:grid;gap:8px}
+.apikey-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.apikey-card-head strong{font-size:14px}
+.apikey-card p{margin:0;font-size:12.5px;line-height:1.55}
+.apikey-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.apikey-info{display:grid;gap:4px;min-width:0;flex:1}
+.apikey-code{display:block;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;padding:7px 10px;border-radius:8px;background:#f4f6f4;border:1px solid #e2e8e2;color:#1f2920;overflow-wrap:anywhere;flex:1;min-width:180px}
+.apikey-row-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.apikey-guide{padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:#fafbfa;font-size:12.5px}
+.apikey-guide summary{cursor:pointer;font-weight:550;color:#242724}
+.apikey-guide-body{display:grid;gap:8px;margin-top:10px}
+.apikey-guide-body p{margin:0;font-size:12px;line-height:1.55}
+.apikey-snippet{margin:0;padding:10px 12px;border-radius:8px;background:#1e2320;color:#e7f2ea;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:1.55;overflow-x:auto;white-space:pre-wrap;word-break:break-all}
 .billing-admin-panel{margin-top:18px;border:1px solid #dfe5db;border-radius:12px;padding:10px 14px;background:#faf9f5}
 .billing-admin-panel summary{cursor:pointer;font-size:13.5px;font-weight:650;color:#242724}
 .billing-admin-body{margin-top:12px;display:grid;gap:12px}

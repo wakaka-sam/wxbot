@@ -23,6 +23,7 @@ test('parseRoute and buildRouteUrl round-trip all supported paths and query para
     ['/files', '?path=incoming&file=incoming%2Fa.pdf', { view: 'workspace', dialog: 'files', memory: false, filePath: 'incoming', file: 'incoming/a.pdf' }, '/files?path=incoming&file=incoming%2Fa.pdf'],
     ['/history', '?q=test', { view: 'workspace', dialog: 'history', q: 'test' }, '/history?q=test'],
     ['/notifications', '', { view: 'workspace', dialog: 'notifications' }, '/notifications'],
+    ['/apikey', '', { view: 'workspace', dialog: 'apikey' }, '/apikey'],
     ['/pair', '', { view: 'workspace', dialog: 'pair' }, '/pair'],
     ['/password', '', { view: 'workspace', dialog: 'password' }, '/password'],
     ['/login', '', { view: 'auth', tab: 'login' }, '/login'],
@@ -44,7 +45,7 @@ test('server serves index.html for SPA app routes and preserves 404 & cross-site
     const uid = randomUUID();
     for (const p of [
       '/', '/dashboard', '/dashboard/', '/admin/users', `/admin/users/${uid}`, `/admin/users/${uid}/files`,
-      '/schedules', '/todos', '/collections', '/files', '/history', '/notifications', '/pair', '/password', '/login', '/register',
+      '/schedules', '/todos', '/collections', '/files', '/history', '/notifications', '/apikey', '/pair', '/password', '/login', '/register',
     ]) {
       const res = await fetch(`${f.base}${p}`, { headers: { 'Sec-Fetch-Site': 'cross-site' } });
       assert.equal(res.status, 200, `GET ${p}`);

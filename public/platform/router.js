@@ -1,5 +1,5 @@
 const UUID_RE = /^[a-f0-9-]+$/i;
-const WORKSPACE_DIALOGS = new Set(['schedules', 'todos', 'collections', 'files', 'history', 'notifications', 'webhooks', 'billing', 'pair', 'password', 'account']);
+const WORKSPACE_DIALOGS = new Set(['schedules', 'todos', 'collections', 'files', 'history', 'notifications', 'webhooks', 'billing', 'apikey', 'pair', 'password', 'account']);
 const DASH_METRICS = new Set(['cost', 'messages', 'dau', 'uv', 'tokens']);
 const DASH_WINDOWS = new Set(['total', '7d', 'today']);
 const ADMIN_FILTERS = new Set(['all', 'active', 'inactive', 'connected', 'disconnected', 'offline']);
@@ -14,6 +14,7 @@ const DIALOG_TITLES = {
   notifications: '通知偏好',
   webhooks: '开放 Webhook',
   billing: '月卡与续费',
+  apikey: 'API Key',
   pair: '连接微信',
   password: '账号设置',
   account: '账号设置',

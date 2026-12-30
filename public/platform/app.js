@@ -94,7 +94,7 @@ const webhookManager={
  onLiveUpdate:()=>webhookManagerLazy.get()?.onLiveUpdate(),
  reset:()=>webhookManagerLazy.get()?.reset(),
 };
-const billingManagerLazy=lazyModule(async()=>(await import('./billing.js')).createBillingManager({api,toast,onPaid:()=>{if(user)void refreshList();}}));
+const billingManagerLazy=lazyModule(async()=>(await import('./billing.js')).createBillingManager({api,toast,onPaid:()=>{if(user)void refreshList();},onOpenApiKey:()=>{void navigate({view:'workspace',dialog:'apikey'});}}));
 const billingManager={
  open:(...args)=>billingManagerLazy.ensure().then(m=>m.open(...args)),
  reset:()=>billingManagerLazy.get()?.reset(),
@@ -109,6 +109,7 @@ $('#history-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(s
 $('#notifications-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'notifications'});});};
 $('#webhooks-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'webhooks'});});};
 $('#billing-open').onclick=()=>{setSidebar(false);if(!user){void navigate({view:'auth',tab:'login'});return;}void navigate({view:'workspace',dialog:'billing'});};
+$('#apikey-open').onclick=()=>{setSidebar(false);if(!user){void navigate({view:'auth',tab:'login'});return;}if(user.role==='guest'){toast('绑定正式账号后即可获取第三方工具直连 API Key');void navigate({view:'auth',tab:'register'});return;}void navigate({view:'workspace',dialog:'apikey'});};
 $('#invite-open').onclick=()=>{setSidebar(false);if(!user||user.role==='guest'){toast('绑定正式账号后即可获取专属邀请链接');void navigate({view:'auth',tab:'register'});return;}void openInviteDialog();};
 $('#billing-limit-topup').onclick=()=>{void navigate({view:'workspace',dialog:'billing'});};
 $('#quota-limit-view').onclick=()=>{void openUsageDialog();};
@@ -377,12 +378,12 @@ function render(){renderList();renderChat();}
 const canChat=()=>Boolean(selected?.active&&selected.connection?.phase==='connected'&&selected.connection?.account?.userId);
 function renderChat(){
  uploads.render();commandMenu.refresh();
- for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#billing-open','#invite-open','#todos-open','#collections-open'])$(s).hidden=!selected||readOnly||mode!=='workspace';
+ for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#billing-open','#apikey-open','#invite-open','#todos-open','#collections-open'])$(s).hidden=!selected||readOnly||mode!=='workspace';
  renderAdminDetail();renderUsageCard();$('#files-open').hidden=!selected;const empty=!selected;$('#chat-empty').hidden=!empty;$('#chat-content').hidden=empty;
  if(mode==='dashboard'){$('#chat-title').textContent='数据看板';$('#chat-subtitle').textContent='仅管理员可见 · 运营与运行监控';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;$('#quota-limit-gate').hidden=true;updateGuestBanner(null);return;}
  if(mode==='ops'){$('#chat-title').textContent='运营平台';$('#chat-subtitle').textContent='仅管理员可见 · 微信站内信发送与投递追踪';$('#files-open').hidden=true;$('#pair-open').hidden=true;$('#rename-open').hidden=true;$('#chat-controls').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;$('#quota-limit-gate').hidden=true;updateGuestBanner(null);return;}
  if(!user&&mode==='workspace'){
-  for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#billing-open','#todos-open','#collections-open'])$(s).hidden=false;
+  for(const s of ['#schedules-open','#history-open','#notifications-open','#webhooks-open','#billing-open','#apikey-open','#todos-open','#collections-open'])$(s).hidden=false;
   $('#files-open').hidden=false;$('#chat-empty').hidden=true;$('#chat-content').hidden=false;
   $('#readonly-banner').hidden=true;$('#guest-limit-gate').hidden=true;$('#billing-limit-gate').hidden=true;$('#quota-limit-gate').hidden=true;$('#chat-controls').hidden=true;$('#rename-open').hidden=true;
   $('#chat-title').textContent='我的助手';$('#chat-subtitle').textContent='未连接微信';
@@ -507,7 +508,182 @@ function renderUsageCard(){
  const sub=q?.enabled?(q.exempt?priceStr:q.exceeded?`已用完 · ${q.resetLabel} 重置`:`剩 ${fmtUsdShort(q.periodRemainingUsd)}${topupStr}`):priceStr;
  $('#usage-rate').textContent=`${sub} · 点击查看明细`;
 }
-async function openInviteDialog(){
+  const copyKeyText=async(text,label)=>{
+   if(!text)return;
+   try{await navigator.clipboard.writeText(text);toast(`已复制${label}`);}
+   catch{
+    const ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.opacity='0';document.body.append(ta);ta.select();
+    try{document.execCommand('copy');toast(`已复制${label}`);}catch{toast('复制失败，请手动选中复制');}finally{ta.remove();}
+   }
+  };
+  let apiKeyRevealed={ext_sub:false,balance:false};
+  async function loadApiKeyDialog({refresh=false}={}){
+   const badge=$('#apikey-tier-badge'),main=$('#apikey-quota-main'),sub=$('#apikey-quota-sub'),errEl=$('#apikey-error'),body=$('#apikey-body');
+   if(!body)return;
+   errEl.hidden=true;errEl.textContent='';
+   if(!body.childNodes.length){main.textContent='加载中…';sub.textContent='';}
+   try{
+    const data=await api(`/payments/apikey${refresh?'?refresh=1':''}`);
+    const s2=data.sub2api,q=data.quota,w=data.wallet;
+    badge.textContent=w?.exempt?'白名单不限额':(w?.tierLabel||'免费版');
+    if(q?.enabled&&!q.exempt){
+     const periodTxt=q.period==='daily'?'今日':'本周期';
+     main.textContent=`${periodTxt}已用 $${Number(q.usedUsd||0).toFixed(2)} / $${Number(q.limitUsd||0).toFixed(2)}`;
+     sub.textContent=`剩余 $${Number(q.periodRemainingUsd||0).toFixed(2)}${q.topupUsd>0?` · 永久加油包 $${Number(q.topupUsd).toFixed(2)}`:''}${q.resetLabel?` · ${q.resetLabel} 重置`:''}`;
+    }else if(q?.exempt){
+     main.textContent='白名单不限额';
+     sub.textContent=s2?.balanceUsd>0?`永久余额 $${Number(s2.balanceUsd).toFixed(2)}`:'可直接用于第三方工具';
+    }else{
+     main.textContent=w?.tierLabel||'免费版';
+     sub.textContent=s2?.balanceUsd>0?`永久加油包余额 $${Number(s2.balanceUsd).toFixed(2)}`:'';
+    }
+    if(!s2?.enabled){
+     body.replaceChildren(node('p','muted','当前服务暂未启用第三方工具 API Key 通道。'));
+     return;
+    }
+    if(!s2.linked||!s2.reachable){
+     const box=node('div','apikey-card');
+     box.append(node('p','muted','暂时未能读取你的专属 API Key，请点击刷新重试。'));
+     body.replaceChildren(box);
+     return;
+    }
+    const items=[];
+    // 1. Base URL card
+    const urlCard=node('div','apikey-card');
+    const urlRow=node('div','apikey-row');
+    const urlInfo=node('div','apikey-info');
+    urlInfo.append(node('strong','','接口地址（Base URL · OpenAI 兼容协议）'),node('code','apikey-code',s2.baseUrl));
+    const urlBtn=node('button','secondary','复制地址');urlBtn.type='button';urlBtn.onclick=()=>void copyKeyText(s2.baseUrl,'接口地址');
+    urlRow.append(urlInfo,urlBtn);
+    urlCard.append(urlRow);
+    items.push(urlCard);
+
+    const buildKeyCard=({title,desc,key,masked,kind,statusText,statusTone,locked,lockedDesc})=>{
+     const card=node('div','apikey-card');
+     const head=node('div','apikey-card-head');
+     head.append(node('strong','',title));
+     if(statusText){
+      const st=node('span',`billing-order-status ${statusTone||'is-completed'}`,statusText);
+      head.append(st);
+     }
+     card.append(head);
+     if(desc)card.append(node('p','muted',desc));
+     if(locked){
+      const row=node('div','apikey-row');
+      row.append(node('p','muted',lockedDesc||'升级标准月卡 Pro 或旗舰月卡 Max 后自动解锁。'));
+      const upBtn=node('button','primary','升级套餐解锁');upBtn.type='button';
+      upBtn.onclick=()=>{void navigate({view:'workspace',dialog:'billing'});};
+      row.append(upBtn);
+      card.append(row);
+      return card;
+     }
+     const row=node('div','apikey-row');
+     const codeEl=node('code','apikey-code',apiKeyRevealed[kind]?key:(masked||key));
+     const acts=node('div','apikey-row-actions');
+     const toggleBtn=node('button','text-button',apiKeyRevealed[kind]?'隐藏':'显示');toggleBtn.type='button';
+     toggleBtn.onclick=()=>{apiKeyRevealed[kind]=!apiKeyRevealed[kind];codeEl.textContent=apiKeyRevealed[kind]?key:(masked||key);toggleBtn.textContent=apiKeyRevealed[kind]?'隐藏':'显示';};
+     const copyBtn=node('button','primary','复制 Key');copyBtn.type='button';
+     copyBtn.onclick=()=>void copyKeyText(key,`${title}（请妥善保管，勿泄露）`);
+     const rotBtn=node('button','secondary','重置');rotBtn.type='button';
+     rotBtn.onclick=async()=>{
+      if(!confirm(`确认重置「${title}」吗？重置后旧 Key 会立即失效，已在第三方工具中配置的旧 Key 需要同步替换。`))return;
+      rotBtn.disabled=true;errEl.hidden=true;
+      try{
+       await api('/payments/apikey/rotate',{kind});
+       apiKeyRevealed[kind]=true;
+       toast(`已生成新的${title}，旧 Key 已失效`);
+       await loadApiKeyDialog({refresh:true});
+      }catch(e){errEl.hidden=false;errEl.textContent=e.message||'重置失败';}
+      finally{rotBtn.disabled=false;}
+     };
+     acts.append(toggleBtn,copyBtn,rotBtn);
+     row.append(codeEl,acts);
+     card.append(row);
+     return card;
+    };
+
+    // 2. Monthly Subscription API Key
+    const guardReset=s2.extGuard?.reason==='upstream_7d_high'?s2.extGuard?.reset7dLabel:(s2.extGuard?.reset5hLabel||s2.extGuard?.reset7dLabel);
+    const subStatus=s2.extSubKeyActive
+     ?(s2.extSubKeyPausedByGuard?`高峰保护中${guardReset?` · 预计 ${guardReset} 恢复`:''}`:'已启用')
+     :'未解锁';
+    items.push(buildKeyCard({
+     title:'月卡订阅 API Key',
+     desc:s2.extSubKeyActive
+      ?(s2.extSubKeyPausedByGuard?'当前上游通道处于高峰保护期，外部直连暂缓（微信与网页助手不受影响）。':'Pro / Max 订阅专属，直接消耗你的月卡周期额度，与微信/网页助手共用同一额度池。')
+      :'',
+     key:s2.extSubKey,
+     masked:s2.extSubKeyMasked,
+     kind:'ext_sub',
+     statusText:subStatus,
+     statusTone:s2.extSubKeyActive?(s2.extSubKeyPausedByGuard?'is-pending':'is-completed'):'is-pending',
+     locked:!s2.extSubKeyActive||!s2.extSubKey,
+     lockedDesc:'升级标准月卡 Pro（$20 / 7天）或旗舰月卡 Max（$50 / 7天）后自动解锁，与微信/网页助手共用完整周期额度。',
+    }));
+
+    // 3. Permanent Balance API Key
+    items.push(buildKeyCard({
+     title:'永久加油包 API Key',
+     desc:`按你的永久加油包余额（当前 $${Number(s2.balanceUsd||0).toFixed(2)}）实时扣费，不限周期上限；所有正式账号均可用。`,
+     key:s2.balKey,
+     masked:s2.balKeyMasked,
+     kind:'balance',
+     statusText:`余额 $${Number(s2.balanceUsd||0).toFixed(2)}`,
+     statusTone:s2.balanceUsd>0?'is-completed':'is-pending',
+     locked:false,
+    }));
+
+    // 4. Quick-start guide for third-party tools
+    const guide=node('details','apikey-guide');
+    guide.append(node('summary','','第三方工具快速配置说明（Cursor / Cherry Studio / Codex CLI / OpenAI SDK）'));
+    const activeKeyForSample=(s2.extSubKeyActive&&s2.extSubKey)?s2.extSubKey:s2.balKey;
+    const sampleText=`export OPENAI_BASE_URL="${s2.baseUrl}"\nexport OPENAI_API_KEY="${activeKeyForSample}"\n# 推荐模型：gpt-6-luna / gpt-6.1-terra / gpt-6.2-sol / gpt-6.3-astra`;
+    const guideBody=node('div','apikey-guide-body');
+    guideBody.append(
+     node('p','muted','1. 在 Cursor / Cherry Studio / 沉浸式翻译等工具中选择 OpenAI 兼容接口，分别填入上方「接口地址（Base URL）」与你的 API Key。'),
+     node('p','muted','2. 命令行或 OpenAI SDK 可直接配置环境变量（微信端也可随时发送 /apikey 查看或 /apikey rotate 重置）：'),
+     node('pre','apikey-snippet',sampleText)
+    );
+    const copyEnvBtn=node('button','secondary','一键复制环境变量');copyEnvBtn.type='button';
+    copyEnvBtn.onclick=()=>void copyKeyText(sampleText,'环境变量配置');
+    guideBody.append(copyEnvBtn);
+    guide.append(guideBody);
+    items.push(guide);
+
+    // 5. Low-key legacy key migration option
+    const bindDetails=node('details','billing-sub2api-bind');
+    bindDetails.append(node('summary','','已有历史旧 Key 账号？粘贴原 Key 合并余额'));
+    const bindForm=document.createElement('form');bindForm.className='input-row';
+    const bindInput=document.createElement('input');bindInput.type='password';bindInput.autocomplete='off';bindInput.placeholder='粘贴你原有的有效 sk-... Key';
+    const bindBtn=node('button','secondary','校验并合并');bindBtn.type='submit';
+    bindForm.onsubmit=async e=>{
+     e.preventDefault();
+     const rawKey=bindInput.value.trim();if(!rawKey)return;
+     bindBtn.disabled=true;errEl.hidden=true;
+     try{
+      await api('/payments/sub2api/bind-key',{apiKey:rawKey});
+      bindInput.value='';toast('已成功合并旧账号与余额');
+      await loadApiKeyDialog({refresh:true});
+      void refreshList();
+     }catch(err){errEl.hidden=false;errEl.textContent=err.message||'绑定失败';}
+     finally{bindBtn.disabled=false;}
+    };
+    bindForm.append(bindInput,bindBtn);bindDetails.append(bindForm);
+    items.push(bindDetails);
+
+    body.replaceChildren(...items);
+   }catch(e){
+    errEl.hidden=false;errEl.textContent=e.message||'读取 API Key 失败';
+   }
+  }
+  async function openApiKeyDialog(){
+   const dlg=$('#apikey-dialog');if(!dlg)return;
+   apiKeyRevealed={ext_sub:false,balance:false};
+   if(!dlg.open)dlg.showModal();
+   await loadApiKeyDialog({refresh:false});
+  }
+  if($('#apikey-refresh'))$('#apikey-refresh').onclick=()=>void loadApiKeyDialog({refresh:true});
+  async function openInviteDialog(){
  const dlg=$('#invite-dialog'),codeEl=$('#invite-code'),statsEl=$('#invite-stats'),urlEl=$('#invite-url-preview'),recentEl=$('#invite-recent'),copyBtn=$('#invite-copy-link');
  if(!dlg)return;
  codeEl.textContent='加载中…';statsEl.textContent='';urlEl.textContent='';recentEl.replaceChildren();
@@ -987,7 +1163,7 @@ async function applyRoute(route,{fromPopState=false}={}){
     void billingManager.open({token:route.billingToken});
     router.setTitle(routeTitle(route));return;
    }
-   if(route.dialog==='password'||route.dialog==='account'||route.dialog==='billing'){
+   if(route.dialog==='password'||route.dialog==='account'||route.dialog==='billing'||route.dialog==='apikey'){
     pendingRoute=route;openAccount(false);router.sync({view:'auth',tab:'login'},{replace:true,title:routeTitle({view:'auth',tab:'login'})});return;
    }
    const ok=await ensureGuestSession();
@@ -1100,11 +1276,16 @@ async function applyRoute(route,{fromPopState=false}={}){
  }
 
  const dlg=route.dialog||null;
- const keepMap={schedules:'schedules-dialog',todos:'organizer-dialog',collections:'organizer-dialog',files:'files-dialog',history:'history-dialog',notifications:'notifications-dialog',webhooks:'webhooks-dialog',billing:'billing-dialog',pair:'pair-dialog',password:'password-dialog',account:'password-dialog'};
+ const keepMap={schedules:'schedules-dialog',todos:'organizer-dialog',collections:'organizer-dialog',files:'files-dialog',history:'history-dialog',notifications:'notifications-dialog',webhooks:'webhooks-dialog',billing:'billing-dialog',apikey:'apikey-dialog',pair:'pair-dialog',password:'password-dialog',account:'password-dialog'};
  closeAllDialogs(dlg?keepMap[dlg]:null);
  if(!dlg){router.setTitle(routeTitle(route,{assistantName:selected?.name}));return;}
  if(dlg==='billing'){
   void billingManager.open({token:route.billingToken||null});
+  router.setTitle(routeTitle(route));return;
+ }
+ if(dlg==='apikey'){
+  if(user.role==='guest'){toast('绑定正式账号后即可获取第三方工具直连 API Key');router.sync({view:'workspace',dialog:null},{replace:true});router.setTitle(routeTitle({view:'workspace',dialog:null},{assistantName:selected?.name}));return;}
+  void openApiKeyDialog();
   router.setTitle(routeTitle(route));return;
  }
  if(dlg==='password'||dlg==='account'){
@@ -1144,7 +1325,7 @@ async function navigate(route,{replace=false}={}){
  await applyRoute(route,{fromPopState:false});
 }
 
-for(const [elId,expected] of [['files-dialog','files'],['schedules-dialog','schedules'],['organizer-dialog',null],['history-dialog','history'],['notifications-dialog','notifications'],['webhooks-dialog','webhooks'],['billing-dialog','billing'],['pair-dialog','pair'],['password-dialog',null]]){
+for(const [elId,expected] of [['files-dialog','files'],['schedules-dialog','schedules'],['organizer-dialog',null],['history-dialog','history'],['notifications-dialog','notifications'],['webhooks-dialog','webhooks'],['billing-dialog','billing'],['apikey-dialog','apikey'],['pair-dialog','pair'],['password-dialog',null]]){
  const dlg=document.getElementById(elId);
  dlg.addEventListener('close',()=>{
   if(dlg.open)return;

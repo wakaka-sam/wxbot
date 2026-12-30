@@ -837,6 +837,60 @@ export class Sub2ApiBridge {
     return this.getLiveState(wxUser, wallet, { forceRefresh: true });
   }
 
+  rotateManagedKey(wxUser, kind = 'ext_sub', wallet = null) {
+    if (!this.enabled) throw new AppError(503, '外部 API Key 通道尚未启用');
+    if (!wxUser || wxUser.role === 'guest') {
+      throw new AppError(403, '游客账号请先绑定正式账号后再管理 API Key', 'GUEST_BIND_REQUIRED');
+    }
+    const targetKind = kind === 'balance' ? 'balance' : 'ext_sub';
+    let link = this.getLink(wxUser.id);
+    if (!link) {
+      link = this.ensureUserLinked(wxUser, wallet, { forceSync: true });
+    }
+    if (!link) throw new AppError(503, '暂时无法初始化 API Key，请稍后重试');
+    if (targetKind === 'ext_sub' && link.active_tier === 'free') {
+      throw new AppError(403, '月卡直连 API Key 仅支持 Pro / Max 订阅用户，请先升级套餐', 'SUBSCRIPTION_REQUIRED');
+    }
+
+    const oldKey = targetKind === 'balance' ? link.bal_key : link.ext_sub_key;
+    const col = targetKind === 'balance' ? 'bal_key' : 'ext_sub_key';
+    const newKey = generateSub2ApiKey();
+    const ts = nowIso();
+
+    const updated = this.queryJson(`
+      UPDATE api_keys
+      SET key = ${sqlStr(newKey)}, updated_at = now()
+      WHERE key = ${sqlStr(oldKey)}
+        AND user_id = ${sqlInt(link.sub2api_user_id)}
+        AND deleted_at IS NULL
+      RETURNING row_to_json(api_keys);
+    `);
+    if (!updated?.id) {
+      // Key row missing upstream; re-provision cleanly and retry rotation once.
+      link = this.ensureUserLinked(wxUser, wallet, { forceSync: true });
+      const retryOld = targetKind === 'balance' ? link.bal_key : link.ext_sub_key;
+      const retryUpdated = this.queryJson(`
+        UPDATE api_keys
+        SET key = ${sqlStr(newKey)}, updated_at = now()
+        WHERE key = ${sqlStr(retryOld)}
+          AND user_id = ${sqlInt(link.sub2api_user_id)}
+          AND deleted_at IS NULL
+        RETURNING row_to_json(api_keys);
+      `);
+      if (!retryUpdated?.id) throw new AppError(502, '重置 API Key 失败，请稍后重试');
+    }
+
+    this.db.prepare(`UPDATE sub2api_links SET ${col}=?, updated_at=? WHERE user_id=?`).run(newKey, ts, wxUser.id);
+    try {
+      this.db.prepare('UPDATE sub2api_ext_guard_paused SET api_key=? WHERE api_key=?').run(newKey, oldKey);
+    } catch {}
+
+    this.evictKeys([oldKey, newKey]);
+    this.invalidateCache(wxUser.id);
+    this.store.audit(wxUser.id, 'sub2api-key-rotated', `${targetKind}:${maskKey(newKey)}`);
+    return this.getLiveState(wxUser, wallet, { forceRefresh: true });
+  }
+
   syncRedeemMembership(wxUser, { tier, planExpiresAt }) {
     if (!this.enabled || !wxUser || wxUser.role === 'guest') return null;
     const wallet = {

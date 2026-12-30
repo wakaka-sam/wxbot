@@ -106,6 +106,18 @@ function createFakeSub2ApiPg() {
       });
     }
 
+    // 5c. Rotate single API key (UPDATE api_keys SET key = newKey ... WHERE key = oldKey RETURNING ...)
+    m = s.match(/UPDATE api_keys\s+SET key = '([^']+)'[\s\S]*?WHERE key = '([^']+)'[\s\S]*?AND user_id = (\d+)/);
+    if (m) {
+      const [, newKey, oldKey, uidStr] = m;
+      const rec = apiKeys.get(oldKey);
+      if (!rec || rec.user_id !== Number(uidStr)) return '';
+      apiKeys.delete(oldKey);
+      const next = { ...rec, id: rec.id || 999, key: newKey };
+      apiKeys.set(newKey, next);
+      return JSON.stringify(next);
+    }
+
     // 6a. Batch live state query (getBatchLiveState)
     if (s.includes('AS sub2api_user_id') && s.includes('AS subs') && s.includes('WHERE u.id IN (')) {
       const ids = (s.match(/WHERE u\.id IN \(([^)]+)\)/)?.[1] || '').split(',').map(x => Number(x.trim())).filter(Boolean);
@@ -687,6 +699,74 @@ test('统一计费单一真源：运营平台、看板与 /usage 合并 Sub2API 
     assert.equal(creditsSummary.total.costUsd, 22);
     assert.equal(creditsSummary.monthByModel[0].model, 'gpt-6.3-astra');
     assert.equal(creditsSummary.monthByModel[0].costUsd, 15);
+  } finally {
+    await f.close();
+  }
+});
+
+test('/apikey 命令与 GET/POST /api/payments/apikey 支持自动开通、查看复制与重置月卡/加油包 Key（无需访问外部网站）', async () => {
+  const f = await fixture();
+  try {
+    const fakePg = createFakeSub2ApiPg();
+    const evicted = [];
+    const bridge = new Sub2ApiBridge(f.app.store, {
+      env: { PLATFORM_SUB2API_SYNC: '1' },
+      pgRunner: fakePg.runner,
+      redisEvictor: keys => evicted.push(...keys),
+    });
+    f.app.engine.sub2api = bridge;
+
+    const alice = await register(f, 'alice');
+    const aid = await create(alice, '爱丽丝助手');
+    const aliceUser = f.app.store.userByName('alice');
+    const adminUser = f.app.store.userByName('admin');
+
+    // 1. Free user calling GET /api/payments/apikey auto-provisions link, gets balKey, extSubKey locked
+    const freeRes = await alice.request('/api/payments/apikey');
+    assert.equal(freeRes.status, 200);
+    assert.equal(freeRes.data.sub2api.linked, true);
+    assert.equal(freeRes.data.sub2api.extSubKeyActive, false);
+    assert.ok(freeRes.data.sub2api.balKey.startsWith('sk-'));
+
+    // Free user cannot rotate ext_sub key
+    const freeRotSub = await alice.request('/api/payments/apikey/rotate', { kind: 'ext_sub' });
+    assert.equal(freeRotSub.status, 403);
+
+    // 2. Upgrade Alice to Pro -> /apikey command returns Base URL + active monthly key + balance key
+    const adj = f.app.engine.payments.adminAdjustWallet(adminUser, aliceUser.id, { days: 30, tier: 'pro' });
+    bridge.ensureUserLinked(aliceUser, adj.wallet, { forceSync: true });
+    const proRes = await alice.request('/api/payments/apikey?refresh=1');
+    assert.equal(proRes.status, 200);
+    assert.equal(proRes.data.sub2api.extSubKeyActive, true);
+    const oldSubKey = proRes.data.sub2api.extSubKey;
+    const oldBalKey = proRes.data.sub2api.balKey;
+    assert.ok(oldSubKey.startsWith('sk-'));
+
+    const cmdGet = await alice.request(`/api/assistants/${aid}/messages`, { text: '/key' });
+    assert.equal(cmdGet.status, 202);
+    assert.match(cmdGet.data.reply.text, /第三方工具直连 API Key/);
+    assert.ok(cmdGet.data.reply.text.includes(oldSubKey));
+    assert.ok(cmdGet.data.reply.text.includes(oldBalKey));
+    assert.doesNotMatch(cmdGet.data.reply.text, /访问 sub2api/i);
+
+    // 3. Rotate monthly key via POST /api/payments/apikey/rotate -> old key replaced & evicted
+    const rotRes = await alice.request('/api/payments/apikey/rotate', { kind: 'ext_sub' });
+    assert.equal(rotRes.status, 200);
+    const newSubKey = rotRes.data.sub2api.extSubKey;
+    assert.notEqual(newSubKey, oldSubKey);
+    assert.ok(newSubKey.startsWith('sk-'));
+    assert.ok(evicted.includes(oldSubKey));
+    assert.ok(evicted.includes(newSubKey));
+    assert.equal(fakePg.apiKeys.has(oldSubKey), false);
+    assert.equal(fakePg.apiKeys.has(newSubKey), true);
+
+    // 4. Rotate balance key via /apikey rotate balance command
+    const cmdRotBal = await alice.request(`/api/assistants/${aid}/messages`, { text: '/apikey rotate balance' });
+    assert.equal(cmdRotBal.status, 202);
+    assert.match(cmdRotBal.data.reply.text, /已重置你的永久加油包 API Key/);
+    const afterBal = bridge.getLink(aliceUser.id).bal_key;
+    assert.notEqual(afterBal, oldBalKey);
+    assert.ok(cmdRotBal.data.reply.text.includes(afterBal));
   } finally {
     await f.close();
   }
