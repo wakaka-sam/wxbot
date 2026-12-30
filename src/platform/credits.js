@@ -357,28 +357,36 @@ export function formatCredits(count) {
   return `${Math.max(0, Math.round(Number(count) || 0)).toLocaleString('zh-CN')} 点`;
 }
 
+function parseSinceSpec(raw) {
+  const s = String(raw || '').trim();
+  if (!s || ['all', 'none', 'off', '0'].includes(s.toLowerCase())) return { iso: null, label: null };
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const utcMidnight = Date.parse(`${s}T00:00:00.000Z`);
+    if (Number.isFinite(utcMidnight)) {
+      return { iso: new Date(utcMidnight - SHANGHAI_OFFSET_MS).toISOString(), label: s };
+    }
+  } else {
+    const parsed = Date.parse(s);
+    if (Number.isFinite(parsed)) {
+      return {
+        iso: new Date(parsed).toISOString(),
+        label: new Date(parsed + SHANGHAI_OFFSET_MS).toISOString().slice(0, 10),
+      };
+    }
+  }
+  return { iso: null, label: null };
+}
+
 export function resolveCreditsScope({
   since = process.env.PLATFORM_CREDITS_SINCE,
+  agySince = process.env.PLATFORM_AGY_CREDITS_SINCE,
   harness = process.env.PLATFORM_CREDITS_HARNESS,
 } = {}) {
   const rawSince = since === undefined ? DEFAULT_CREDITS_SINCE : String(since || '').trim();
-  let sinceIso = null;
-  let sinceLabel = null;
-  if (rawSince && rawSince.toLowerCase() !== 'all' && rawSince.toLowerCase() !== 'none') {
-    if (/^\d{4}-\d{2}-\d{2}$/.test(rawSince)) {
-      const utcMidnight = Date.parse(`${rawSince}T00:00:00.000Z`);
-      if (Number.isFinite(utcMidnight)) {
-        sinceIso = new Date(utcMidnight - SHANGHAI_OFFSET_MS).toISOString();
-        sinceLabel = rawSince;
-      }
-    } else {
-      const parsed = Date.parse(rawSince);
-      if (Number.isFinite(parsed)) {
-        sinceIso = new Date(parsed).toISOString();
-        sinceLabel = new Date(parsed + SHANGHAI_OFFSET_MS).toISOString().slice(0, 10);
-      }
-    }
-  }
+  const { iso: sinceIso, label: sinceLabel } = parseSinceSpec(rawSince);
+  const { iso: parsedAgyIso, label: parsedAgyLabel } = parseSinceSpec(agySince);
+  const agySinceIso = parsedAgyIso && (!sinceIso || parsedAgyIso > sinceIso) ? parsedAgyIso : sinceIso;
+  const agySinceLabel = parsedAgyIso ? parsedAgyLabel : sinceLabel;
 
   const rawHarness = harness === undefined ? DEFAULT_CREDITS_HARNESS : String(harness || '').trim();
   let harnesses = null;
@@ -388,12 +396,14 @@ export function resolveCreditsScope({
   }
   const harnessLabel = harnesses ? [...harnesses].join(',') : 'all';
 
-  return { sinceIso, sinceLabel, harnesses, harnessLabel };
+  return { sinceIso, sinceLabel, agySinceIso, agySinceLabel, harnesses, harnessLabel };
 }
 
 function matchesScope(row, scope) {
-  if (scope.sinceIso && String(row.created_at || '') < scope.sinceIso) return false;
-  if (scope.harnesses && !scope.harnesses.has(String(row.harness || '').toLowerCase())) return false;
+  const h = String(row.harness || '').toLowerCase();
+  if (scope.harnesses && !scope.harnesses.has(h)) return false;
+  const floorIso = h === 'agy' ? (scope.agySinceIso || scope.sinceIso) : scope.sinceIso;
+  if (floorIso && String(row.created_at || '') < floorIso) return false;
   return true;
 }
 

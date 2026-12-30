@@ -165,6 +165,19 @@ test('/usage、/status、GET /usage 与管理员看板按 OpenRouter 美元统�
     assert.equal(aliceDir.quota.period, 'daily');
     assert.equal(aliceDir.quota.limitUsd, 1);
     assert.equal(aliceDir.quota.usedUsd, 0.777);
+
+    // Setting PLATFORM_AGY_CREDITS_SINCE excludes earlier agy turns without affecting codex turns
+    const futureCutoff = new Date(Date.now() + 60_000).toISOString();
+    const prevAgySince = process.env.PLATFORM_AGY_CREDITS_SINCE;
+    process.env.PLATFORM_AGY_CREDITS_SINCE = futureCutoff;
+    try {
+      const snapNoHistAgy = (await alice.request(`/api/assistants/${aid}`)).data.assistant;
+      assert.equal(snapNoHistAgy.usageSummary.todayUsd, 0.447);
+      assert.equal(snapNoHistAgy.quota.usedUsd, 0.447);
+    } finally {
+      if (prevAgySince === undefined) delete process.env.PLATFORM_AGY_CREDITS_SINCE;
+      else process.env.PLATFORM_AGY_CREDITS_SINCE = prevAgySince;
+    }
   } finally {
     await f.close();
   }
