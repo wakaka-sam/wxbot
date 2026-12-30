@@ -554,116 +554,125 @@ function applyRuntimeModel(runtime, modelId) {
   else runtime.harness.model = modelId;
 }
 
+export async function evaluateModelCommand(engine, id, command, { fromTool = false } = {}) {
+  const store = engine.store;
+  const canSwitch = canAssistantSwitchModel(store, id);
+  const assistant = store.assistant?.(id);
+  const owner = assistant && store.user?.(assistant.user_id);
+  if (command.name !== 'modellist' && !canSwitch) {
+    const grant = owner && store.get?.(`feature:model-switch:${owner.id}`);
+    const explicitlyDenied = grant === false || (grant && typeof grant === 'object' && grant.enabled === false);
+    if (modelSwitchPolicy() === 'registered' && owner?.role === 'guest' && !explicitlyDenied) {
+      const what = command.name === 'effort' ? '思考强度' : '模型';
+      return {
+        text: `游客账号暂不支持切换${what}。\n发送 /account 获取专属绑定链接，或在网页端绑定正式账号后，即可免费使用 /model 和 /effort 自由切换模型与思考强度（保留原有对话、文件与微信连接）。`,
+      };
+    }
+    if (fromTool) {
+      throw new AppError(403, '当前账号暂未开放模型或思考强度切换权限');
+    }
+    return { fallback: true };
+  }
+  const runtime = engine.runtimes.get(id);
+  const kind = harnessKindFor(runtime, store, id);
+  const def = defaultModel(kind);
+  const tierAccess = resolveUserTierAccess(engine, store, assistant?.user_id);
+  const current = assistantModel(store, id, runtime, tierAccess);
+  const isCustom = Boolean(savedAssistantModel(store, id, kind) && canTierUseModel(tierAccess.tier, savedAssistantModel(store, id, kind), { exempt: tierAccess.exempt }));
+  if (command.name === 'effort') {
+    const defEffort = defaultReasoningEffort();
+    const curEffort = assistantEffort(store, id, runtime);
+    const isCustomEffort = Boolean(savedAssistantEffort(store, id));
+    const arg = command.args.trim();
+    if (!arg) {
+      const opts = REASONING_EFFORTS.map(e => `${e}${e === curEffort ? ' [当前]' : ''}${e === defEffort ? ' [默认]' : ''} — ${EFFORT_LABELS[e]}`).join('\n');
+      return {
+        text: `当前思考强度：${formatEffortLabel(curEffort)}${isCustomEffort ? `（自定义，默认：${defEffort}）` : '（默认）'}\n可选档位：\n${opts}\n切换：/effort low|medium|high|xhigh（支持中文 低/中/高/极高）；/effort default 恢复默认。`,
+      };
+    }
+    const choice = resolveEffortChoice(arg);
+    if (choice.isDefault) {
+      const alreadyDefault = !isCustomEffort && curEffort === defEffort;
+      return {
+        text: alreadyDefault
+          ? `当前已在使用默认思考强度：${formatEffortLabel(defEffort)}。`
+          : `已恢复默认思考强度：${formatEffortLabel(defEffort)}。\n${runtime?.active ? '当前回复不受影响，新设置将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
+        mutate: () => { store.delete(`assistant-effort:${id}`); },
+        afterCommit: () => applyRuntimeEffort(engine.runtimes.get(id), defEffort),
+      };
+    }
+    const alreadySame = curEffort === choice.effort && isCustomEffort;
+    return {
+      text: alreadySame
+        ? `当前已在使用思考强度：${formatEffortLabel(choice.effort)}。`
+        : `已切换思考强度为：${formatEffortLabel(choice.effort)}。\n${runtime?.active ? '当前回复不受影响，新设置将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
+      mutate: () => { store.set(`assistant-effort:${id}`, choice.effort); },
+      afterCommit: () => applyRuntimeEffort(engine.runtimes.get(id), choice.effort),
+    };
+  }
+  if (command.name === 'modellist') {
+    const arg = command.args.trim().toLowerCase();
+    if (arg && arg !== 'refresh' && arg !== '刷新') {
+      throw new AppError(400, '用法：/modellist 或 /modellist refresh');
+    }
+    const models = await listHarnessModels(engine, id, { forceRefresh: Boolean(arg) });
+    return { text: formatModelList(models, { current, defaultModelId: def, canSwitch, isGuest: owner?.role === 'guest', userTier: tierAccess.tier, exempt: tierAccess.exempt }) };
+  }
+  const arg = command.args.trim();
+  if (!arg) {
+    const cached = modelCache.get(kind)?.models || [];
+    const info = cached.find(m => m.id.toLowerCase() === current.toLowerCase());
+    const label = info ? formatModelLabel(info) : current;
+    const pricing = modelPricing(current);
+    return {
+      text: `当前模型：${label} [${pricing.tierLabel}·${pricing.rateLabel}]${isCustom ? `（自定义，默认：${def}）` : '（默认）'}\n用法：/model <模型ID或编号> 切换模型；/model default 恢复默认；/modellist 查看全部可选模型与倍率；/quota 查看每周额度与用量。`,
+    };
+  }
+  if (/^(default|reset|默认)$/i.test(arg)) {
+    const alreadyDefault = !isCustom && current.toLowerCase() === def.toLowerCase();
+    const defPricing = modelPricing(def);
+    return {
+      text: alreadyDefault
+        ? `当前已在使用默认模型：${def} [${defPricing.tierLabel}·${defPricing.rateLabel}]。`
+        : `已恢复默认模型：${def} [${defPricing.tierLabel}·${defPricing.rateLabel}]。\n${runtime?.active ? '当前回复不受影响，新模型将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
+      mutate: () => { store.delete(`assistant-model:${id}`); store.delete(`assistant-model-harness:${id}`); },
+      afterCommit: () => applyRuntimeModel(engine.runtimes.get(id), def),
+    };
+  }
+  const models = await listHarnessModels(engine, id);
+  const chosen = resolveModelChoice(arg, models);
+  const chosenPricing = modelPricing(chosen.id);
+  if (!canTierUseModel(tierAccess.tier, chosen.id, { exempt: tierAccess.exempt })) {
+    const needPlan = chosenPricing.requiredTier === 'max'
+      ? '旗舰月卡 Max（¥60/月 · 每周 $50 额度）'
+      : '标准月卡 Pro（¥29/月 · 每周 $20 额度）';
+    throw new AppError(403, `模型「${formatModelLabel(chosen)}」需要开通 ${needPlan} 解锁。发送 /pay 查看月卡套餐与闲鱼购码。`, 'MODEL_TIER_REQUIRED', {
+      requiredTier: chosenPricing.requiredTier,
+      model: chosen.id,
+    });
+  }
+  const alreadySame = current.toLowerCase() === chosen.id.toLowerCase() && isCustom;
+  return {
+    text: alreadySame
+      ? `当前已在使用模型：${formatModelLabel(chosen)} [${chosenPricing.tierLabel} · ${chosenPricing.priceLabel}/1M]。`
+      : `已切换模型为：${formatModelLabel(chosen)} [${chosenPricing.tierLabel} · ${chosenPricing.priceLabel}/1M]。\n${runtime?.active ? '当前回复不受影响，新模型将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
+    mutate: () => { store.set(`assistant-model:${id}`, chosen.id); store.set(`assistant-model-harness:${id}`, kind); },
+    afterCommit: () => applyRuntimeModel(engine.runtimes.get(id), chosen.id),
+  };
+}
+
 export function submitModelCommand(engine, id, text, source, key, command, attachments) {
   return engine.lock(`model-command:${id}`, async () => {
     const store = engine.store;
     const sourceKey = `${source}:${key}`;
-    const canSwitch = canAssistantSwitchModel(store, id);
-    const assistant = store.assistant?.(id);
-    const owner = assistant && store.user?.(assistant.user_id);
-    if (command.name !== 'modellist' && !canSwitch) {
-      const grant = owner && store.get?.(`feature:model-switch:${owner.id}`);
-      const explicitlyDenied = grant === false || (grant && typeof grant === 'object' && grant.enabled === false);
-      if (modelSwitchPolicy() === 'registered' && owner?.role === 'guest' && !explicitlyDenied && !attachments.length) {
-        const what = command.name === 'effort' ? '思考强度' : '模型';
-        return submitCommand(engine, id, text, source, key, command, attachments, {
-          text: `游客账号暂不支持切换${what}。\n发送 /account 获取专属绑定链接，或在网页端绑定正式账号后，即可免费使用 /model 和 /effort 自由切换模型与思考强度（保留原有对话、文件与微信连接）。`,
-        });
-      }
-      return submitCommand(engine, id, text, source, key, command, attachments);
-    }
     if (attachments.length || store.db.prepare('SELECT id FROM messages WHERE assistant_id=? AND source_key=?').get(id, sourceKey)) {
       return submitCommand(engine, id, text, source, key, command, attachments);
     }
-    const runtime = engine.runtimes.get(id);
-    const kind = harnessKindFor(runtime, store, id);
-    const def = defaultModel(kind);
-    const tierAccess = resolveUserTierAccess(engine, store, assistant?.user_id);
-    const current = assistantModel(store, id, runtime, tierAccess);
-    const isCustom = Boolean(savedAssistantModel(store, id, kind) && canTierUseModel(tierAccess.tier, savedAssistantModel(store, id, kind), { exempt: tierAccess.exempt }));
     let outcome;
     try {
-      if (command.name === 'effort') {
-        const defEffort = defaultReasoningEffort();
-        const curEffort = assistantEffort(store, id, runtime);
-        const isCustomEffort = Boolean(savedAssistantEffort(store, id));
-        const arg = command.args.trim();
-        if (!arg) {
-          const opts = REASONING_EFFORTS.map(e => `${e}${e === curEffort ? ' [当前]' : ''}${e === defEffort ? ' [默认]' : ''} — ${EFFORT_LABELS[e]}`).join('\n');
-          outcome = {
-            text: `当前思考强度：${formatEffortLabel(curEffort)}${isCustomEffort ? `（自定义，默认：${defEffort}）` : '（默认）'}\n可选档位：\n${opts}\n切换：/effort low|medium|high|xhigh（支持中文 低/中/高/极高）；/effort default 恢复默认。`,
-          };
-        } else {
-          const choice = resolveEffortChoice(arg);
-          if (choice.isDefault) {
-            const alreadyDefault = !isCustomEffort && curEffort === defEffort;
-            outcome = {
-              text: alreadyDefault
-                ? `当前已在使用默认思考强度：${formatEffortLabel(defEffort)}。`
-                : `已恢复默认思考强度：${formatEffortLabel(defEffort)}。\n${runtime?.active ? '当前回复不受影响，新设置将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
-              mutate: () => { store.delete(`assistant-effort:${id}`); },
-              afterCommit: () => applyRuntimeEffort(engine.runtimes.get(id), defEffort),
-            };
-          } else {
-            const alreadySame = curEffort === choice.effort && isCustomEffort;
-            outcome = {
-              text: alreadySame
-                ? `当前已在使用思考强度：${formatEffortLabel(choice.effort)}。`
-                : `已切换思考强度为：${formatEffortLabel(choice.effort)}。\n${runtime?.active ? '当前回复不受影响，新设置将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
-              mutate: () => { store.set(`assistant-effort:${id}`, choice.effort); },
-              afterCommit: () => applyRuntimeEffort(engine.runtimes.get(id), choice.effort),
-            };
-          }
-        }
-      } else if (command.name === 'modellist') {
-        const arg = command.args.trim().toLowerCase();
-        if (arg && arg !== 'refresh' && arg !== '刷新') {
-          throw new AppError(400, '用法：/modellist 或 /modellist refresh');
-        }
-        const models = await listHarnessModels(engine, id, { forceRefresh: Boolean(arg) });
-        outcome = { text: formatModelList(models, { current, defaultModelId: def, canSwitch, isGuest: owner?.role === 'guest', userTier: tierAccess.tier, exempt: tierAccess.exempt }) };
-      } else {
-        const arg = command.args.trim();
-        if (!arg) {
-          const cached = modelCache.get(kind)?.models || [];
-          const info = cached.find(m => m.id.toLowerCase() === current.toLowerCase());
-          const label = info ? formatModelLabel(info) : current;
-          const pricing = modelPricing(current);
-          outcome = {
-            text: `当前模型：${label} [${pricing.tierLabel}·${pricing.rateLabel}]${isCustom ? `（自定义，默认：${def}）` : '（默认）'}\n用法：/model <模型ID或编号> 切换模型；/model default 恢复默认；/modellist 查看全部可选模型与倍率；/quota 查看每周额度与用量。`,
-          };
-        } else if (/^(default|reset|默认)$/i.test(arg)) {
-          const alreadyDefault = !isCustom && current.toLowerCase() === def.toLowerCase();
-          const defPricing = modelPricing(def);
-          outcome = {
-            text: alreadyDefault
-              ? `当前已在使用默认模型：${def} [${defPricing.tierLabel}·${defPricing.rateLabel}]。`
-              : `已恢复默认模型：${def} [${defPricing.tierLabel}·${defPricing.rateLabel}]。\n${runtime?.active ? '当前回复不受影响，新模型将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
-            mutate: () => { store.delete(`assistant-model:${id}`); store.delete(`assistant-model-harness:${id}`); },
-            afterCommit: () => applyRuntimeModel(engine.runtimes.get(id), def),
-          };
-        } else {
-          const models = await listHarnessModels(engine, id);
-          const chosen = resolveModelChoice(arg, models);
-          const chosenPricing = modelPricing(chosen.id);
-          if (!canTierUseModel(tierAccess.tier, chosen.id, { exempt: tierAccess.exempt })) {
-            const needPlan = chosenPricing.requiredTier === 'max'
-              ? '旗舰月卡 Max（¥60/月 · 每周 $50 额度）'
-              : '标准月卡 Pro（¥29/月 · 每周 $20 额度）';
-            throw new AppError(403, `模型「${formatModelLabel(chosen)}」需要开通 ${needPlan} 解锁。发送 /pay 查看月卡套餐与闲鱼购码。`, 'MODEL_TIER_REQUIRED', {
-              requiredTier: chosenPricing.requiredTier,
-              model: chosen.id,
-            });
-          }
-          const alreadySame = current.toLowerCase() === chosen.id.toLowerCase() && isCustom;
-          outcome = {
-            text: alreadySame
-              ? `当前已在使用模型：${formatModelLabel(chosen)} [${chosenPricing.tierLabel} · ${chosenPricing.priceLabel}/1M]。`
-              : `已切换模型为：${formatModelLabel(chosen)} [${chosenPricing.tierLabel} · ${chosenPricing.priceLabel}/1M]。\n${runtime?.active ? '当前回复不受影响，新模型将从下一轮对话开始生效，保留会话上下文。' : '将从下一轮对话开始生效，保留会话上下文。'}`,
-            mutate: () => { store.set(`assistant-model:${id}`, chosen.id); store.set(`assistant-model-harness:${id}`, kind); },
-            afterCommit: () => applyRuntimeModel(engine.runtimes.get(id), chosen.id),
-          };
-        }
+      outcome = await evaluateModelCommand(engine, id, command, { fromTool: false });
+      if (outcome?.fallback) {
+        return submitCommand(engine, id, text, source, key, command, attachments);
       }
     } catch (error) {
       if (!(error instanceof AppError)) throw error;

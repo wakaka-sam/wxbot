@@ -8,8 +8,9 @@ import {TASK_TEMPLATES,templateDraft} from './task-templates.js';
 import {normalizeSchedule,nextSchedule} from './schedule-time.js';
 import {organizerCommand} from './organizer-commands.js';
 import {guideCommand} from './guide.js';
-import {assistantModel,assistantEffort,defaultReasoningEffort,formatEffortLabel,canAssistantSwitchModel,harnessKindFor,resolveUserTierAccess} from './models.js';
+import {assistantModel,assistantEffort,defaultReasoningEffort,formatEffortLabel,canAssistantSwitchModel,harnessKindFor,resolveUserTierAccess,evaluateModelCommand} from './models.js';
 import {assistantCreditPreview,formatUsd,formatUsageCommandText,modelPricing,summarizeAssistantCredits} from './credits.js';
+import {validateCommandRequest,isMutatingToolCommand} from '../command-protocol.js';
 import { MAX_MEDIA_SIZE } from '../media.js';
 export {parseCommand};
 const states={active:'启用',paused:'暂停',queued:'等待执行',completed:'结束',cancelled:'取消',pending:'排队',running:'执行中',done:'完成',failed:'失败',interrupted:'中断'};
@@ -365,4 +366,45 @@ export function submitCommand(engine,id,text,source,key,command,attachments=[],p
  if(run&&runtime?.active===run){run.interrupted=true;run.superseded=false;run.inputAbort.abort();void runtime.harness.interrupt().catch(()=>{if(runtime.active===run)return runtime.harness.close();}).catch(error=>engine.publish(id,'error',{message:`停止执行失败：${error.message}`}));}
  engine.publish(id,'assistant',engine.snapshot(id));if(result.wake)engine.wake(id);engine.deliver(id);
  return {message:result.message,reply:result.reply,duplicate:false,command:true};
+}
+
+export async function executeCommandFromTool(engine,id,rawRequest,{scheduled=false,now=Date.now()}={}){
+ let validated;
+ try{
+  validated=validateCommandRequest(rawRequest);
+ }catch(error){
+  throw new AppError(400,error.message);
+ }
+ const {command:name,args}=validated;
+ const mutating=isMutatingToolCommand(name,args);
+ if(scheduled){
+  if(name==='apikey')throw new AppError(403,'定时任务中不允许读取或重置 API Key，请由用户在对话中亲自查询。');
+  if(mutating)throw new AppError(403,'定时任务中不允许修改账号、模型、套餐或通知设置，仅允许只读查询。');
+ }
+ const store=engine.store;
+ const assistant=store.assistant(id);
+ if(!assistant)throw new AppError(404,'助手不存在');
+ const auditDetail=name==='redeem'?'[redacted]':args.slice(0,120);
+ if(['model','modellist','effort'].includes(name)){
+  return engine.lock(`model-command:${id}`,async()=>{
+   const outcome=await evaluateModelCommand(engine,id,{name,args,original:name},{fromTool:true});
+   store.tx(()=>{
+    outcome.mutate?.();
+    store.audit(assistant.user_id,`tool-command-${name}`,auditDetail);
+   });
+   outcome.afterCommit?.();
+   if(outcome.mutate)engine.publish(id,'assistant',engine.snapshot(id));
+   return {ok:true,command:name,text:outcome.text};
+  });
+ }
+ const requestId=randomUUID();
+ const outcome=store.tx(()=>{
+  const res=perform(engine,id,{name,args,original:name},requestId,now,'tool');
+  res.mutate?.();
+  store.audit(assistant.user_id,`tool-command-${name}`,auditDetail);
+  return res;
+ });
+ outcome.afterCommit?.();
+ if(mutating)engine.publish(id,'assistant',engine.snapshot(id));
+ return {ok:true,command:name,text:outcome.text};
 }

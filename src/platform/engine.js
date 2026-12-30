@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { AppError } from './store.js';
 import { RUNTIME_LIMITS } from './runtime-limits.js';
 import { splitWechatText, collapseRepetitiveSpans, capWechatChunks } from './wechat-split.js';
-import { parseCommand,submitCommand } from './commands.js';
+import { parseCommand,submitCommand,executeCommandFromTool } from './commands.js';
 import {submitMemoryCommand} from './memory-commands.js';
 import {submitModelCommand,assistantModel,savedAssistantModel,assistantEffort,savedAssistantEffort,defaultReasoningEffort,defaultScheduleEffort,defaultScheduleModel,canAssistantSwitchModel,defaultHarnessKind,harnessKindFor,resolveUserHarness,setUserHarnessOverride,userHarnessOverride,resolveUserTierAccess} from './models.js';
 import {assistantCreditPreview,buildQuotaSummary,calculateCostMicroUsd,formatUsd,modelPricing,resolveCreditsScope,shanghaiBoundaries,summarizeAllUsersQuota,summarizeAssistantCredits,summarizePlatformCredits,summarizeUserQuota} from './credits.js';
@@ -498,6 +498,12 @@ export class Engine extends EventEmitter {
     this.requireActive(id);
     return executeHistoryQuery(this.store,id,request);
   }
+  async commandFromTool(id,run,request){
+    const r=this.runtimes.get(id);
+    if(this.closed||r?.active!==run||run.interrupted)throw new AppError(409,'平台指令轮次已结束');
+    this.requireActive(id);
+    return executeCommandFromTool(this,id,request,{scheduled:Boolean(run.scheduled)});
+  }
   async sendFromTool(id,run,binding,request){
     return this.lock(`send:${id}`,()=>this.sendToolPayload(id,run,binding,request));
   }
@@ -699,7 +705,7 @@ export class Engine extends EventEmitter {
         run.submitted=true;
         const channelSnap=r.channel.snapshot();
         const runtimeSignals={scheduled:isScheduled,turnTimeoutMs:RUNTIME_LIMITS.turnTimeout,stallTimeoutMs:RUNTIME_LIMITS.stallTimeout,replyBudget:channelSnap?.replyBudget?{remaining:channelSnap.replyBudget.remaining,limit:channelSnap.replyBudget.limit}:null,model:desiredModel,effort:targetHarness==='agy'?null:desiredEffort,usageSummary:assistantCreditPreview(this.store.db,id),weeklyQuota:owner?this.weeklyQuotaForUser(owner):null};
-        const task=r.harness.run({text:prompt,images:prepared.images,runtimeSignals,threadId:isolatedSchedule?(preparedThread?.threadId||null):null,ephemeral:isolatedSchedule,onHistory:request=>this.historyFromTool(id,run,request),onOrganize:request=>this.organizeFromTool(id,run,request),onSchedule:request=>this.scheduleFromTool(id,run,request),onSend:request=>this.sendFromTool(id,run,sendBinding,request),onEvent:event=>{
+        const task=r.harness.run({text:prompt,images:prepared.images,runtimeSignals,threadId:isolatedSchedule?(preparedThread?.threadId||null):null,ephemeral:isolatedSchedule,onCommand:request=>this.commandFromTool(id,run,request),onHistory:request=>this.historyFromTool(id,run,request),onOrganize:request=>this.organizeFromTool(id,run,request),onSchedule:request=>this.scheduleFromTool(id,run,request),onSend:request=>this.sendFromTool(id,run,sendBinding,request),onEvent:event=>{
           if(r.active!==run)return;
           if(event.type==='started'){if(run.interrupted||!this.connected(id))void r.harness.interrupt().catch(()=>{});return;}
           if(run.interrupted||!this.connected(id))return;

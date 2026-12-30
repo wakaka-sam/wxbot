@@ -1,3 +1,4 @@
+import { installCommandTools, commandTurnHint } from '../../command-tools.js';
 import { installOrganizerTools, organizerTurnHint } from '../../organizer-tools.js';
 import { installHistoryTools, historyTurnHint } from '../../history-tools.js';
 import { installScheduleTools, scheduleTurnHint } from '../../schedule-tools.js';
@@ -131,6 +132,7 @@ export class AgyHarness {
     const authVersion = await syncAgyAuthDir(this.authFile, agyDir, { sourceFile: this.authSource });
     if (this.client && !this.client.dead && this.authVersion === authVersion) {
       await this.prepareScheduleTools(home);
+      await this.syncSkills(home);
       if (ephemeral) {
         const session = await this.client.newSession({ cwd: this.cwd || '/workspace', systemPrompt: INSTRUCTIONS, model: this.model });
         if (!session.sessionId) throw new Error('Agy 未返回临时会话 ID');
@@ -303,6 +305,7 @@ export class AgyHarness {
       await installScheduleTools(home);
       await installOrganizerTools(home);
       await installHistoryTools(home);
+      await installCommandTools(home);
     } catch {
       throw new Error('任务和资料管理工具安装或自检失败，已停止本轮；请联系管理员检查工具目录');
     }
@@ -324,7 +327,7 @@ export class AgyHarness {
     return snapshot.text;
   }
 
-  async run({ text, images = [], onEvent, onSend, onSchedule, onOrganize, onHistory, runtimeSignals = null, threadId = null, ephemeral = false }) {
+  async run({ text, images = [], onEvent, onSend, onSchedule, onOrganize, onHistory, onCommand, runtimeSignals = null, threadId = null, ephemeral = false }) {
     this.clearIdleTimer();
     this.interrupted = false;
     this.running = true;
@@ -335,7 +338,7 @@ export class AgyHarness {
       return this.videoJobs.request(request);
     }, { turn: sharedTurn }) : null;
     this.videoRelay = videoRelay;
-    let relay, mailRelay, scheduleRelay, organizerRelay, historyRelay, imageRelay;
+    let relay, mailRelay, scheduleRelay, organizerRelay, historyRelay, commandRelay, imageRelay;
     const failures = new Map();
     const guarded = async (name, fn, request) => {
       try {
@@ -369,6 +372,11 @@ export class AgyHarness {
         return guarded('历史检索工具', onHistory, r);
       }, { namespace: 'wxbot-history', label: '历史检索', maxBytes: 65536, turn: sharedTurn }) : null;
       this.historyRelay = historyRelay;
+      commandRelay = onCommand ? await createRequestRelay(join(this.dir, 'home'), r => {
+        if (this.interrupted) throw new Error('平台指令轮次已结束');
+        return guarded('平台指令工具', onCommand, r);
+      }, { namespace: 'wxbot-cmd', label: '平台指令', maxBytes: 65536, turn: sharedTurn }) : null;
+      this.commandRelay = commandRelay;
       mailRelay = mailEnabled(this.userId) ? await createMailRelay(join(this.dir, 'home'), r => {
         if (this.interrupted) throw new Error('邮件读取轮次已结束');
         return requestMail(this.userId, r);
@@ -393,6 +401,7 @@ export class AgyHarness {
       const toolHints = (scheduleRelay ? scheduleTurnHint(scheduleRelay.turn) : '')
         + (organizerRelay ? organizerTurnHint(organizerRelay.turn) : '')
         + (historyRelay ? historyTurnHint(historyRelay.turn) : '')
+        + (commandRelay ? commandTurnHint(commandRelay.turn) : '')
         + mailHint
         + videoHint
         + imageHint
@@ -443,6 +452,7 @@ export class AgyHarness {
       }
     } finally {
       this.running = false;
+      await commandRelay?.close(); if (this.commandRelay === commandRelay) this.commandRelay = null;
       await historyRelay?.close(); if (this.historyRelay === historyRelay) this.historyRelay = null;
       await organizerRelay?.close(); if (this.organizerRelay === organizerRelay) this.organizerRelay = null;
       await scheduleRelay?.close(); if (this.scheduleRelay === scheduleRelay) this.scheduleRelay = null;
@@ -480,6 +490,7 @@ export class AgyHarness {
       }
     }
     await this.sendRelay?.close(); this.sendRelay = null;
+    await this.commandRelay?.close(); this.commandRelay = null;
     await this.historyRelay?.close(); this.historyRelay = null;
     await this.organizerRelay?.close(); this.organizerRelay = null;
     await this.scheduleRelay?.close(); this.scheduleRelay = null;
