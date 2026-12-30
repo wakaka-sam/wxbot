@@ -350,3 +350,176 @@ test('Sub2ApiBridge 完整生命周期：自动建号、升级切组与外部周
     await f.close();
   }
 });
+
+test('Sub2ApiBridge 上游 5h/7d 水位 90% 熔断外部 API Key、保留内部/管理员 Key，并在窗口重置后精准自动恢复', async () => {
+  const f = await fixture();
+  try {
+    let nextKeyId = 500;
+    const users = new Map([
+      [1, { id: 1, email: 'admin@example.com', role: 'admin', status: 'active' }],
+      [11, { id: 11, email: 'jojo@example.com', role: 'user', status: 'active' }],
+      [17, { id: 17, email: 'vip@example.com', role: 'user', status: 'active' }],
+      [22, { id: 22, email: 'free@example.com', role: 'user', status: 'active' }],
+    ]);
+    const groups = new Map([
+      [6, { id: 6, platform: 'grok', daily_limit_usd: null, weekly_limit_usd: null }],
+      [8, { id: 8, platform: 'openai', daily_limit_usd: null, weekly_limit_usd: null }],
+      [15, { id: 15, platform: 'openai', daily_limit_usd: null, weekly_limit_usd: null }],
+      [16, { id: 16, platform: 'openai', daily_limit_usd: 1, weekly_limit_usd: null }],
+      [17, { id: 17, platform: 'openai', daily_limit_usd: null, weekly_limit_usd: 20 }],
+      [18, { id: 18, platform: 'openai', daily_limit_usd: null, weekly_limit_usd: 50 }],
+    ]);
+    const apiKeys = new Map([
+      [1, { id: 1, user_id: 1, key: 'sk-admin-key-0001', name: 'wakaka_mac', group_id: 15, status: 'active' }],
+      [2, { id: 2, user_id: 17, key: 'sk-wakaka-only-0002', name: 'gongsi', group_id: 15, status: 'active' }],
+      [3, { id: 3, user_id: 11, key: 'sk-grok-user-0003', name: 'grok', group_id: 6, status: 'active' }],
+      [4, { id: 4, user_id: 11, key: 'sk-internal-sub-0004', name: 'wxbot-internal-sub', group_id: 18, status: 'active' }],
+      [5, { id: 5, user_id: 11, key: 'sk-external-sub-0005', name: 'wxbot-external-sub', group_id: 18, status: 'active' }],
+      [6, { id: 6, user_id: 11, key: 'sk-codex-ext-0006', name: 'JOJO', group_id: 8, status: 'active' }],
+      [7, { id: 7, user_id: 22, key: 'sk-free-ext-0007', name: 'wxbot-external-sub', group_id: 16, status: 'inactive' }],
+      [8, { id: 8, user_id: 11, key: 'sk-disabled-0008', name: 'manually-disabled', group_id: 8, status: 'inactive' }],
+    ]);
+    const baseNow = Date.parse('2026-12-30T11:30:00.000Z');
+    const reset5hIso = '2026-12-30T11:53:00.000Z';
+    const reset7dIso = '2027-01-06T01:40:00.000Z';
+    const upstream = {
+      id: 1,
+      name: '本机 Codex',
+      used_5h: 80,
+      reset_5h: reset5hIso,
+      used_7d: 18,
+      reset_7d: reset7dIso,
+    };
+    const evicted = [];
+
+    const pgRunner = sql => {
+      const s = sql.trim();
+      if (s.includes('FROM accounts a')) {
+        return JSON.stringify([upstream]);
+      }
+      if (s.startsWith('WITH paused AS')) {
+        const paused = [];
+        for (const k of apiKeys.values()) {
+          const u = users.get(k.user_id);
+          const g = groups.get(k.group_id);
+          if (k.status !== 'active' || !u || !g) continue;
+          if (u.role === 'admin' || g.platform !== 'openai' || k.name === 'wxbot-internal-sub' || k.group_id === 15) continue;
+          k.status = 'inactive';
+          paused.push({ id: k.id, key: k.key, user_id: k.user_id, name: k.name, group_id: k.group_id });
+        }
+        return JSON.stringify(paused);
+      }
+      if (s.startsWith('WITH restored AS')) {
+        const m = s.match(/WHERE id IN \(([^)]+)\)/);
+        const ids = m ? m[1].split(',').map(v => Number(v.trim())) : [];
+        const restored = [];
+        for (const id of ids) {
+          const k = apiKeys.get(id);
+          if (k && k.status === 'inactive') {
+            k.status = 'active';
+            restored.push({ id: k.id, key: k.key });
+          }
+        }
+        return JSON.stringify(restored);
+      }
+      if (s.includes('FROM api_keys') && s.includes('WHERE key IN')) {
+        const keys = [...s.matchAll(/'(sk-[a-f0-9]+)'/g)].map(m => m[1]);
+        const found = [...apiKeys.values()].filter(k => keys.includes(k.key));
+        return JSON.stringify(found);
+      }
+      if (s.includes('INSERT INTO users')) {
+        const id = 200;
+        const email = s.match(/VALUES\s*\(\s*'([^']+)'/)?.[1] || 'new@wxbot.local';
+        users.set(id, { id, email, role: 'user', status: 'active' });
+        return JSON.stringify({ id, email });
+      }
+      if (s.startsWith('BEGIN;')) {
+        const keyRe = /SELECT (\d+), '(sk-[a-f0-9]+)', '([^']+)', (\d+), '([^']+)'/g;
+        let km;
+        while ((km = keyRe.exec(s)) !== null) {
+          const [, uidStr, key, name, gidStr, status] = km;
+          if (![...apiKeys.values()].some(k => k.key === key)) {
+            const id = nextKeyId++;
+            apiKeys.set(id, { id, user_id: Number(uidStr), key, name, group_id: Number(gidStr), status });
+          }
+        }
+        return '';
+      }
+      if (s.includes('FROM users u') && s.includes('json_build_object')) {
+        const uid = Number(s.match(/WHERE u\.id = (\d+)/)?.[1]);
+        const km = s.match(/k\.key = '([^']+)'/)?.[1];
+        const k = [...apiKeys.values()].find(x => x.key === km) || null;
+        const u = users.get(uid);
+        return JSON.stringify({
+          email: u?.email || '',
+          balance: 0,
+          status: 'active',
+          sub: { group_id: 17, status: 'active', expires_at: null, daily_usage_usd: 0, weekly_usage_usd: 0, weekly_window_start: null, daily_limit_usd: null, weekly_limit_usd: 20 },
+          ext_key: k ? { status: k.status, rate_limit_7d: 0, usage_7d: 0, group_id: k.group_id } : null,
+        });
+      }
+      return '';
+    };
+
+    const bridge = new Sub2ApiBridge(f.app.store, {
+      env: { PLATFORM_SUB2API_SYNC: '1', PLATFORM_SUB2API_EXT_GUARD: '1' },
+      pgRunner,
+      redisEvictor: keys => evicted.push(...keys),
+    });
+
+    // 1. At 80% (< 90%): guard stays open, no keys paused
+    const r1 = bridge.reconcileExternalQuotaGuard({ now: baseNow, logger: null });
+    assert.equal(r1.tripped, false);
+    assert.equal(apiKeys.get(5).status, 'active');
+    assert.equal(apiKeys.get(6).status, 'active');
+
+    // 2. Hits 90%: guard trips, pauses ONLY non-admin OpenAI external keys
+    upstream.used_5h = 90;
+    const r2 = bridge.reconcileExternalQuotaGuard({ now: baseNow + 15000, logger: null });
+    assert.equal(r2.tripped, true);
+    assert.equal(r2.reason, 'upstream_5h_high');
+    assert.equal(r2.newlyPaused, 2);
+    // Protected keys remain active
+    assert.equal(apiKeys.get(1).status, 'active'); // admin
+    assert.equal(apiKeys.get(2).status, 'active'); // wakaka_only (#15)
+    assert.equal(apiKeys.get(3).status, 'active'); // grok
+    assert.equal(apiKeys.get(4).status, 'active'); // wxbot-internal-sub
+    // External OpenAI keys paused & evicted
+    assert.equal(apiKeys.get(5).status, 'inactive');
+    assert.equal(apiKeys.get(6).status, 'inactive');
+    assert.ok(evicted.includes('sk-external-sub-0005'));
+    assert.ok(evicted.includes('sk-codex-ext-0006'));
+
+    // 3. New Pro user provisioned while tripped has external keys created paused & tracked for recovery
+    const dave = await register(f, 'dave');
+    await create(dave, '大卫助手');
+    const daveUser = f.app.store.userByName('dave');
+    const daveLink = bridge.ensureUserLinked(daveUser, { active: true, tier: 'pro', planExpiresAt: baseNow + 30 * 86400000 });
+    const daveExtKey = [...apiKeys.values()].find(k => k.key === daveLink.ext_sub_key);
+    assert.equal(daveExtKey.status, 'inactive');
+    const daveLive = bridge.getLiveState(daveUser, null, { forceRefresh: true });
+    assert.equal(daveLive.extSubKeyActive, true);
+    assert.equal(daveLive.extSubKeyPausedByGuard, true);
+    assert.equal(daveLive.extGuard.tripped, true);
+
+    // 4. Hysteresis: 87% (>= 85% recover threshold) stays tripped
+    upstream.used_5h = 87;
+    const r3 = bridge.reconcileExternalQuotaGuard({ now: baseNow + 30000, logger: null });
+    assert.equal(r3.tripped, true);
+    assert.equal(apiKeys.get(5).status, 'inactive');
+
+    // 5. After reset_5h passes, even if DB still reports stale 90%, guard auto-recovers ONLY keys it paused
+    upstream.used_5h = 90;
+    const afterReset = Date.parse(reset5hIso) + 5000;
+    const r4 = bridge.reconcileExternalQuotaGuard({ now: afterReset, logger: null });
+    assert.equal(r4.tripped, false);
+    assert.equal(apiKeys.get(5).status, 'active');
+    assert.equal(apiKeys.get(6).status, 'active');
+    assert.equal(daveExtKey.status, 'active');
+    // Pre-existing inactive keys (free external & manually disabled) stay inactive!
+    assert.equal(apiKeys.get(7).status, 'inactive');
+    assert.equal(apiKeys.get(8).status, 'inactive');
+  } finally {
+    await f.close();
+  }
+});

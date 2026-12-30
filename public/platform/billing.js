@@ -300,12 +300,19 @@ export function createBillingManager({ api, toast, onPaid }) {
       subRow.className = 'billing-sub2api-key-row';
       const subInfo = document.createElement('div');
       if (s2.extSubKeyActive && s2.extSubKey) {
-        const capLabel = s2.extSubKeyLimit7dUsd > 0
-          ? `周限 ${fmtUsd(s2.extSubKeyLimit7dUsd)} · 共用 7 天周池`
-          : '与 wxbot 共用完整 7 天额度池';
-        const usedSub = s2.extSubKeyLimit7dUsd > 0
-          ? ` · 本周外部已用 ${fmtUsd(s2.extSubKeyUsed7dUsd)}`
-          : (s2.subscription?.limitUsd > 0 ? ` · 本周期共用已用 ${fmtUsd(s2.subscription.usedUsd)} / ${fmtUsd(s2.subscription.limitUsd)}` : '');
+        const guardReset = s2.extGuard?.reason === 'upstream_7d_high'
+          ? s2.extGuard?.reset7dLabel
+          : (s2.extGuard?.reset5hLabel || s2.extGuard?.reset7dLabel);
+        const capLabel = s2.extSubKeyPausedByGuard
+          ? `通道高峰保护中${guardReset ? ` · 预计 ${guardReset} 恢复` : ''}`
+          : s2.extSubKeyLimit7dUsd > 0
+            ? `周限 ${fmtUsd(s2.extSubKeyLimit7dUsd)} · 共用 7 天周池`
+            : '与 wxbot 共用完整 7 天额度池';
+        const usedSub = s2.extSubKeyPausedByGuard
+          ? ' · 外部直连临时暂停，wxbot 端内正常可用'
+          : s2.extSubKeyLimit7dUsd > 0
+            ? ` · 本周外部已用 ${fmtUsd(s2.extSubKeyUsed7dUsd)}`
+            : (s2.subscription?.limitUsd > 0 ? ` · 本周期共用已用 ${fmtUsd(s2.subscription.usedUsd)} / ${fmtUsd(s2.subscription.limitUsd)}` : '');
         subInfo.innerHTML = `<strong>月卡外部直连 Key（${capLabel}）</strong><small class="muted">${s2.extSubKeyMasked}${usedSub}</small>`;
         const subCopy = document.createElement('button');
         subCopy.type = 'button';

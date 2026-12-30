@@ -917,6 +917,6 @@ export class Engine extends EventEmitter {
       this.enqueueText(id,text,`guest-nudge:${id}:${prev.count+1}`);
     }catch{}
   }
-  async close(){this.closed=true;clearInterval(this.scheduleTimer);await Promise.all([...this.locks.values()].map(p=>p.catch(()=>{})));for(const r of this.runtimes.values()){if(r.wakeTimer){clearTimeout(r.wakeTimer);r.wakeTimer=null;}await r.command.catch(()=>{});await r.channel.stop();if(r.active){r.active.interrupted=true;r.active.inputAbort.abort();await r.harness.interrupt().catch(()=>{});}}
+  async close(){this.closed=true;clearInterval(this.scheduleTimer);this.sub2api?.stopExternalQuotaGuard?.();await Promise.all([...this.locks.values()].map(p=>p.catch(()=>{})));for(const r of this.runtimes.values()){if(r.wakeTimer){clearTimeout(r.wakeTimer);r.wakeTimer=null;}await r.command.catch(()=>{});await r.channel.stop();if(r.active){r.active.interrupted=true;r.active.inputAbort.abort();await r.harness.interrupt().catch(()=>{});}}
     await Promise.all([...this.runtimes.values()].map(async r=>{await r.connectionStop;await r.draining;await r.delivering;await r.harness.close();await r.channel.close();}));}
 }

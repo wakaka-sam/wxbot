@@ -78,7 +78,24 @@ function defaultRedisEvictor(keys = []) {
   } catch {}
 }
 
+function parseIntList(raw, fallback = []) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  return String(raw)
+    .split(',')
+    .map(s => Number(s.trim()))
+    .filter(n => Number.isInteger(n) && n > 0);
+}
+
+function parseBoolDefaultTrue(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return true;
+  return !['0', 'false', 'no', 'off'].includes(String(raw).trim().toLowerCase());
+}
+
 function parseGroupConfig(env = process.env) {
+  const extGuardTrip5hPercent = Math.max(0, Math.min(100, Number(env.PLATFORM_SUB2API_EXT_GUARD_5H_PCT ?? 90)));
+  const extGuardTrip7dPercent = Math.max(0, Math.min(100, Number(env.PLATFORM_SUB2API_EXT_GUARD_7D_PCT ?? 90)));
+  const extGuardRecover5hPercent = Math.max(0, Math.min(extGuardTrip5hPercent, Number(env.PLATFORM_SUB2API_EXT_GUARD_RECOVER_5H_PCT ?? Math.max(0, extGuardTrip5hPercent - 5))));
+  const extGuardRecover7dPercent = Math.max(0, Math.min(extGuardTrip7dPercent, Number(env.PLATFORM_SUB2API_EXT_GUARD_RECOVER_7D_PCT ?? Math.max(0, extGuardTrip7dPercent - 5))));
   return {
     freeGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_FREE_GROUP_ID) || 16),
     proGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_PRO_GROUP_ID) || 17),
@@ -86,6 +103,13 @@ function parseGroupConfig(env = process.env) {
     balanceGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_BALANCE_GROUP_ID) || 8),
     extProWeeklyCapUsd: Math.max(0, Number(env.PLATFORM_SUB2API_EXT_PRO_WEEKLY_USD ?? 0)),
     extMaxWeeklyCapUsd: Math.max(0, Number(env.PLATFORM_SUB2API_EXT_MAX_WEEKLY_USD ?? 0)),
+    extGuardEnabled: parseBoolDefaultTrue(env.PLATFORM_SUB2API_EXT_GUARD),
+    extGuardTrip5hPercent,
+    extGuardTrip7dPercent,
+    extGuardRecover5hPercent,
+    extGuardRecover7dPercent,
+    extGuardIntervalMs: Math.max(5000, Number(env.PLATFORM_SUB2API_EXT_GUARD_INTERVAL_MS ?? 15000)),
+    extGuardExemptGroupIds: parseIntList(env.PLATFORM_SUB2API_EXT_GUARD_EXEMPT_GROUP_IDS, [15]),
     publicBaseUrl: String(env.PLATFORM_SUB2API_PUBLIC_URL || 'https://sub2api.wakaka007.cn').replace(/\/+$/, ''),
     dbName: String(env.PLATFORM_SUB2API_DB || 'sub2api').trim() || 'sub2api',
   };
@@ -99,6 +123,7 @@ export class Sub2ApiBridge {
     this.pgRunner = pgRunner || defaultPgRunner;
     this.redisEvictor = redisEvictor || (pgRunner ? () => {} : defaultRedisEvictor);
     this.liveCache = new Map(); // userId -> { state, fetchedAt }
+    this.extGuardTimer = null;
     this.initSchema();
   }
 
@@ -140,6 +165,27 @@ export class Sub2ApiBridge {
         amount_usd REAL NOT NULL DEFAULT 0,
         note TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sub2api_ext_guard_paused(
+        api_key_id INTEGER PRIMARY KEY,
+        api_key TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        key_name TEXT NOT NULL,
+        group_id INTEGER,
+        reason TEXT NOT NULL,
+        paused_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sub2api_ext_guard_state(
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        tripped INTEGER NOT NULL DEFAULT 0,
+        reason TEXT,
+        used_5h_pct REAL,
+        reset_5h_at TEXT,
+        used_7d_pct REAL,
+        reset_7d_at TEXT,
+        checked_at TEXT,
+        tripped_at TEXT,
+        recovered_at TEXT
       );
     `);
   }
@@ -204,7 +250,302 @@ export class Sub2ApiBridge {
       enabled: this.enabled,
       linkedUsers: Number(row?.n) || 0,
       baseUrl: `${this.config().publicBaseUrl}/v1`,
+      extGuard: this.getExternalQuotaGuardStatus(),
     };
+  }
+
+  getExternalQuotaGuardStatus() {
+    const cfg = this.config();
+    let row = null;
+    let pausedCount = 0;
+    try {
+      row = this.db.prepare('SELECT * FROM sub2api_ext_guard_state WHERE id = 1').get() || null;
+      pausedCount = Number(this.db.prepare('SELECT COUNT(*) AS n FROM sub2api_ext_guard_paused').get()?.n) || 0;
+    } catch {
+      row = null;
+      pausedCount = 0;
+    }
+    const r5 = row?.reset_5h_at ? Date.parse(row.reset_5h_at) : NaN;
+    const r7 = row?.reset_7d_at ? Date.parse(row.reset_7d_at) : NaN;
+    return {
+      enabled: Boolean(this.enabled && cfg.extGuardEnabled),
+      tripped: Boolean(row?.tripped),
+      reason: row?.reason || null,
+      pausedKeys: pausedCount,
+      used5hPct: row?.used_5h_pct != null ? Number(row.used_5h_pct) : null,
+      reset5hAt: Number.isFinite(r5) ? row.reset_5h_at : null,
+      reset5hLabel: Number.isFinite(r5) ? formatShanghaiDateTime(r5) : null,
+      used7dPct: row?.used_7d_pct != null ? Number(row.used_7d_pct) : null,
+      reset7dAt: Number.isFinite(r7) ? row.reset_7d_at : null,
+      reset7dLabel: Number.isFinite(r7) ? formatShanghaiDateTime(r7) : null,
+      trip5hPct: cfg.extGuardTrip5hPercent,
+      trip7dPct: cfg.extGuardTrip7dPercent,
+      checkedAt: row?.checked_at || null,
+      trippedAt: row?.tripped_at || null,
+      recoveredAt: row?.recovered_at || null,
+    };
+  }
+
+  isExternalQuotaGuardTripped() {
+    try {
+      const row = this.db.prepare('SELECT tripped FROM sub2api_ext_guard_state WHERE id = 1').get();
+      return Boolean(row?.tripped);
+    } catch {
+      return false;
+    }
+  }
+
+  isKeyPausedByGuard(apiKey) {
+    if (!apiKey) return false;
+    try {
+      const row = this.db.prepare('SELECT 1 FROM sub2api_ext_guard_paused WHERE api_key = ? LIMIT 1').get(apiKey);
+      return Boolean(row);
+    } catch {
+      return false;
+    }
+  }
+
+  saveGuardStateRow({ tripped, reason, used5hPct, reset5hAt, used7dPct, reset7dAt, checkedAt, trippedAt, recoveredAt }) {
+    this.db.prepare(`
+      INSERT INTO sub2api_ext_guard_state(
+        id, tripped, reason, used_5h_pct, reset_5h_at, used_7d_pct, reset_7d_at, checked_at, tripped_at, recovered_at
+      )
+      VALUES(1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        tripped = excluded.tripped,
+        reason = excluded.reason,
+        used_5h_pct = excluded.used_5h_pct,
+        reset_5h_at = excluded.reset_5h_at,
+        used_7d_pct = excluded.used_7d_pct,
+        reset_7d_at = excluded.reset_7d_at,
+        checked_at = excluded.checked_at,
+        tripped_at = excluded.tripped_at,
+        recovered_at = excluded.recovered_at
+    `).run(
+      tripped ? 1 : 0,
+      reason || null,
+      used5hPct ?? null,
+      reset5hAt || null,
+      used7dPct ?? null,
+      reset7dAt || null,
+      checkedAt || nowIso(),
+      trippedAt || null,
+      recoveredAt || null,
+    );
+  }
+
+  reconcileExternalQuotaGuard({ now = Date.now(), logger = console } = {}) {
+    const cfg = this.config();
+    if (!this.enabled || !cfg.extGuardEnabled) {
+      return { skipped: true, tripped: false };
+    }
+
+    const accounts = this.queryJson(`
+      SELECT coalesce(json_agg(json_build_object(
+        'id', a.id,
+        'name', a.name,
+        'used_5h', NULLIF(a.extra->>'codex_5h_used_percent', '')::numeric,
+        'reset_5h', a.extra->>'codex_5h_reset_at',
+        'used_7d', NULLIF(a.extra->>'codex_7d_used_percent', '')::numeric,
+        'reset_7d', a.extra->>'codex_7d_reset_at'
+      )), '[]'::json)
+      FROM accounts a
+      WHERE a.platform = 'openai'
+        AND a.status = 'active'
+        AND a.schedulable = true
+        AND a.deleted_at IS NULL;
+    `);
+    if (!Array.isArray(accounts) || !accounts.length) {
+      return { skipped: true, reason: 'no_openai_accounts', tripped: this.isExternalQuotaGuardTripped() };
+    }
+
+    const evaluated = accounts.map(a => {
+      const r5 = a.reset_5h ? Date.parse(a.reset_5h) : NaN;
+      const r7 = a.reset_7d ? Date.parse(a.reset_7d) : NaN;
+      const expired5h = Number.isFinite(r5) && r5 <= now;
+      const expired7d = Number.isFinite(r7) && r7 <= now;
+      const used5h = expired5h ? 0 : Math.max(0, Number(a.used_5h) || 0);
+      const used7d = expired7d ? 0 : Math.max(0, Number(a.used_7d) || 0);
+      return {
+        id: Number(a.id),
+        used5h,
+        reset5hMs: !expired5h && Number.isFinite(r5) ? r5 : null,
+        used7d,
+        reset7dMs: !expired7d && Number.isFinite(r7) ? r7 : null,
+      };
+    });
+
+    const min5h = Math.min(...evaluated.map(a => a.used5h));
+    const min7d = Math.min(...evaluated.map(a => a.used7d));
+    const reset5hCandidates = evaluated.map(a => a.reset5hMs).filter(v => Number.isFinite(v));
+    const reset7dCandidates = evaluated.map(a => a.reset7dMs).filter(v => Number.isFinite(v));
+    const nextReset5hAt = reset5hCandidates.length ? new Date(Math.min(...reset5hCandidates)).toISOString() : null;
+    const nextReset7dAt = reset7dCandidates.length ? new Date(Math.min(...reset7dCandidates)).toISOString() : null;
+
+    const prev = this.db.prepare('SELECT * FROM sub2api_ext_guard_state WHERE id = 1').get() || null;
+    const wasTripped = Boolean(prev?.tripped);
+    const thresh5h = wasTripped ? cfg.extGuardRecover5hPercent : cfg.extGuardTrip5hPercent;
+    const thresh7d = wasTripped ? cfg.extGuardRecover7dPercent : cfg.extGuardTrip7dPercent;
+    const hit5h = cfg.extGuardTrip5hPercent > 0 && min5h >= thresh5h;
+    const hit7d = cfg.extGuardTrip7dPercent > 0 && min7d >= thresh7d;
+    const shouldTrip = hit5h || hit7d;
+    const reason = hit5h && hit7d ? 'upstream_5h_and_7d_high' : hit5h ? 'upstream_5h_high' : hit7d ? 'upstream_7d_high' : null;
+    const ts = nowIso(now);
+
+    if (shouldTrip) {
+      const exemptClause = cfg.extGuardExemptGroupIds.length
+        ? `AND k.group_id NOT IN (${cfg.extGuardExemptGroupIds.map(sqlInt).join(',')})`
+        : '';
+      const pausedRows = this.queryJson(`
+        WITH paused AS (
+          UPDATE api_keys k
+          SET status = 'inactive', updated_at = now()
+          FROM users u, groups g
+          WHERE k.user_id = u.id
+            AND k.group_id = g.id
+            AND k.deleted_at IS NULL
+            AND k.status = 'active'
+            AND u.deleted_at IS NULL
+            AND u.role <> 'admin'
+            AND g.deleted_at IS NULL
+            AND g.platform = 'openai'
+            AND k.name <> 'wxbot-internal-sub'
+            ${exemptClause}
+          RETURNING k.id, k.key, k.user_id, k.name, k.group_id
+        )
+        SELECT coalesce(json_agg(json_build_object(
+          'id', id,
+          'key', key,
+          'user_id', user_id,
+          'name', name,
+          'group_id', group_id
+        )), '[]'::json)
+        FROM paused;
+      `) || [];
+
+      if (pausedRows.length) {
+        const stmt = this.db.prepare(`
+          INSERT INTO sub2api_ext_guard_paused(api_key_id, api_key, user_id, key_name, group_id, reason, paused_at)
+          VALUES(?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(api_key_id) DO UPDATE SET
+            api_key = excluded.api_key,
+            user_id = excluded.user_id,
+            key_name = excluded.key_name,
+            group_id = excluded.group_id,
+            reason = excluded.reason,
+            paused_at = excluded.paused_at
+        `);
+        for (const row of pausedRows) {
+          stmt.run(Number(row.id), String(row.key), Number(row.user_id), String(row.name || ''), row.group_id != null ? Number(row.group_id) : null, reason, ts);
+        }
+        this.evictKeys(pausedRows.map(r => r.key));
+      }
+
+      this.saveGuardStateRow({
+        tripped: true,
+        reason,
+        used5hPct: min5h,
+        reset5hAt: nextReset5hAt,
+        used7dPct: min7d,
+        reset7dAt: nextReset7dAt,
+        checkedAt: ts,
+        trippedAt: wasTripped && prev?.tripped_at ? prev.tripped_at : ts,
+        recoveredAt: prev?.recovered_at || null,
+      });
+
+      if (!wasTripped || pausedRows.length) {
+        this.invalidateCache();
+        logger?.log?.(`[sub2api-ext-guard] TRIPPED (${reason}): 5h=${min5h}%, 7d=${min7d}%, paused=${pausedRows.length} key(s), reset5h=${nextReset5hAt || 'n/a'}`);
+      }
+      return { tripped: true, reason, used5hPct: min5h, used7dPct: min7d, newlyPaused: pausedRows.length };
+    }
+
+    // Not tripped: recover any keys previously paused by the guard
+    const pausedList = this.db.prepare('SELECT * FROM sub2api_ext_guard_paused').all();
+    let recoveredCount = 0;
+    if (wasTripped || pausedList.length) {
+      const eligibleIds = [];
+      const keysToEvict = [];
+      for (const rec of pausedList) {
+        if (rec.key_name === 'wxbot-external-sub') {
+          const link = this.db.prepare('SELECT active_tier FROM sub2api_links WHERE ext_sub_key = ? LIMIT 1').get(rec.api_key);
+          if (link && link.active_tier === 'free') {
+            continue;
+          }
+        }
+        eligibleIds.push(Number(rec.api_key_id));
+        keysToEvict.push(String(rec.api_key));
+      }
+
+      if (eligibleIds.length) {
+        const restored = this.queryJson(`
+          WITH restored AS (
+            UPDATE api_keys
+            SET status = 'active', updated_at = now()
+            WHERE id IN (${eligibleIds.map(sqlInt).join(',')})
+              AND status = 'inactive'
+              AND deleted_at IS NULL
+            RETURNING id, key
+          )
+          SELECT coalesce(json_agg(json_build_object('id', id, 'key', key)), '[]'::json)
+          FROM restored;
+        `) || [];
+        recoveredCount = restored.length;
+        this.evictKeys([...keysToEvict, ...restored.map(r => r.key)]);
+      }
+
+      this.db.prepare('DELETE FROM sub2api_ext_guard_paused').run();
+      this.saveGuardStateRow({
+        tripped: false,
+        reason: null,
+        used5hPct: min5h,
+        reset5hAt: nextReset5hAt,
+        used7dPct: min7d,
+        reset7dAt: nextReset7dAt,
+        checkedAt: ts,
+        trippedAt: prev?.tripped_at || null,
+        recoveredAt: ts,
+      });
+      this.invalidateCache();
+      logger?.log?.(`[sub2api-ext-guard] RECOVERED: 5h=${min5h}%, 7d=${min7d}%, restored=${recoveredCount} key(s)`);
+      return { tripped: false, recovered: recoveredCount, used5hPct: min5h, used7dPct: min7d };
+    }
+
+    this.saveGuardStateRow({
+      tripped: false,
+      reason: null,
+      used5hPct: min5h,
+      reset5hAt: nextReset5hAt,
+      used7dPct: min7d,
+      reset7dAt: nextReset7dAt,
+      checkedAt: ts,
+      trippedAt: prev?.tripped_at || null,
+      recoveredAt: prev?.recovered_at || null,
+    });
+    return { tripped: false, used5hPct: min5h, used7dPct: min7d };
+  }
+
+  startExternalQuotaGuard({ logger = console } = {}) {
+    const cfg = this.config();
+    if (!this.enabled || !cfg.extGuardEnabled) return;
+    if (this.extGuardTimer) return;
+    const tick = () => {
+      try {
+        this.reconcileExternalQuotaGuard({ logger });
+      } catch (err) {
+        logger?.error?.('[sub2api-ext-guard] check failed:', err?.message || err);
+      }
+    };
+    tick();
+    this.extGuardTimer = setInterval(tick, cfg.extGuardIntervalMs);
+    this.extGuardTimer.unref?.();
+  }
+
+  stopExternalQuotaGuard() {
+    if (this.extGuardTimer) {
+      clearInterval(this.extGuardTimer);
+      this.extGuardTimer = null;
+    }
   }
 
   // Ensure a registered wxbot user has a linked sub2api user, 3 managed keys, and active subscription row.
@@ -278,7 +619,9 @@ export class Sub2ApiBridge {
     const subKey = existing?.sub_key || generateSub2ApiKey();
     const extSubKey = existing?.ext_sub_key || generateSub2ApiKey();
     const balKey = existing?.bal_key || generateSub2ApiKey();
-    const extStatus = tier === 'free' ? 'inactive' : 'active';
+    const guardTripped = this.isExternalQuotaGuardTripped();
+    const extStatus = tier === 'free' || guardTripped ? 'inactive' : 'active';
+    const balStatus = guardTripped ? 'inactive' : 'active';
     const extWeeklyCap = this.extWeeklyCapForTier(tier);
 
     const allWxGroups = [cfg.freeGroupId, cfg.proGroupId, cfg.maxGroupId];
@@ -333,15 +676,45 @@ export class Sub2ApiBridge {
 
       -- Ensure permanent balance key (codex group #8, uncapped)
       INSERT INTO api_keys (user_id, key, name, group_id, status, created_at, updated_at)
-      SELECT ${sqlInt(sub2UserId)}, ${sqlStr(balKey)}, 'wxbot-balance', ${sqlInt(cfg.balanceGroupId)}, 'active', now(), now()
+      SELECT ${sqlInt(sub2UserId)}, ${sqlStr(balKey)}, 'wxbot-balance', ${sqlInt(cfg.balanceGroupId)}, ${sqlStr(balStatus)}, now(), now()
       WHERE NOT EXISTS (SELECT 1 FROM api_keys WHERE key = ${sqlStr(balKey)} AND deleted_at IS NULL);
 
       UPDATE api_keys
-      SET group_id = ${sqlInt(cfg.balanceGroupId)}, status = 'active', updated_at = now()
+      SET group_id = ${sqlInt(cfg.balanceGroupId)}, status = ${sqlStr(balStatus)}, updated_at = now()
       WHERE key = ${sqlStr(balKey)} AND user_id = ${sqlInt(sub2UserId)} AND deleted_at IS NULL;
 
       COMMIT;
     `);
+
+    // Keep paused-key tracking aligned if user synced/upgraded/downgraded while guard is tripped
+    if (tier === 'free') {
+      try {
+        this.db.prepare('DELETE FROM sub2api_ext_guard_paused WHERE api_key = ?').run(extSubKey);
+      } catch {}
+    }
+    if (guardTripped) {
+      try {
+        const keysToTrack = tier === 'free' ? [balKey] : [extSubKey, balKey];
+        const rows = this.queryJson(`
+          SELECT coalesce(json_agg(json_build_object('id', id, 'key', key, 'user_id', user_id, 'name', name, 'group_id', group_id)), '[]'::json)
+          FROM api_keys
+          WHERE key IN (${keysToTrack.map(sqlStr).join(',')}) AND deleted_at IS NULL;
+        `) || [];
+        const guardReason = this.getExternalQuotaGuardStatus()?.reason || 'upstream_quota_guard';
+        const trackTs = nowIso();
+        const stmt = this.db.prepare(`
+          INSERT INTO sub2api_ext_guard_paused(api_key_id, api_key, user_id, key_name, group_id, reason, paused_at)
+          VALUES(?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(api_key_id) DO UPDATE SET
+            group_id = excluded.group_id,
+            reason = excluded.reason,
+            paused_at = excluded.paused_at
+        `);
+        for (const r of rows) {
+          stmt.run(Number(r.id), String(r.key), Number(r.user_id), String(r.name || ''), r.group_id != null ? Number(r.group_id) : null, guardReason, trackTs);
+        }
+      } catch {}
+    }
 
     const ts = nowIso();
     this.db.prepare(`
@@ -687,7 +1060,9 @@ export class Sub2ApiBridge {
       ? `${formatShanghaiMonthDay(parsedWeeklyStart)} ~ ${formatShanghaiMonthDay(weeklyResetAt)}`
       : null;
     const extKeyInfo = row?.ext_key || null;
-    const extActive = Boolean(extKeyInfo?.status === 'active' && link.active_tier !== 'free');
+    const extGuard = this.getExternalQuotaGuardStatus();
+    const extSubKeyPausedByGuard = Boolean(link.active_tier !== 'free' && extGuard.tripped && this.isKeyPausedByGuard(link.ext_sub_key));
+    const extActive = Boolean(link.active_tier !== 'free' && (extKeyInfo?.status === 'active' || extSubKeyPausedByGuard));
 
     const state = {
       enabled: true,
@@ -719,9 +1094,11 @@ export class Sub2ApiBridge {
       extSubKey: extActive ? link.ext_sub_key : null,
       extSubKeyMasked: extActive ? maskKey(link.ext_sub_key) : null,
       extSubKeyActive: extActive,
+      extSubKeyPausedByGuard,
       extSubKeyLimit7dUsd: extKeyInfo?.rate_limit_7d != null ? Number(extKeyInfo.rate_limit_7d) : this.extWeeklyCapForTier(link.active_tier),
       extSubKeyUsed7dUsd: Math.round((Number(extKeyInfo?.usage_7d) || 0) * 10000) / 10000,
       extCaps: { proWeeklyUsd: cfg.extProWeeklyCapUsd, maxWeeklyUsd: cfg.extMaxWeeklyCapUsd },
+      extGuard,
     };
 
     this.liveCache.set(wxUser.id, { state, fetchedAt: Date.now() });
