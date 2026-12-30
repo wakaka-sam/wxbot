@@ -7,7 +7,7 @@ export const CREDITS_PER_USD = 1000; // Legacy compatibility alias ($1 = 1,000 c
 export const BASE_INPUT_USD_PER_M = 0.10; // gpt-6-luna = 1x reference
 
 export const DEFAULT_CREDITS_SINCE = '2026-12-17'; // Asia/Shanghai 00:00:00
-export const DEFAULT_CREDITS_HARNESS = 'codex';
+export const DEFAULT_CREDITS_HARNESS = 'all';
 
 export const DEFAULT_FREE_DAILY_USD = 1.00;
 export const DEFAULT_PRO_WEEKLY_USD = 20.00;
@@ -80,14 +80,21 @@ const MODEL_PRICE_TABLE = Object.freeze({
   'gpt-5.4': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 2.50, cachedReadUsdPerM: 0.25, cachedWriteUsdPerM: 0, outputUsdPerM: 15.00 },
   'gpt-5.4-pro': { tier: 'flagship', requiredTier: 'max', inputUsdPerM: 30.00, cachedReadUsdPerM: 3.00, cachedWriteUsdPerM: 0, outputUsdPerM: 180.00 },
 
-  // Google Gemini 4 & 3.x series (Agy)
+  // Google Gemini 4 & 3.x / 2.5 series (Agy, live OpenRouter USD/1M)
   'gemini-4-hydrogen': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 1.50, cachedReadUsdPerM: 0.075, cachedWriteUsdPerM: 0, outputUsdPerM: 7.50 },
   'gemini-helium': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 1.50, cachedReadUsdPerM: 0.075, cachedWriteUsdPerM: 0, outputUsdPerM: 7.50 },
   'gemini-4-neon': { tier: 'pro', requiredTier: 'pro', inputUsdPerM: 3.00, cachedReadUsdPerM: 0.15, cachedWriteUsdPerM: 0, outputUsdPerM: 15.00 },
   'gemini-4-carbon': { tier: 'flagship', requiredTier: 'max', inputUsdPerM: 4.00, cachedReadUsdPerM: 0.20, cachedWriteUsdPerM: 0, outputUsdPerM: 20.00 },
   'gemini-4-argon': { tier: 'flagship', requiredTier: 'max', inputUsdPerM: 4.00, cachedReadUsdPerM: 0.20, cachedWriteUsdPerM: 0, outputUsdPerM: 20.00 },
-  'gemini-3.5-flash-lite': { tier: 'light', requiredTier: 'free', inputUsdPerM: 0.30, cachedReadUsdPerM: 0.03, cachedWriteUsdPerM: 0.0833, outputUsdPerM: 2.50 },
   'gemini-3.8-flash': { tier: 'light', requiredTier: 'pro', inputUsdPerM: 0.825, cachedReadUsdPerM: 0.0825, cachedWriteUsdPerM: 0.0417, outputUsdPerM: 4.125 },
+  'gemini-3.7-flash': { tier: 'light', requiredTier: 'pro', inputUsdPerM: 0.75, cachedReadUsdPerM: 0.075, cachedWriteUsdPerM: 0.0417, outputUsdPerM: 3.75 },
+  'gemini-3.6-flash': { tier: 'light', requiredTier: 'pro', inputUsdPerM: 0.75, cachedReadUsdPerM: 0.075, cachedWriteUsdPerM: 0.0417, outputUsdPerM: 3.75 },
+  'gemini-3.5-flash': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 1.50, cachedReadUsdPerM: 0.15, cachedWriteUsdPerM: 0.0833, outputUsdPerM: 9.00 },
+  'gemini-3.5-flash-lite': { tier: 'light', requiredTier: 'free', inputUsdPerM: 0.30, cachedReadUsdPerM: 0.03, cachedWriteUsdPerM: 0.0833, outputUsdPerM: 2.50 },
+  'gemini-3.1-pro-preview': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 2.00, cachedReadUsdPerM: 0.20, cachedWriteUsdPerM: 0.375, outputUsdPerM: 12.00 },
+  'gemini-3.1-flash-lite': { tier: 'light', requiredTier: 'free', inputUsdPerM: 0.25, cachedReadUsdPerM: 0.025, cachedWriteUsdPerM: 0.0833, outputUsdPerM: 1.50 },
+  'gemini-3-flash-preview': { tier: 'light', requiredTier: 'pro', inputUsdPerM: 0.50, cachedReadUsdPerM: 0.05, cachedWriteUsdPerM: 0.0833, outputUsdPerM: 3.00 },
+  'gemini-2.5-flash-lite': { tier: 'light', requiredTier: 'free', inputUsdPerM: 0.10, cachedReadUsdPerM: 0.01, cachedWriteUsdPerM: 0.0833, outputUsdPerM: 0.40 },
 
   // Anthropic Claude 5.x series
   'claude-sonnet-5.6': { tier: 'standard', requiredTier: 'pro', inputUsdPerM: 2.00, cachedReadUsdPerM: 0.10, cachedWriteUsdPerM: 2.50, outputUsdPerM: 10.00 },

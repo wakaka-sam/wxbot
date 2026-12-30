@@ -1,7 +1,7 @@
 # ClawBot 点数（Credits）商业化定价与计点方案
 
 > 当前阶段：**阶段 1（公测计量期，`beta_free`）**
-> - **统计口径**：自 **`2026-12-17`（北京时间 00:00）起，仅统计 `codex` 执行器对话**（历史 `agy` / Gemini 用量不计入点数）。可通过 `PLATFORM_CREDITS_SINCE` 与 `PLATFORM_CREDITS_HARNESS` 调整。
+> - **统计口径**：自 **`2026-12-17`（北京时间 00:00）起，统一按 OpenRouter 美元单价统计所有执行器（`codex` 与 `agy` / Gemini）对话**。可通过 `PLATFORM_CREDITS_SINCE` 与 `PLATFORM_CREDITS_HARNESS` 调整。
 > - **开放策略**：默认向所有正式注册用户开放 `/model`、`/modellist` 与网页模型选择器，游客提示绑定账号解锁；当前仅透明计点展示，**暂不扣费、不拦截**。
 
 ---

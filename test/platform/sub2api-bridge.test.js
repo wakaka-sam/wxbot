@@ -311,6 +311,32 @@ test('Sub2ApiBridge 完整生命周期：自动建号、升级切组与外部周
     const liveBobAfter = bridge.getLiveState(bobUser, null, { forceRefresh: true });
     assert.equal(liveBobAfter.subscription.usedUsd, 1);
     assert.equal(liveBobAfter.balanceUsd, 29.65);
+
+    // 8. Engine.settleTurnQuota syncs Agy/Gemini OpenRouter USD cost into Sub2API unified quota & balance
+    //    (gemini-helium-high: 200k*$1.50 + 400k*$0.075 + 40k*$7.50 = $0.30 + $0.03 + $0.30 = $0.63)
+    f.app.engine.sub2api = bridge;
+    const bobAid = f.app.store.assistants(bobUser.id)[0].id;
+    const agyUsage = { inputTokens: 200000, cachedReadTokens: 400000, cachedWriteTokens: 0, outputTokens: 40000, totalTokens: 640000 };
+    const usageSeq = f.app.store.recordTokenUsage(bobAid, { harness: 'agy', model: 'gemini-helium-high', ...agyUsage });
+    f.app.engine.settleTurnQuota(bobAid, bobUser, {
+      usageSeq,
+      usedModel: 'gemini-helium-high',
+      usedHarness: 'agy',
+      jobId: 'agy-job-1',
+      usage: agyUsage,
+    });
+    const liveBobAfterAgy = bridge.getLiveState(bobUser, null, { forceRefresh: true });
+    // Bob's $1.00 Free daily sub was already full, so $0.63 overflows cleanly into his $29.65 balance -> $29.02
+    assert.equal(liveBobAfterAgy.balanceUsd, 29.02);
+    // Re-settling the same usageSeq is idempotent
+    f.app.engine.settleTurnQuota(bobAid, bobUser, {
+      usageSeq,
+      usedModel: 'gemini-helium-high',
+      usedHarness: 'agy',
+      jobId: 'agy-job-1',
+      usage: agyUsage,
+    });
+    assert.equal(bridge.getLiveState(bobUser, null, { forceRefresh: true }).balanceUsd, 29.02);
   } finally {
     await f.close();
   }

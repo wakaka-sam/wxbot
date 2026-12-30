@@ -48,9 +48,19 @@ test('OpenRouter 最新美元单价、微美元精确计算与档位权限（含
   assert.equal(cyber.inputUsdPerM, 40.00);
   assert.equal(cyber.outputUsdPerM, 200.00);
 
+  const helium = modelPricing('gemini-helium-high');
+  assert.equal(helium.inputUsdPerM, 1.50);
+  assert.equal(helium.cachedReadUsdPerM, 0.075);
+  assert.equal(helium.outputUsdPerM, 7.50);
+
   const neon = modelPricing('gemini-4-neon-high');
   assert.equal(neon.inputUsdPerM, 3.00);
+  assert.equal(neon.cachedReadUsdPerM, 0.15);
   assert.equal(neon.outputUsdPerM, 15.00);
+
+  const flash35 = modelPricing('gemini-3.5-flash');
+  assert.equal(flash35.inputUsdPerM, 1.50);
+  assert.equal(flash35.outputUsdPerM, 9.00);
 
   const opus56 = modelPricing('claude-opus-5.6');
   assert.equal(opus56.inputUsdPerM, 4.00);
@@ -80,10 +90,11 @@ test('OpenRouter 最新美元单价、微美元精确计算与档位权限（含
 
   const scope = resolveCreditsScope({ since: undefined, harness: undefined });
   assert.equal(scope.sinceLabel, '2026-12-17');
-  assert.equal(scope.harnessLabel, 'codex');
+  assert.equal(scope.harnessLabel, 'all');
+  assert.equal(resolveCreditsScope({ harness: 'codex' }).harnessLabel, 'codex');
 });
 
-test('/usage、/status、GET /usage 与管理员看板按美元统计 2026-12-17 起 Codex 对话，排除历史 Gemini/agy', async () => {
+test('/usage、/status、GET /usage 与管理员看板按 OpenRouter 美元统一统计 2026-12-17 起 Codex 与 Gemini/agy 对话', async () => {
   const f = await fixture();
   try {
     const alice = await register(f, 'alice');
@@ -103,49 +114,57 @@ test('/usage、/status、GET /usage 与管理员看板按美元统计 2026-12-17
       harness: 'codex', model: 'gpt-6.3-astra',
       inputTokens: 30000, cachedReadTokens: 300000, outputTokens: 2000, totalTokens: 332000, createdAt: nowIso,
     });
-    // 2. Agy / Gemini today -> excluded
+    // 2. Agy / Gemini today: gemini-helium-high ($1.50/$0.075/$7.50)
+    //    100k*$1.50 + 400k*$0.075 + 20k*$7.50 = $0.15 + $0.03 + $0.15 = $0.33
     f.app.store.recordTokenUsage(aid, {
-      harness: 'agy', model: 'gemini-4-neon-high',
-      inputTokens: 500000, cachedReadTokens: 2000000, outputTokens: 20000, totalTokens: 2520000, createdAt: nowIso,
+      harness: 'agy', model: 'gemini-helium-high',
+      inputTokens: 100000, cachedReadTokens: 400000, outputTokens: 20000, totalTokens: 520000, createdAt: nowIso,
     });
-    // 3. Codex before 2026-12-17 -> excluded
+    // 3. Codex & Agy before 2026-12-17 -> excluded
     f.app.store.recordTokenUsage(aid, {
       harness: 'codex', model: 'gpt-6.3-astra',
       inputTokens: 500000, cachedReadTokens: 2000000, outputTokens: 20000, totalTokens: 2520000, createdAt: beforeCutoffIso,
     });
+    f.app.store.recordTokenUsage(aid, {
+      harness: 'agy', model: 'gemini-4-neon-high',
+      inputTokens: 500000, cachedReadTokens: 2000000, outputTokens: 20000, totalTokens: 2520000, createdAt: beforeCutoffIso,
+    });
 
+    // Total today = $0.447 + $0.33 = $0.777 (3 turns)
     const snap = (await alice.request(`/api/assistants/${aid}`)).data.assistant;
     assert.equal(snap.usageSummary.billingMode, 'usd_tiered');
-    assert.equal(snap.usageSummary.todayUsd, 0.447);
-    assert.equal(snap.usageSummary.todayTurns, 2);
+    assert.equal(snap.usageSummary.todayUsd, 0.777);
+    assert.equal(snap.usageSummary.todayTurns, 3);
     assert.equal(snap.quota.period, 'daily');
     assert.equal(snap.quota.limitUsd, 1);
-    assert.equal(snap.quota.usedUsd, 0.447);
+    assert.equal(snap.quota.usedUsd, 0.777);
 
     const apiRes = await alice.request(`/api/assistants/${aid}/usage`);
     assert.equal(apiRes.status, 200);
-    assert.equal(apiRes.data.usage.today.costUsd, 0.447);
-    assert.equal(apiRes.data.usage.total.costUsd, 0.447);
+    assert.equal(apiRes.data.usage.today.costUsd, 0.777);
+    assert.equal(apiRes.data.usage.total.costUsd, 0.777);
     assert.equal(apiRes.data.usage.monthByModel[0].model, 'gpt-6.3-astra');
     assert.equal(apiRes.data.usage.monthByModel[0].costUsd, 0.44);
+    assert.equal(apiRes.data.usage.monthByModel[1].model, 'gemini-helium-high');
+    assert.equal(apiRes.data.usage.monthByModel[1].costUsd, 0.33);
 
     const usageCmd = await post(alice, aid, '/usage');
     assert.equal(usageCmd.status, 202);
     assert.match(usageCmd.data.reply.text, /美元 · OpenRouter 口径/);
-    assert.match(usageCmd.data.reply.text, /每日免费额度：今日已用 \$0\.45 \/ \$1\.00/);
-    assert.match(usageCmd.data.reply.text, /\| 今日（\d{4}-\d{2}-\d{2}） \| \$0\.45 \| 2 轮 \|/);
+    assert.match(usageCmd.data.reply.text, /每日免费额度：今日已用 \$0\.78 \/ \$1\.00/);
+    assert.match(usageCmd.data.reply.text, /\| 今日（\d{4}-\d{2}-\d{2}） \| \$0\.78 \| 3 轮 \|/);
     assert.match(usageCmd.data.reply.text, /\| gpt-6\.3-astra \| \$8\/\$40 \| \$0\.44 \| 1 轮 \|/);
-    assert.doesNotMatch(usageCmd.data.reply.text, /gemini-4-neon-high/);
+    assert.match(usageCmd.data.reply.text, /\| gemini-helium-high \| \$1\.5\/\$7\.5 \| \$0\.33 \| 1 轮 \|/);
 
-    assert.match((await post(alice, aid, '/status')).data.reply.text, /\| 美元用量 \| 今日 \$0\.45 · 本月 \$0\.45/);
+    assert.match((await post(alice, aid, '/status')).data.reply.text, /\| 美元用量 \| 今日 \$0\.78 · 本月 \$0\.78/);
 
     const dashRes = await admin.request('/api/admin/dashboard');
     assert.equal(dashRes.status, 200);
-    assert.equal(dashRes.data.tokens.today.costUsd, 0.45);
+    assert.equal(dashRes.data.tokens.today.costUsd, 0.78);
     const aliceDir = (await admin.request('/api/admin/users')).data.users.find(u => u.username === 'alice');
     assert.equal(aliceDir.quota.period, 'daily');
     assert.equal(aliceDir.quota.limitUsd, 1);
-    assert.equal(aliceDir.quota.usedUsd, 0.447);
+    assert.equal(aliceDir.quota.usedUsd, 0.777);
   } finally {
     await f.close();
   }

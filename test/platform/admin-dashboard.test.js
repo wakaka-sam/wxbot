@@ -178,18 +178,20 @@ test('agy 对话自动记录每轮 token 用量并在管理员看板按用户、
     assert.equal(daily.at(-1).inputTokens, 6000);
     assert.equal(daily.at(-1).outputTokens, 1300);
 
-    // Per-user breakdown sorted by totalTokens DESC: Alice (10800) > Bob (5000)
+    // Per-user breakdown sorted by OpenRouter USD cost/credits DESC:
+    // Bob ($0.0360 on claude-opus-5-5-high) > Alice ($0.0256 across gemini-4-neon-high + claude-opus-5-5-high)
     assert.equal(tokens.byUser.length, 2);
-    assert.equal(tokens.byUser[0].username, 'alice');
-    assert.equal(tokens.byUser[0].totalTokens, 10800);
-    assert.equal(tokens.byUser[0].todayTokens, 8300);
-    assert.equal(tokens.byUser[0].todayTurns, 1);
-    assert.equal(tokens.byUser[0].todayInputTokens, 2000);
-    assert.equal(tokens.byUser[0].todayCachedReadTokens, 6000);
-    assert.equal(tokens.byUser[0].todayOutputTokens, 300);
-    assert.equal(tokens.byUser[0].turns, 2);
-    assert.equal(tokens.byUser[1].username, 'bob');
-    assert.equal(tokens.byUser[1].totalTokens, 5000);
+    assert.equal(tokens.byUser[0].username, 'bob');
+    assert.equal(tokens.byUser[0].totalTokens, 5000);
+    assert.ok(tokens.byUser[0].costUsd > tokens.byUser[1].costUsd);
+    assert.equal(tokens.byUser[1].username, 'alice');
+    assert.equal(tokens.byUser[1].totalTokens, 10800);
+    assert.equal(tokens.byUser[1].todayTokens, 8300);
+    assert.equal(tokens.byUser[1].todayTurns, 1);
+    assert.equal(tokens.byUser[1].todayInputTokens, 2000);
+    assert.equal(tokens.byUser[1].todayCachedReadTokens, 6000);
+    assert.equal(tokens.byUser[1].todayOutputTokens, 300);
+    assert.equal(tokens.byUser[1].turns, 2);
 
     // Per-model breakdown sorted by totalTokens DESC: gemini-4-neon-high (8300) > claude-opus-5-5-high (7500)
     assert.equal(tokens.byModel.length, 2);

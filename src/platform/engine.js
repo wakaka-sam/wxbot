@@ -734,10 +734,27 @@ export class Engine extends EventEmitter {
       if(this.sub2api?.enabled&&owner?.id)this.sub2api.invalidateCache(owner.id);
       const turnMicro=calculateCostMicroUsd({model:usedModel,...usage});
       if(turnMicro<=0)return;
-      const quotaAfter=this.quotaForUser(owner);
-      if(!quotaAfter?.enabled||quotaAfter.exempt)return;
-      // If user is linked to Sub2API on codex harness, Sub2API deducts users.balance directly via bal_key; avoid double-deducting local wallet.
-      const sub2Direct=Boolean(this.sub2api?.enabled&&usedHarness==='codex'&&this.sub2api.getLink(owner.id));
+      const quotaBefore=this.quotaForUser(owner);
+      if(!quotaBefore?.enabled||quotaBefore.exempt)return;
+      // Non-Codex harnesses (e.g. Agy / Gemini) bypass Sub2API's proxy, so sync their OpenRouter USD cost
+      // into Sub2API's unified subscription & balance ledger atomically and idempotently.
+      let sub2Synced=false;
+      if(this.sub2api?.enabled&&usedHarness!=='codex'&&owner.role!=='guest'){
+        try{
+          const wallet=this.payments.walletSummary(owner.id);
+          const syncRes=this.sub2api.syncExternalUsage(owner,{
+            costUsd:turnMicro/1e6,
+            refId:`wxbot-${usedHarness||'ext'}:${usageSeq}`,
+            note:`wxbot:${usedHarness||'ext'}:${usedModel||'unknown'}`,
+            wallet,
+          });
+          sub2Synced=Boolean(syncRes?.synced||syncRes?.duplicate);
+        }catch{}
+      }
+      const quotaAfter=sub2Synced?this.quotaForUser(owner):quotaBefore;
+      // If user is linked to Sub2API on codex harness (deducted by proxy) or just synced via syncExternalUsage,
+      // Sub2API already deducted users.balance directly; avoid double-deducting local wallet.
+      const sub2Direct=Boolean(sub2Synced||(this.sub2api?.enabled&&usedHarness==='codex'&&this.sub2api.getLink(owner.id)));
       if(!sub2Direct&&quotaAfter.usedMicroUsd>quotaAfter.limitMicroUsd&&quotaAfter.topupMicroUsd>0){
         const overflow=Math.min(turnMicro,quotaAfter.usedMicroUsd-quotaAfter.limitMicroUsd);
         if(overflow>0){

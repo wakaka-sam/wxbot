@@ -149,7 +149,7 @@ export class RetentionMailer {
         if (asst && (force || (shDow === 1 && shHour >= 9 && shHour < 12))) {
           const prevWeekStart = new Date(now - 7 * DAY_MS).toISOString();
           const prevTurns = this.db.prepare(
-            "SELECT COUNT(*) n FROM token_usage WHERE assistant_id=? AND created_at>=? AND harness='codex'"
+            'SELECT COUNT(*) n FROM token_usage WHERE assistant_id=? AND created_at>=?'
           ).get(asst.id, prevWeekStart).n;
           if (prevTurns > 0) {
             const summary = summarizeAssistantCredits(this.store.db, asst.id, { now });
