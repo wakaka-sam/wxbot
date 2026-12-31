@@ -767,6 +767,28 @@ test('/apikey 命令与 GET/POST /api/payments/apikey 支持自动开通、查�
     const afterBal = bridge.getLink(aliceUser.id).bal_key;
     assert.notEqual(afterBal, oldBalKey);
     assert.ok(cmdRotBal.data.reply.text.includes(afterBal));
+
+    // 5. Admin / exempt user without paid plan automatically maps to Max tier & unlocks extSubKey
+    const adminWallet = f.app.engine.payments.walletSummary(adminUser.id);
+    assert.equal(adminWallet.exempt, true);
+    assert.equal(bridge.effectiveTierFor(adminUser, adminWallet), 'max');
+    bridge.ensureUserLinked(adminUser, adminWallet, { forceSync: true });
+    const adminState = bridge.getLiveState(adminUser, adminWallet, { forceRefresh: true });
+    assert.equal(adminState.activeTier, 'max');
+    assert.equal(adminState.activeGroupId, 18);
+    assert.equal(adminState.extSubKeyActive, true);
+    assert.ok(adminState.extSubKey.startsWith('sk-'));
+
+    // Stale free link for admin auto-heals to Max on /apikey
+    f.app.store.db.prepare("UPDATE sub2api_links SET active_tier='free', active_group_id=16 WHERE user_id=?").run(adminUser.id);
+    const adminClient = f.client();
+    assert.equal((await adminClient.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' })).status, 200);
+    const adminAid = await create(adminClient, '管理员助手');
+    const adminCmd = await adminClient.request(`/api/assistants/${adminAid}/messages`, { text: '/apikey' });
+    assert.equal(adminCmd.status, 202);
+    assert.match(adminCmd.data.reply.text, /旗舰月卡 Max · 管理员\/白名单/);
+    assert.ok(adminCmd.data.reply.text.includes(adminState.extSubKey));
+    assert.equal(bridge.getLink(adminUser.id).active_tier, 'max');
   } finally {
     await f.close();
   }

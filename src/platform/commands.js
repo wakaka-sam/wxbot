@@ -213,13 +213,15 @@ function perform(engine,id,command,requestId,now,source){
    const targetArg=(parts[1]||'').toLowerCase();
    const kind=['balance','bal','topup','余额','加油包'].includes(targetArg)
     ?'balance'
-    :(['sub','plan','member','月卡','订阅'].includes(targetArg)?'ext_sub':(w.active?'ext_sub':'balance'));
+    :(['sub','plan','member','月卡','订阅'].includes(targetArg)?'ext_sub':((w.active||w.exempt||u.role==='admin')?'ext_sub':'balance'));
    const state=engine.sub2api.rotateManagedKey(u,kind,w);
    const newKey=kind==='balance'?state.balKey:state.extSubKey;
    const label=kind==='balance'?'永久加油包 API Key':'月卡直连 API Key';
    return {text:`已重置你的${label}（旧 Key 已立即失效）：\n\n接口地址（Base URL）：\n${state.baseUrl}\n\n新 ${label}：\n${newKey}\n\n请及时更新你在第三方工具中的配置，勿泄露给他人。`};
   }
-  if(!engine.sub2api.getLink(u.id)){
+  const existingLink=engine.sub2api.getLink(u.id);
+  const expectedTier=typeof engine.sub2api.effectiveTierFor==='function'?engine.sub2api.effectiveTierFor(u,w):null;
+  if(!existingLink||(expectedTier&&existingLink.active_tier!==expectedTier)){
    engine.sub2api.ensureUserLinked(u,w,{forceSync:true});
   }
   const state=engine.sub2api.getLiveState(u,w,{forceRefresh:true});
@@ -239,7 +241,9 @@ function perform(engine,id,command,requestId,now,source){
     :'';
    const usageNote=quota?.enabled&&!quota.exempt
     ?`（${quota.tierLabel} · 本周期已用 ${formatUsd(quota.usedUsd,{smallPrecision:true})} / ${formatUsd(quota.limitUsd)}）`
-    :`（${w.tierLabel||'月卡会员'}）`;
+    :(state.subscription?.limitUsd>0
+     ?`（${w.exempt||u.role==='admin'?'旗舰月卡 Max · 管理员/白名单':(w.tierLabel||'月卡会员')} · 本周期已用 ${formatUsd(state.subscription.usedUsd||0,{smallPrecision:true})} / ${formatUsd(state.subscription.limitUsd)}）`
+     :`（${w.tierLabel||'月卡会员'}）`);
    lines.push('',`月卡直连 Key${usageNote}${guardNote}：`,state.extSubKey);
   }else{
    lines.push('',`月卡直连 Key：未解锁（升级标准月卡 Pro $20/7天 或旗舰月卡 Max $50/7天 后自动开启，发送 /pay 查看）`);

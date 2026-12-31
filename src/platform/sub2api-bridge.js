@@ -552,13 +552,18 @@ export class Sub2ApiBridge {
     }
   }
 
+  effectiveTierFor(wxUser, wallet = null) {
+    if (wxUser?.role === 'admin' || wallet?.exempt) return 'max';
+    return wallet?.active ? (wallet.tier === 'pro' ? 'pro' : 'max') : 'free';
+  }
+
   // Ensure a registered wxbot user has a linked sub2api user, 3 managed keys, and active subscription row.
   ensureUserLinked(wxUser, wallet = null, { forceSync = false } = {}) {
     if (!this.enabled) return null;
     if (!wxUser || wxUser.role === 'guest') return null;
 
     const cfg = this.config();
-    const tier = wallet?.active ? (wallet.tier === 'pro' ? 'pro' : 'max') : 'free';
+    const tier = this.effectiveTierFor(wxUser, wallet);
     const targetGroupId = this.groupIdForTier(tier);
     const expiresIso = wallet?.active && wallet.planExpiresAt
       ? new Date(Number(wallet.planExpiresAt)).toISOString()
@@ -811,7 +816,7 @@ export class Sub2ApiBridge {
     // Pre-insert link pointing to targetSub2UserId with fresh managed keys, then run ensureUserLinked(forceSync=true)
     const ts = nowIso();
     const cfg = this.config();
-    const tier = wallet?.active ? (wallet.tier === 'pro' ? 'pro' : 'max') : 'free';
+    const tier = this.effectiveTierFor(wxUser, wallet);
     const targetGroupId = this.groupIdForTier(tier);
     const existingAfter = this.getLink(wxUser.id);
     if (!existingAfter) {
@@ -844,7 +849,8 @@ export class Sub2ApiBridge {
     }
     const targetKind = kind === 'balance' ? 'balance' : 'ext_sub';
     let link = this.getLink(wxUser.id);
-    if (!link) {
+    const expectedTier = this.effectiveTierFor(wxUser, wallet);
+    if (!link || link.active_tier !== expectedTier) {
       link = this.ensureUserLinked(wxUser, wallet, { forceSync: true });
     }
     if (!link) throw new AppError(503, '暂时无法初始化 API Key，请稍后重试');

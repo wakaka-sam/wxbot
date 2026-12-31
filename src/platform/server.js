@@ -563,8 +563,12 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
     const rawWallet=engine.payments.walletSummary(user.id);
     const autoProvision=path==='/api/payments/apikey'||url.searchParams.get('autoProvision')==='1';
-    if(autoProvision&&engine.sub2api.enabled&&user.role!=='guest'&&!engine.sub2api.getLink(user.id)){
-     try{engine.sub2api.ensureUserLinked(user,rawWallet,{forceSync:true});}catch{}
+    if(autoProvision&&engine.sub2api.enabled&&user.role!=='guest'){
+     const existingLink=engine.sub2api.getLink(user.id);
+     const expectedTier=typeof engine.sub2api.effectiveTierFor==='function'?engine.sub2api.effectiveTierFor(user,rawWallet):null;
+     if(!existingLink||(expectedTier&&existingLink.active_tier!==expectedTier)){
+      try{engine.sub2api.ensureUserLinked(user,rawWallet,{forceSync:true});}catch{}
+     }
     }
     const sub2api=engine.sub2api.getLiveState(user,rawWallet,{forceRefresh:url.searchParams.get('refresh')==='1'});
     const quota=engine.quotaForUser(user);
