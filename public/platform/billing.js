@@ -151,9 +151,11 @@ export function createBillingManager({ api, toast, onPaid, onOpenApiKey }) {
         ? '白名单不限额'
         : w.tier === 'max'
           ? `旗舰 Max · ${fmtUsd(pol.maxWeeklyUsd)}/周`
-          : w.tier === 'pro'
-            ? `标准 Pro · ${fmtUsd(pol.proWeeklyUsd)}/周`
-            : `免费版 · ${fmtUsd(pol.freeDailyUsd)}/天`;
+          : w.tier === 'trial_max'
+            ? `Max 体验 · ${fmtUsd(pol.trialMaxWeeklyUsd ?? 20)} 封顶（仅站内）`
+            : w.tier === 'pro'
+              ? `标准 Pro · ${fmtUsd(pol.proWeeklyUsd)}/周`
+              : `免费版 · ${fmtUsd(pol.freeDailyUsd)}/天`;
       modeBadge.classList.toggle('is-enforced', Boolean(w.enforced && !w.exempt));
     }
     if (accountHint) {
@@ -237,7 +239,9 @@ export function createBillingManager({ api, toast, onPaid, onOpenApiKey }) {
     desc.className = 'muted';
     desc.textContent = s2.extSubKeyActive
       ? '你的专属 API Key 已就绪，可直接填入 Cursor、Cherry Studio、Codex CLI、OpenAI SDK 等第三方工具，与本助手共用同一份周期额度与永久加油包余额（微信也可发 /apikey 获取）。'
-      : '正式账号均可在左侧「API Key」获取第三方工具直连 Key；升级标准月卡 Pro 或旗舰月卡 Max 后，自动解锁月卡周期额度直连 Key。';
+      : (overview?.wallet?.tier === 'trial_max' || s2.isTrial)
+        ? '当前为 Max 体验会员，仅限在 wxbot 站内使用（不含外部 API Key）；升级正式标准月卡 Pro 或旗舰月卡 Max 后，自动解锁月卡周期额度直连 Key。'
+        : '正式账号均可在左侧「API Key」获取第三方工具直连 Key；升级标准月卡 Pro 或旗舰月卡 Max 后，自动解锁月卡周期额度直连 Key。';
 
     const acts = document.createElement('div');
     acts.className = 'billing-sub2api-actions';
@@ -450,15 +454,15 @@ export function createBillingManager({ api, toast, onPaid, onOpenApiKey }) {
         row.className = 'billing-order-row';
         const left = document.createElement('div');
         const strong = document.createElement('strong');
-        const isMicro = item.meta?.unit === 'micro_usd' || ['redeem_topup', 'topup_pack', 'topup_spend', 'admin_topup', 'referral_reward'].includes(item.kind);
+        const isMicro = item.meta?.unit === 'micro_usd' || ['redeem_topup', 'topup_pack', 'topup_spend', 'admin_topup', 'referral_reward', 'referral_purchase_reward'].includes(item.kind);
         if (isMicro) {
           const usd = Number(item.delta || 0) / 1_000_000;
           const sign = usd > 0 ? '+' : '-';
-          const label = item.kind === 'topup_spend' ? '加油包抵扣' : item.kind === 'referral_reward' ? '邀请奖励' : '永久加油包';
+          const label = item.kind === 'topup_spend' ? '加油包抵扣' : (item.kind === 'referral_reward' || item.kind === 'referral_purchase_reward') ? '邀请首充奖励' : '永久加油包';
           strong.textContent = `${label} · ${sign}${fmtUsd(Math.abs(usd))}`;
         } else {
           const sign = Number(item.delta) > 0 ? '+' : '';
-          const label = item.kind === 'redeem' ? '月卡兑换' : item.kind === 'referral_bonus' ? '邀请新人礼' : item.kind === 'admin_adjust' ? '管理员调整' : '有效期变动';
+          const label = item.kind === 'redeem' ? '月卡兑换' : item.kind === 'wechat_bind_trial' ? '微信新人体验' : item.kind === 'referral_activation_reward' ? '邀请激活奖励' : item.kind === 'referral_bonus' ? '邀请新人礼' : item.kind === 'admin_adjust' ? '管理员调整' : '有效期变动';
           strong.textContent = `${label} · ${sign}${fmtNum(item.delta)} 天`;
         }
         const meta = document.createElement('small');

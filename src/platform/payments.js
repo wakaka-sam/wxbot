@@ -16,6 +16,7 @@ import {
 } from './credits.js';
 
 export const DEFAULT_FREE_TRIAL_DAYS = 0;
+export const DEFAULT_WECHAT_TRIAL_DAYS = 3;
 export const DEFAULT_ORDER_TTL_MS = 30 * 60 * 1000;
 export const DEFAULT_MAX_PENDING_ORDERS = 3;
 export const DEFAULT_BILLING_TOKEN_TTL_MS = 30 * 60 * 1000;
@@ -194,11 +195,12 @@ function normalizePlanAlias(planId) {
 }
 
 export class Payments {
-  constructor(store, { alipay, publicUrl, plans, onOrderCompleted, onRedeemCompleted, env = process.env } = {}) {
+  constructor(store, { alipay, publicUrl, plans, wechatTrialDays, onOrderCompleted, onRedeemCompleted, env = process.env } = {}) {
     this.store = store;
     this.db = store.db;
     this.publicUrl = String(publicUrl || '').replace(/\/+$/, '');
     this.env = env;
+    this.wechatTrialDaysOption = Number.isInteger(wechatTrialDays) && wechatTrialDays >= 0 ? wechatTrialDays : null;
     this.alipay = alipay || new AlipayClient(loadAlipayConfigFromEnv(env, { publicUrl: this.publicUrl }));
     this.plans = plans || loadRechargePlans(env.PLATFORM_PAYMENT_PLANS);
     this.onOrderCompleted = onOrderCompleted || null;
@@ -300,6 +302,15 @@ export class Payments {
       CREATE INDEX IF NOT EXISTS redeem_codes_batch ON redeem_codes(batch_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS redeem_codes_status ON redeem_codes(status, created_at DESC);
       CREATE UNIQUE INDEX IF NOT EXISTS redeem_codes_external_order ON redeem_codes(channel, external_order_id) WHERE external_order_id IS NOT NULL AND external_order_id != '';
+      CREATE TABLE IF NOT EXISTS wechat_trial_grants(
+        wechat_user_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id),
+        assistant_id TEXT,
+        days INTEGER NOT NULL,
+        source TEXT NOT NULL DEFAULT 'wechat_bind',
+        granted_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS wechat_trial_grants_user ON wechat_trial_grants(user_id);
     `);
 
     // Backwards-compatible migrations for existing databases
@@ -384,6 +395,26 @@ export class Payments {
     return DEFAULT_FREE_TRIAL_DAYS;
   }
 
+  wechatTrialDays() {
+    const stored = this.store.get('billing:wechat-trial-days');
+    if (Number.isInteger(stored) && stored >= 0) return stored;
+    if (this.wechatTrialDaysOption !== null) return this.wechatTrialDaysOption;
+    const raw = this.env.PLATFORM_WECHAT_TRIAL_DAYS;
+    if (raw !== undefined && String(raw).trim() !== '') {
+      const n = Number(raw);
+      if (Number.isInteger(n) && n >= 0) return n;
+    }
+    return DEFAULT_WECHAT_TRIAL_DAYS;
+  }
+
+  wechatTrialConfig() {
+    const pol = this.quotaPolicy();
+    return {
+      naturalDays: this.wechatTrialDays(),
+      capUsd: pol.trialMaxWeeklyUsd,
+    };
+  }
+
   isExempt(user) {
     if (!user) return false;
     if (user.role === 'admin') return true;
@@ -415,12 +446,13 @@ export class Payments {
   activeTierOf(wallet, now = Date.now()) {
     const expiresAt = Number(wallet?.plan_expires_at) || 0;
     if (!expiresAt || expiresAt <= now) return 'free';
+    if (wallet.plan_tier === 'trial_max') return 'trial_max';
     return wallet.plan_tier === 'pro' ? 'pro' : 'max';
   }
 
   applyMembershipInTx(userId, days, { tier = 'max', kind, refId, note, meta = {}, now = Date.now() }) {
     const wallet = this.ensureWallet(userId);
-    const targetTier = tier === 'pro' ? 'pro' : 'max';
+    const targetTier = ['pro', 'trial_max', 'max'].includes(tier) ? tier : 'max';
     const currentExp = Number(wallet.plan_expires_at) || 0;
     const currentActive = currentExp > now;
     const currentTier = this.activeTierOf(wallet, now);
@@ -439,6 +471,22 @@ export class Payments {
       } else {
         nextTier = currentTier === 'free' ? targetTier : currentTier;
       }
+    } else if (targetTier === 'trial_max') {
+      if (currentActive && (currentTier === 'pro' || currentTier === 'max')) {
+        // Active paid member: extend existing paid membership without downgrading to trial_max
+        nextExp = currentExp + days * DAY_MS;
+        nextTier = currentTier;
+        conversionNote = `（当前为${PLAN_TIER_LABELS[currentTier]}，已直接顺延 ${days} 天）`;
+      } else {
+        const base = currentActive && currentTier === 'trial_max' ? currentExp : now;
+        nextExp = base + days * DAY_MS;
+        nextTier = 'trial_max';
+      }
+    } else if (currentActive && currentTier === 'trial_max') {
+      // Upgrading from free trial_max to paid Pro/Max: replace trial directly, never convert free trial days into paid days
+      nextExp = now + days * DAY_MS;
+      nextTier = targetTier;
+      conversionNote = '（已从 Max 体验会员升级为正式月卡，并解锁外部 API Key）';
     } else if (!currentActive || currentTier === targetTier) {
       const base = Math.max(now, currentExp);
       nextExp = base + days * DAY_MS;
@@ -495,6 +543,72 @@ export class Payments {
   // Legacy alias
   extendMembershipInTx(userId, days, opts = {}) {
     return this.applyMembershipInTx(userId, days, { tier: opts.tier || 'max', ...opts });
+  }
+
+  hasReceivedWechatTrial(userId, wechatUserId = null) {
+    if (wechatUserId) {
+      const byWx = this.db.prepare('SELECT wechat_user_id FROM wechat_trial_grants WHERE wechat_user_id=?').get(wechatUserId);
+      if (byWx) return true;
+    }
+    if (userId) {
+      const byUser = this.db.prepare('SELECT wechat_user_id FROM wechat_trial_grants WHERE user_id=? LIMIT 1').get(userId);
+      if (byUser) return true;
+    }
+    return false;
+  }
+
+  grantWechatBindTrial(userId, { wechatUserId, assistantId = null, days = null, emailConfigured = false, now = Date.now() } = {}) {
+    const grantDays = days != null ? Math.max(0, Math.floor(Number(days) || 0)) : this.wechatTrialDays();
+    if (!grantDays) return { granted: false, reason: 'disabled' };
+    if (!userId || !wechatUserId) return { granted: false, reason: 'missing_identity' };
+    const user = this.store.user(userId);
+    if (!user || user.role === 'guest' || user.role === 'admin' || this.isExempt(user)) {
+      return { granted: false, reason: 'ineligible_role' };
+    }
+    if (emailConfigured && !user.email) {
+      return { granted: false, reason: 'email_required' };
+    }
+    const capUsd = this.quotaPolicy().trialMaxWeeklyUsd;
+    return this.store.tx(() => {
+      const dupWx = this.db.prepare('SELECT wechat_user_id FROM wechat_trial_grants WHERE wechat_user_id=?').get(wechatUserId);
+      if (dupWx) return { granted: false, reason: 'duplicate_wechat' };
+      const dupUser = this.db.prepare('SELECT wechat_user_id FROM wechat_trial_grants WHERE user_id=? LIMIT 1').get(userId);
+      if (dupUser) return { granted: false, reason: 'already_granted_user' };
+
+      const wallet = this.ensureWallet(userId);
+      const currentTier = this.activeTierOf(wallet, now);
+      if (currentTier === 'pro' || currentTier === 'max') {
+        return { granted: false, reason: 'already_paid_member' };
+      }
+
+      const ts = nowIso();
+      this.db.prepare(
+        'INSERT INTO wechat_trial_grants(wechat_user_id,user_id,assistant_id,days,source,granted_at) VALUES(?,?,?,?,?,?)'
+      ).run(wechatUserId, userId, assistantId || null, grantDays, 'wechat_bind', ts);
+
+      const applied = this.applyMembershipInTx(userId, grantDays, {
+        tier: 'trial_max',
+        kind: 'wechat_bind_trial',
+        refId: `wechat-trial:${wechatUserId}`,
+        note: `首次绑定微信新人礼：赠送 ${grantDays} 天 Max 体验会员（仅限 wxbot 站内，额度封顶 ${formatUsd(capUsd)}）`,
+        meta: { wechatUserId, assistantId, capUsd, externalApiKeyAllowed: false },
+        now,
+      });
+
+      this.store.audit(userId, 'wechat-bind-trial', `${wechatUserId}:+${grantDays}d:trial_max`);
+      return {
+        granted: true,
+        userId,
+        wechatUserId,
+        assistantId,
+        days: grantDays,
+        tier: applied.planTier,
+        capUsd,
+        planExpiresAt: applied.planExpiresAt,
+        planExpiresLabel: applied.planExpiresAt ? formatShanghaiExpiry(applied.planExpiresAt) : null,
+        remainingDays: applied.remainingDays,
+      };
+    });
   }
 
   applyTopupInTx(userId, microUsd, { kind = 'topup_pack', refId, note, meta = {} }) {
@@ -603,6 +717,8 @@ export class Payments {
       expiringSoon,
       tier,
       tierLabel: exempt ? '白名单 / 管理员' : PLAN_TIER_LABELS[tier],
+      isTrial: tier === 'trial_max',
+      canUseExternalSubKey: Boolean(exempt || tier === 'pro' || tier === 'max'),
       planExpiresAt,
       planExpiresLabel: planExpiresAt ? formatShanghaiExpiry(planExpiresAt) : null,
       remainingDays,
@@ -1539,7 +1655,7 @@ export class Payments {
     return processed;
   }
 
-  adminUpdateConfig(adminUser, { billingMode, freeTrialDays, freeDailyUsd, proWeeklyUsd, maxWeeklyUsd } = {}) {
+  adminUpdateConfig(adminUser, { billingMode, freeTrialDays, wechatTrialDays, freeDailyUsd, trialMaxWeeklyUsd, proWeeklyUsd, maxWeeklyUsd } = {}) {
     if (billingMode !== undefined) {
       if (!['beta_free', 'enforced'].includes(billingMode)) {
         throw new AppError(400, 'billingMode 仅支持 beta_free 或 enforced');
@@ -1555,10 +1671,19 @@ export class Payments {
       this.store.set('billing:free-trial-days', n);
       this.store.audit(adminUser.id, 'billing-free-trial-days', String(n));
     }
-    if (freeDailyUsd !== undefined || proWeeklyUsd !== undefined || maxWeeklyUsd !== undefined) {
+    if (wechatTrialDays !== undefined) {
+      const n = Number(wechatTrialDays);
+      if (!Number.isInteger(n) || n < 0 || n > 365) {
+        throw new AppError(400, '绑定微信体验天数须为 0–365 的整数');
+      }
+      this.store.set('billing:wechat-trial-days', n);
+      this.store.audit(adminUser.id, 'billing-wechat-trial-days', String(n));
+    }
+    if (freeDailyUsd !== undefined || trialMaxWeeklyUsd !== undefined || proWeeklyUsd !== undefined || maxWeeklyUsd !== undefined) {
       const cur = this.quotaPolicy();
       const next = {
         freeDailyUsd: freeDailyUsd !== undefined ? Number(freeDailyUsd) : cur.freeDailyUsd,
+        trialMaxWeeklyUsd: trialMaxWeeklyUsd !== undefined ? Number(trialMaxWeeklyUsd) : cur.trialMaxWeeklyUsd,
         proWeeklyUsd: proWeeklyUsd !== undefined ? Number(proWeeklyUsd) : cur.proWeeklyUsd,
         maxWeeklyUsd: maxWeeklyUsd !== undefined ? Number(maxWeeklyUsd) : cur.maxWeeklyUsd,
       };
@@ -1594,8 +1719,8 @@ export class Payments {
       if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 3650) {
         throw new AppError(400, '调整天数须为非零整数（绝对值不超过 3650 天）');
       }
-      const targetTier = tier === 'pro' ? 'pro' : 'max';
-      const cleanNote = String(note || '').trim().slice(0, 200) || (amount > 0 ? `管理员赠送 ${amount} 天${targetTier === 'pro' ? '标准月卡 Pro' : '旗舰月卡 Max'}` : `管理员扣减 ${Math.abs(amount)} 天`);
+      const targetTier = ['pro', 'trial_max', 'max'].includes(tier) ? tier : 'max';
+      const cleanNote = String(note || '').trim().slice(0, 200) || (amount > 0 ? `管理员赠送 ${amount} 天${PLAN_TIER_LABELS[targetTier] || '旗舰月卡 Max'}` : `管理员扣减 ${Math.abs(amount)} 天`);
       this.store.tx(() => {
         this.applyMembershipInTx(targetUserId, amount, {
           tier: targetTier,
@@ -1637,16 +1762,18 @@ export class Payments {
     const row = this.db.prepare(`
       SELECT
         SUM(CASE WHEN plan_expires_at > ? THEN 1 ELSE 0 END) AS activeMembers,
+        SUM(CASE WHEN plan_expires_at > ? AND plan_tier='trial_max' THEN 1 ELSE 0 END) AS activeTrialMembers,
         SUM(CASE WHEN plan_expires_at > ? AND plan_tier='pro' THEN 1 ELSE 0 END) AS activeProMembers,
-        SUM(CASE WHEN plan_expires_at > ? AND (plan_tier IS NULL OR plan_tier!='pro') THEN 1 ELSE 0 END) AS activeMaxMembers,
+        SUM(CASE WHEN plan_expires_at > ? AND (plan_tier IS NULL OR plan_tier NOT IN ('pro','trial_max')) THEN 1 ELSE 0 END) AS activeMaxMembers,
         COALESCE(SUM(topup_micro_usd), 0) AS unspentTopupMicroUsd,
         COALESCE(SUM(total_topup_micro_usd), 0) AS totalTopupMicroUsd,
         COALESCE(SUM(total_topup_spent_micro_usd), 0) AS totalTopupSpentMicroUsd,
         SUM(CASE WHEN topup_micro_usd > 0 THEN 1 ELSE 0 END) AS topupHolders
       FROM wallets
-    `).get(now, now, now);
+    `).get(now, now, now, now);
     return {
       activeMembers: Number(row.activeMembers) || 0,
+      activeTrialMembers: Number(row.activeTrialMembers) || 0,
       activeProMembers: Number(row.activeProMembers) || 0,
       activeMaxMembers: Number(row.activeMaxMembers) || 0,
       topupHolders: Number(row.topupHolders) || 0,

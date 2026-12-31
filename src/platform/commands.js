@@ -170,7 +170,9 @@ function perform(engine,id,command,requestId,now,source){
    const bindUrl=engine.guestBindUrl(id)||'网页端「绑定账号」入口';
    return {text:`游客账号暂无法生成邀请链接，请先绑定正式账号：\n${bindUrl}`};
   }
-  return {text:`🎁 邀请好友 · 双方得奖励\n你的专属邀请码：${summary.code}\n专属邀请链接：\n${summary.inviteUrl}\n\n奖励规则：\n· 好友通过链接注册并完成邮箱验证 + 首次连接微信\n· 好友立得：${summary.config.inviteeDays} 天标准月卡 Pro 体验（解锁 Terra / Sol + 每周 $20 额度）\n· 你立得：+${formatUsd(summary.config.inviterUsd)} 永久加油包（每月最多领 ${summary.monthlyCap} 次，本月已领 ${summary.monthRewardedCount}/${summary.monthlyCap}）\n\n我的邀请战绩：已邀请 ${summary.totalInvited} 人 · 已发奖 ${summary.rewardedCount} 人 · 累计获赠 ${formatUsd(summary.totalRewardUsd)}`};
+  const c=summary.config;
+  const wxTip=summary.wechatBound?'':'\n⚠️ 请先完成微信绑定，好友达标后奖励才能正常发放。';
+  return {text:`🎁 邀请好友 · 两阶段阶梯奖励${wxTip}\n你的专属邀请码：${summary.code}\n专属邀请链接：\n${summary.inviteUrl}\n\n奖励规则：\n1️⃣ 阶段一（拉新激活）：好友通过链接注册（邮箱验证）+ 绑定新微信 + 在微信聊满 ${c.minWechatTurns} 轮有效对话\n   · 好友立享：${c.invitedTrialTotalDays} 天 Max 体验会员（自然绑定 ${c.naturalTrialDays} 天 + 激活加赠 ${c.inviteeBonusDays} 天，封顶 $${c.trialMaxCapUsd}，仅限 wxbot 站内）\n   · 你立得：+${c.inviterActivationDays} 天会员时长（付费 Pro/Max 直接顺延，免费用户送站内 Max 体验；本月已领 ${summary.monthRewardedCount}/${summary.monthlyCap} 次）\n2️⃣ 阶段二（好友首充）：好友首次付费开通 Pro（¥29）或 Max（¥60）月卡\n   · 双方各得：Pro +$${c.purchaseProUsd} / Max +$${c.purchaseMaxUsd} 永久加油包（永不过期，可用于 wxbot 与外部 API Key）\n\n我的战绩：已邀请 ${summary.totalInvited} 人 · 已激活 ${summary.rewardedCount} 人 · 已首充 ${summary.purchasedCount} 人 · 累计获赠 ${summary.totalRewardDays} 天 + ${formatUsd(summary.totalRewardUsd)} 加油包\n\n📋 可直接复制转发给微信好友：\n${summary.shareText}`};
  }
  if(name==='pay'){
   const u=engine.store.user(a.user_id);
@@ -189,7 +191,7 @@ function perform(engine,id,command,requestId,now,source){
   const link=engine.payments.billingUrl(id);
   const memberLine=w.exempt?'管理员 / 白名单（永久免限）':w.active?`${w.tierLabel} · 剩余 ${w.remainingDays} 天（到期：${w.planExpiresLabel}）`:w.expired?`免费版（原月卡已于 ${w.planExpiresLabel} 到期）`:'免费版';
   const topupLine=w.topupUsd>0?`\n永久加油包余额：${formatUsd(w.topupUsd)}（永不过期）`:'';
-  const quotaLine=`免费版每日 ${formatUsd(pol.freeDailyUsd)}/天（仅 Luna）· 标准月卡 Pro 每周 ${formatUsd(pol.proWeeklyUsd)}（解锁 Terra/Sol）· 旗舰月卡 Max 每周 ${formatUsd(pol.maxWeeklyUsd)}（全模型含 Astra）`;
+  const quotaLine=`免费版每日 ${formatUsd(pol.freeDailyUsd)}/天（仅 Luna）· 新绑微信送 Max 体验（封顶 ${formatUsd(pol.trialMaxWeeklyUsd)}，仅限站内）· 标准月卡 Pro 每周 ${formatUsd(pol.proWeeklyUsd)}（解锁 Terra/Sol + API Key）· 旗舰月卡 Max 每周 ${formatUsd(pol.maxWeeklyUsd)}（全模型含 Astra + API Key）`;
   const extra=[];
   if(xy.enabled){
    extra.push(`闲鱼自助购码：${xy.copyText||xy.storeUrl||xy.hint}`);
@@ -213,7 +215,7 @@ function perform(engine,id,command,requestId,now,source){
    const targetArg=(parts[1]||'').toLowerCase();
    const kind=['balance','bal','topup','余额','加油包'].includes(targetArg)
     ?'balance'
-    :(['sub','plan','member','月卡','订阅'].includes(targetArg)?'ext_sub':((w.active||w.exempt||u.role==='admin')?'ext_sub':'balance'));
+    :(['sub','plan','member','月卡','订阅'].includes(targetArg)?'ext_sub':((w.canUseExternalSubKey||w.exempt||u.role==='admin')?'ext_sub':'balance'));
    const state=engine.sub2api.rotateManagedKey(u,kind,w);
    const newKey=kind==='balance'?state.balKey:state.extSubKey;
    const label=kind==='balance'?'永久加油包 API Key':'月卡直连 API Key';
@@ -245,6 +247,8 @@ function perform(engine,id,command,requestId,now,source){
      ?`（${w.exempt||u.role==='admin'?'旗舰月卡 Max · 管理员/白名单':(w.tierLabel||'月卡会员')} · 本周期已用 ${formatUsd(state.subscription.usedUsd||0,{smallPrecision:true})} / ${formatUsd(state.subscription.limitUsd)}）`
      :`（${w.tierLabel||'月卡会员'}）`);
    lines.push('',`月卡直连 Key${usageNote}${guardNote}：`,state.extSubKey);
+  }else if(w.tier==='trial_max'||state.isTrial){
+   lines.push('',`月卡直连 Key：未解锁（当前为 Max 体验会员，仅限在 wxbot 站内使用；升级正式标准月卡 Pro 或旗舰月卡 Max 后自动开启，发送 /pay 查看）`);
   }else{
    lines.push('',`月卡直连 Key：未解锁（升级标准月卡 Pro $20/7天 或旗舰月卡 Max $50/7天 后自动开启，发送 /pay 查看）`);
   }

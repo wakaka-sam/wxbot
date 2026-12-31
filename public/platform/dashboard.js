@@ -463,11 +463,11 @@ export function createAdminDashboard({ container, api, onOpenUser, onOpenOps, on
         el('span', `dash-tag ${Number(liab.unspentTopupUsd || 0) > 200 ? 'tone-warn' : 'tone-green'}`, `估算 MRR ¥${rev.estimatedMrrCny || 0}`)
       );
       const comKv = el('div', 'dash-kv-list');
-      addKv(comKv, '活跃月卡会员', `${liab.activeMembers || 0} 人（Pro ${liab.activeProMembers || 0} · Max ${liab.activeMaxMembers || 0}）`);
+      addKv(comKv, '活跃月卡与体验会员', `${liab.activeMembers || 0} 人（Pro ${liab.activeProMembers || 0} · Max ${liab.activeMaxMembers || 0} · Max体验 ${liab.activeTrialMembers || 0}）`);
       addKv(comKv, '已核销卡密 + 直连估算营收', `¥${Number(rev.totalEstimatedRevenueCny || 0).toFixed(0)}（卡密 ¥${Number(rev.redeemedRevenueCny || 0).toFixed(0)} · 直连 ¥${Number(rev.directPaidCny || 0).toFixed(0)}）`);
       addKv(comKv, '近 7 / 30 日 API 消耗（按拆包约折合成本）', `$${Number(rev.apiBurn7dUsd || 0).toFixed(2)}（≈¥${Number(rev.estUpstreamCost7dCny || 0).toFixed(0)}） / $${Number(rev.apiBurn30dUsd || 0).toFixed(2)}（≈¥${Number(rev.estUpstreamCost30dCny || 0).toFixed(0)}）`);
       addKv(comKv, '永久加油包持有人 / 未兑付负债', `${liab.topupHolders || 0} 人 · $${Number(liab.unspentTopupUsd || 0).toFixed(2)}（已消耗 $${Number(liab.totalTopupSpentUsd || 0).toFixed(2)}）`);
-      addKv(comKv, '老带新裂变（/invite）', `邀请 ${ref.totalInvited || 0} · 已发奖 ${ref.rewardedCount || 0} · 发放 $${Number(ref.totalRewardUsd || 0).toFixed(2)} + ${ref.totalTrialDays || 0} 天体验`);
+      addKv(comKv, '老带新裂变（/invite）', `邀请 ${ref.totalInvited || 0} · 激活 ${ref.rewardedCount || 0} · 首充 ${ref.purchasedCount || 0} · 发放 ${ref.totalTrialDays || 0} 天 + $${Number(ref.totalRewardUsd || 0).toFixed(2)}（微信新人体验 ${ref.wechatTrialsGranted || 0} 人）`);
       addKv(comKv, 'Sub2API 额度互通', com.sub2api?.enabled ? `已启用 · 已打通 ${com.sub2api.linkedUsers || 0} 位用户` : '未启用');
       addKv(comKv, '留存邮件累计触达', `${rem.totalSent || 0} 封（到期 ${(rem.byKind?.expiry_3d?.count || 0) + (rem.byKind?.expiry_1d?.count || 0)} · 周报 ${rem.byKind?.weekly_digest?.count || 0} · 召回 ${rem.byKind?.inactive_7d?.count || 0}）`);
       comCard.append(comHead, comKv);
@@ -511,9 +511,14 @@ export function createAdminDashboard({ container, api, onOpenUser, onOpenOps, on
         const rList = el('div', 'dash-mini-list');
         for (const rr of com.recentReferrals.slice(0, 5)) {
           const rItem = el('div', 'dash-mini-row');
+          const tagLabel = rr.purchaseStatus === 'rewarded'
+            ? `已首充 +$${rr.rewardUsd}`
+            : rr.activationStatus === 'rewarded'
+              ? `已激活 +${rr.rewardDays || 0}天`
+              : '待激活';
           rItem.append(
             el('span', '', `${rr.inviter} → ${rr.invitee}（${rr.code}）`),
-            el('span', `dash-tag ${rr.status === 'rewarded' ? 'tone-green' : 'tone-neutral'}`, rr.status === 'rewarded' ? `已发奖 +$${rr.rewardUsd}` : '待绑定微信')
+            el('span', `dash-tag ${rr.purchaseStatus === 'rewarded' || rr.activationStatus === 'rewarded' ? 'tone-green' : 'tone-neutral'}`, tagLabel)
           );
           rList.append(rItem);
         }
@@ -756,7 +761,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onOpenOps, on
             el('span', `dash-dot ${r.wechatConnected ? 'online' : 'offline'}`, ''),
             el('strong', '', r.username)
           );
-          if (r.memberActive) uTop.append(el('span', 'dash-tag tone-green', r.tier === 'pro' ? 'Pro' : 'Max'));
+          if (r.memberActive) uTop.append(el('span', `dash-tag ${r.tier === 'trial_max' ? 'tone-warn' : 'tone-green'}`, r.tier === 'trial_max' ? 'Max体验' : r.tier === 'pro' ? 'Pro' : 'Max'));
           else if (r.role === 'admin') uTop.append(el('span', 'dash-pill role', '管理员'));
           else if (r.role === 'guest') uTop.append(el('span', 'dash-pill role', '游客'));
           else uTop.append(el('span', 'dash-tag tone-neutral', 'Free'));

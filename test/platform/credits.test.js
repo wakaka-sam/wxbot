@@ -96,6 +96,7 @@ test('OpenRouter 最新美元单价、微美元精确计算与档位权限（含
 
 test('/usage、/status、GET /usage 与管理员看板按 OpenRouter 美元统一统计 2026-12-17 起 Codex 与 Gemini/agy 对话', async () => {
   const f = await fixture();
+  f.app.store.set('billing:wechat-trial-days', 0);
   try {
     const alice = await register(f, 'alice');
     const aid = await create(alice, 'Alice助手');
@@ -194,6 +195,7 @@ test('混合周期额度：Free $1/天（每日重置）+ Pro $20/周 + Max $50/
   assert.equal(crossMonth.tomorrowResetLabel, '2027-01-02 00:00');
 
   const f = await fixture();
+  f.app.store.set('billing:wechat-trial-days', 0);
   try {
     const alice = await register(f, 'alice');
     const aid = await create(alice, 'Alice助手');

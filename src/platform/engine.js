@@ -139,7 +139,10 @@ export class Engine extends EventEmitter {
           }
           this.store.set(key,a.id);this.store.set(`assistant-binding:${a.id}`,{id:account.id,userId:account.userId});
         });
-        queueMicrotask(()=>{try{this.referrals.tryFulfillReferral(this,a.user_id,{wechatUserId:account.userId});}catch{}});
+        queueMicrotask(()=>{
+          try{this.tryGrantWechatBindTrial(a.user_id,{wechatUserId:account.userId,assistantId:a.id});}catch{}
+          try{this.referrals.tryFulfillActivation(this,a.user_id,{wechatUserId:account.userId});}catch{}
+        });
       }});
       const defaultKind=resolveUserHarness(this.store,a.user_id);
       const savedModel=savedAssistantModel(this.store,a.id,defaultKind);
@@ -403,8 +406,10 @@ export class Engine extends EventEmitter {
     if(quota?.exceeded){
       const upgradeTip=quota.tier==='free'
         ?`升级标准月卡（¥29/月，每周 ${formatUsd(quota.proWeeklyUsd)}）或购买永久加油包（¥15=$15）即可立即继续（发送 /pay 查看）。`
-        :'可购买 ¥15=$15 永久加油包（永不过期）立即扩容，或升级旗舰月卡（发送 /pay 查看）。';
-      const periodName=quota.period==='daily'?'今日免费额度':'本周额度';
+        :quota.tier==='trial_max'
+          ?`升级正式标准月卡 Pro（¥29/月）或旗舰月卡 Max（¥60/月）即可继续使用并解锁外部 API Key（发送 /pay 查看）。`
+          :'可购买 ¥15=$15 永久加油包（永不过期）立即扩容，或升级旗舰月卡（发送 /pay 查看）。';
+      const periodName=quota.period==='daily'?'今日免费额度':quota.tier==='trial_max'?'Max 体验会员额度':'本周额度';
       if(source==='web')throw new AppError(429,`${periodName}已用完（已用 ${formatUsd(quota.usedUsd,{smallPrecision:true})} / ${formatUsd(quota.limitUsd)}），将于 ${quota.resetLabel}（北京时间）自动重置。${upgradeTip}`,'WEEKLY_QUOTA_EXCEEDED',{usedUsd:quota.usedUsd,limitUsd:quota.limitUsd,used:quota.used,limit:quota.limit,remaining:0,period:quota.period,tier:quota.tier,member:quota.member,resetAt:quota.resetAt,resetLabel:quota.resetLabel});
       const notice=`${periodName}已用完（已用 ${formatUsd(quota.usedUsd,{smallPrecision:true})} / ${formatUsd(quota.limitUsd)}），已暂停继续回复。\n额度将于 ${quota.resetLabel}（北京时间）自动重置。\n${upgradeTip}\n发送 /quota 查看详细账单。`;
       const sk=`${source}:${key}`;
@@ -733,6 +738,11 @@ export class Engine extends EventEmitter {
           if(activeMainThreadId)r.topicsShownThread=activeMainThreadId;
           if(bridgedJobIds.length)clearScheduleBridge(this.store,id,bridgedJobIds);
           this.maybeNudgeWechatGuest(id,a,selected);
+          const hasWechatInput=selected.some(j=>j.message_id&&this.store.message(j.message_id)?.source==='wechat');
+          if(hasWechatInput){
+            try{this.referrals.tryFulfillActivation(this,a.user_id);}catch{}
+            this.maybeNudgeWechatInvite(id,a,selected);
+          }
         }
       }catch(error){
         if(error?.usage){try{const aErr=this.store.assistant(id),ownerErr=aErr&&this.store.user(aErr.user_id),usedHarness=error.harness||r.harness.kind||aErr?.harness||'agy',usedModel=error.model||r.harness.appliedModel||r.harness.model||assistantModel(this.store,id,r);const usageSeq=this.store.recordTokenUsage(id,{jobId:job.id,harness:usedHarness,model:usedModel,...error.usage});if(usageSeq&&ownerErr)this.settleTurnQuota(id,ownerErr,{usageSeq,usedModel,usedHarness,jobId:job.id,usage:error.usage});}catch{}}
@@ -812,12 +822,14 @@ export class Engine extends EventEmitter {
         const warnKey=`quota-warn:${owner.id}:${latestQuota.periodKey}`;
         if(!this.store.get(warnKey)){
           this.store.set(warnKey,{at:Date.now(),percent:latestQuota.percent});
-          const pName=latestQuota.period==='daily'?'今日免费额度':'本周额度';
+          const pName=latestQuota.period==='daily'?'今日免费额度':latestQuota.tier==='trial_max'?'Max 体验会员额度':'本周额度';
           const tail=latestQuota.topupUsd>0
             ?`永久加油包余额 ${formatUsd(latestQuota.topupUsd)}，用完周期额度后会自动无缝抵扣。`
             :(latestQuota.tier==='free'
-              ?`将于 ${latestQuota.resetLabel} 重置；如需更高额度或解锁 Terra/Sol/Astra，发送 /pay 查看月卡与加油包。`
-              :`将于 ${latestQuota.resetLabel} 重置；如需临时扩容可发送 /pay 了解 ¥15=$15 永久加油包。`);
+              ?`将于 ${latestQuota.resetLabel} 重置；如需更高额度或解锁 Terra/Sol/Astra，发送 /pay 查看月卡与加油包，也可发送 /invite 邀请好友赚会员时长。`
+              :latestQuota.tier==='trial_max'
+                ?`体验额度封顶 ${formatUsd(latestQuota.limitUsd)}；如需正式月卡及外部 API Key，发送 /pay 查看，也可发送 /invite 邀请好友赚会员延期。`
+                :`将于 ${latestQuota.resetLabel} 重置；如需临时扩容可发送 /pay 了解 ¥15=$15 永久加油包，也可发送 /invite 邀请好友赚会员延期与永久加油包。`);
           const text=`💡 温馨提示：${pName}已用 ${formatUsd(latestQuota.usedUsd,{smallPrecision:true})} / ${formatUsd(latestQuota.limitUsd)}（${latestQuota.percent}%）。${tail}`;
           const m=this.store.addMessage(id,{role:'system',kind:'status',source:'system',sourceKey:`quota-warn:${owner.id}:${latestQuota.periodKey}`,text});
           this.publish(id,'message',m);
@@ -853,6 +865,12 @@ export class Engine extends EventEmitter {
       }
       this.publish(a.id,'assistant',this.snapshot(a.id));
     }
+    if(!isTopup){
+      const paidTier=order.plan_tier||wallet?.tier;
+      if(paidTier==='pro'||paidTier==='max'){
+        try{this.referrals.tryFulfillPurchase(this,order.user_id,{planTier:paidTier,orderRef:`order:${order.id}`});}catch{}
+      }
+    }
   }
   notifyRedeemCompleted(record,userId,wallet,{source='web'}={}){
     if(!userId||!record?.id)return;
@@ -883,44 +901,138 @@ export class Engine extends EventEmitter {
       }
       this.publish(a.id,'assistant',this.snapshot(a.id));
     }
+    if(!isTopup){
+      const paidTier=record.tier||wallet?.tier;
+      if(paidTier==='pro'||paidTier==='max'){
+        try{this.referrals.tryFulfillPurchase(this,userId,{planTier:paidTier,orderRef:`redeem:${record.id}`});}catch{}
+      }
+    }
+  }
+  pushDirectNotice(userId,key,text,source='referral'){
+    for(const a of this.store.assistants(userId)){
+      const existing=this.store.db.prepare('SELECT id FROM messages WHERE assistant_id=? AND source_key=?').get(a.id,key);
+      if(!existing){
+        const msg=this.store.tx(()=>{
+          const m=this.store.addMessage(a.id,{role:'system',kind:'notice',text,source,sourceKey:key});
+          for(const d of this.textDeliveries(a.id,text,`${key}:${a.id}`))this.store.queueDelivery(d.id,a.id,{...d.payload,notice:'direct'});
+          return m;
+        });
+        this.publish(a.id,'message',msg);
+        this.deliver(a.id);
+      }
+      this.publish(a.id,'assistant',this.snapshot(a.id));
+    }
+  }
+  tryGrantWechatBindTrial(userId,{wechatUserId=null,assistantId=null,now=Date.now()}={}){
+    if(!userId)return {granted:false,reason:'no_user'};
+    let resolvedWxId=wechatUserId;
+    let resolvedAssistantId=assistantId;
+    if(!resolvedWxId){
+      for(const a of this.store.assistants(userId)){
+        const binding=this.store.get(`assistant-binding:${a.id}`);
+        if(binding?.userId){resolvedWxId=binding.userId;resolvedAssistantId=resolvedAssistantId||a.id;break;}
+      }
+    }
+    if(!resolvedWxId)return {granted:false,reason:'wechat_required'};
+    const outcome=this.payments.grantWechatBindTrial(userId,{
+      wechatUserId:resolvedWxId,
+      assistantId:resolvedAssistantId,
+      emailConfigured:this.emailConfigured,
+      now,
+    });
+    if(!outcome.granted)return outcome;
+    if(this.sub2api?.enabled){
+      try{
+        const owner=this.store.user(userId);
+        this.sub2api.syncRedeemMembership(owner,{tier:'trial_max',planExpiresAt:outcome.planExpiresAt});
+      }catch{}
+    }
+    // Never inject unsolicited messages on QR scan (WeChat blocks sends before the user's first message,
+    // and pairing must keep chat history clean). Push updated assistant snapshot so Web UI updates immediately.
+    for(const a of this.store.assistants(userId)){
+      this.publish(a.id,'assistant',this.snapshot(a.id));
+    }
+    return outcome;
   }
   notifyReferralRewarded(outcome){
     if(!outcome?.referralId)return;
-    const pushNotice=(uid,key,text)=>{
-      for(const a of this.store.assistants(uid)){
-        const existing=this.store.db.prepare('SELECT id FROM messages WHERE assistant_id=? AND source_key=?').get(a.id,key);
-        if(!existing){
-          const msg=this.store.tx(()=>{
-            const m=this.store.addMessage(a.id,{role:'system',kind:'notice',text,source:'referral',sourceKey:key});
-            for(const d of this.textDeliveries(a.id,text,`${key}:${a.id}`))this.store.queueDelivery(d.id,a.id,{...d.payload,notice:'direct'});
-            return m;
-          });
-          this.publish(a.id,'message',msg);
-          this.deliver(a.id);
-        }
-        this.publish(a.id,'assistant',this.snapshot(a.id));
-      }
-    };
     if(outcome.inviteeDays>0){
       if(this.sub2api?.enabled){
         try{
           const invitee=this.store.user(outcome.inviteeUserId);
           const w=this.payments.walletSummary(outcome.inviteeUserId);
-          this.sub2api.syncRedeemMembership(invitee,{tier:w?.tier||'pro',planExpiresAt:w?.planExpiresAt});
+          this.sub2api.syncRedeemMembership(invitee,{tier:w?.tier||'trial_max',planExpiresAt:w?.planExpiresAt});
         }catch{}
       }
-      pushNotice(outcome.inviteeUserId,`referral-invitee:${outcome.referralId}`,`🎁 好友邀请新人礼已到账：已为你开通 ${outcome.inviteeDays} 天「标准月卡 Pro」体验（每周 $20 额度，解锁 Luna / Terra / Sol）。发送 /modellist 立即体验！`);
+      const isTrial=outcome.inviteeTier==='trial_max';
+      const msg=isTrial
+        ?`🎁 好友邀请激活加赠已到账：你在微信已完成 ${outcome.turns||3} 轮对话，已为你额外延长 +${outcome.inviteeDays} 天「Max 体验会员」（当前剩余 ${outcome.inviteeRemainingDays} 天，站内额度封顶 ${formatUsd(outcome.trialCapUsd||20)}，仅限 wxbot 内使用）。\n后续首次开通正式 Pro/Max 月卡，你和好友还将再各得最高 $15 永久加油包！`
+        :`🎁 好友邀请激活加赠已到账：已为你的当前正式月卡顺延 +${outcome.inviteeDays} 天（当前剩余 ${outcome.inviteeRemainingDays} 天）。`;
+      this.pushDirectNotice(outcome.inviteeUserId,`referral-invitee:${outcome.referralId}`,msg,'referral');
+    }
+    if(outcome.inviterDays>0){
+      if(this.sub2api?.enabled){
+        try{
+          const inviter=this.store.user(outcome.inviterUserId);
+          const w=this.payments.walletSummary(outcome.inviterUserId);
+          this.sub2api.syncRedeemMembership(inviter,{tier:w?.tier||'trial_max',planExpiresAt:w?.planExpiresAt});
+        }catch{}
+      }
+      const isPaid=outcome.inviterTier==='pro'||outcome.inviterTier==='max';
+      const msg=isPaid
+        ?`🎉 邀请激活奖励已到账：好友 ${outcome.inviteeUsername} 已绑定微信并完成 ${outcome.turns||3} 轮有效对话，已为你的「${outcome.inviterTierLabel}」顺延 +${outcome.inviterDays} 天（当前剩余 ${outcome.inviterRemainingDays} 天）。\n好友后续首次开通 Pro/Max 月卡时，双方还将各得 $8 / $15 永久加油包！发送 /invite 查看详情。`
+        :`🎉 邀请激活奖励已到账：好友 ${outcome.inviteeUsername} 已绑定微信并完成 ${outcome.turns||3} 轮有效对话，已为你发放 +${outcome.inviterDays} 天「Max 体验会员」（当前剩余 ${outcome.inviterRemainingDays} 天，仅限 wxbot 站内使用，额度封顶 ${formatUsd(outcome.trialCapUsd||20)}）。\n好友后续首次开通 Pro/Max 月卡时，双方还将各得 $8 / $15 永久加油包！发送 /invite 查看详情。`;
+      this.pushDirectNotice(outcome.inviterUserId,`referral-inviter-act:${outcome.referralId}`,msg,'referral');
+    }
+  }
+  notifyReferralPurchaseRewarded(outcome){
+    if(!outcome?.referralId)return;
+    if(outcome.inviteeUsd>0){
+      if(this.sub2api?.enabled){
+        try{
+          const invitee=this.store.user(outcome.inviteeUserId);
+          const w=this.payments.walletSummary(outcome.inviteeUserId);
+          this.sub2api.syncCreditBalance(invitee,{addUsd:outcome.inviteeUsd,refId:`referral-purchase-invitee:${outcome.referralId}`,note:`受邀首充加赠（${outcome.planLabel}）`,wallet:w});
+        }catch{}
+      }
+      this.pushDirectNotice(
+        outcome.inviteeUserId,
+        `referral-purchase-invitee:${outcome.referralId}`,
+        `🎉 受邀首充奖励已到账：感谢首次开通「${outcome.planLabel}」，已为你额外发放 +${formatUsd(outcome.inviteeUsd)} 永久加油包（永不过期，可跨助手与外部 API Key 使用）。发送 /quota 查看余额！`,
+        'referral'
+      );
     }
     if(outcome.inviterUsd>0){
       if(this.sub2api?.enabled){
         try{
           const inviter=this.store.user(outcome.inviterUserId);
           const w=this.payments.walletSummary(outcome.inviterUserId);
-          this.sub2api.syncCreditBalance(inviter,{addUsd:outcome.inviterUsd,refId:`referral-inviter:${outcome.referralId}`,note:`好友邀请奖励（${outcome.inviteeUsername}）`,wallet:w});
+          this.sub2api.syncCreditBalance(inviter,{addUsd:outcome.inviterUsd,refId:`referral-purchase-inviter:${outcome.referralId}`,note:`好友首充成交奖（${outcome.inviteeUsername} · ${outcome.planLabel}）`,wallet:w});
         }catch{}
       }
-      pushNotice(outcome.inviterUserId,`referral-inviter:${outcome.referralId}`,`🎉 邀请奖励已到账：好友 ${outcome.inviteeUsername} 已完成注册并连接微信，为你发放 +${formatUsd(outcome.inviterUsd)} 永久加油包（永不过期）。发送 /invite 查看邀请记录。`);
+      this.pushDirectNotice(
+        outcome.inviterUserId,
+        `referral-purchase-inviter:${outcome.referralId}`,
+        `🎉 好友首充成交奖已到账：好友 ${outcome.inviteeUsername} 已首次开通「${outcome.planLabel}」，为你发放 +${formatUsd(outcome.inviterUsd)} 永久加油包（永不过期，可用于 wxbot 与外部 API Key）。发送 /invite 查看战绩！`,
+        'referral'
+      );
     }
+  }
+  maybeNudgeWechatInvite(id,assistant,selectedJobs){
+    try{
+      const user=this.store.user(assistant.user_id);
+      if(!user||user.role==='guest'||user.role==='admin')return;
+      const key=`invite-wechat-nudge:${user.id}`;
+      if(this.store.get(key))return;
+      const turns=this.referrals.countQualifyingWechatTurns(user.id);
+      if(turns<5)return;
+      const cfg=this.referrals.config();
+      this.store.set(key,{at:Date.now(),turns});
+      const text=`💡 用得顺手？发送 /invite 获取你的专属推荐文案与链接：好友绑定微信聊满 ${cfg.minWechatTurns} 轮立享 ${cfg.invitedTrialTotalDays} 天 Max 体验，你得 +${cfg.inviterActivationDays} 天会员时长，好友首充月卡双方再各得最高 $${cfg.purchaseMaxUsd} 永久加油包。`;
+      const m=this.store.addMessage(id,{role:'system',kind:'notice',source:'referral',sourceKey:`invite-nudge:${user.id}`,text});
+      this.publish(id,'message',m);
+      this.enqueueText(id,text,`invite-nudge:${user.id}`);
+    }catch{}
   }
   guestBindUrl(id){
     const base=(this.publicUrl||'').replace(/\/+$/,'');

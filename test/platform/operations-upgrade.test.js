@@ -64,6 +64,7 @@ test('模型按套餐分层鉴权：Free 仅 Luna（锁定高阶可见）、Pro 
 
 test('永久加油包超额精准扣减 + 80% 温和预警（每周期仅提醒一次）', async () => {
   const f = await fixture();
+  f.app.store.set('billing:wechat-trial-days', 0);
   try {
     const admin = f.client();
     await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' });
@@ -115,20 +116,110 @@ test('永久加油包超额精准扣减 + 80% 温和预警（每周期仅提醒�
   }
 });
 
-test('老带新裂变 /invite：新客连微信双方自动发奖（新客+3天Pro、老客+$3加油包），同微信防重刷', async () => {
+test('新绑定微信自动获得 3 天 Max 体验会员（$20 封顶、全模型解锁、同微信终身限领 1 次、付费升级不折算）', async () => {
+  const f = await fixture({ publicUrl: 'https://wxbot.example.com' });
+  f.app.engine.listModels = async () => [
+    { id: 'gpt-6-luna', name: 'GPT-6 Luna' },
+    { id: 'gpt-6.1-terra', name: 'GPT-6.1 Terra' },
+    { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra' },
+  ];
+  try {
+    const admin = f.client();
+    await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' });
+
+    // 1. Natural user binds WeChat -> gets 3-day trial_max ($20 cap, unlocks Astra, no external API key)
+    const alice = await register(f, 'trialalice');
+    const aid = await create(alice, 'TrialAlice助手');
+    assert.equal((await alice.request('/api/payments/summary')).data.wallet.tier, 'free');
+
+    const rt = f.app.engine.runtimes.get(aid);
+    await rt.channel.pair({ id: 'bot-trial-1', userId: 'wx-trial-human-1' });
+    await until(() => f.app.engine.payments.walletSummary(f.app.store.userByName('trialalice').id).tier === 'trial_max');
+
+    const summary = (await alice.request('/api/payments/summary')).data;
+    assert.equal(summary.wallet.tier, 'trial_max');
+    assert.equal(summary.wallet.isTrial, true);
+    assert.equal(summary.wallet.canUseExternalSubKey, false);
+    assert.equal(summary.wallet.remainingDays, 3);
+
+    const snap = (await alice.request(`/api/assistants/${aid}`)).data.assistant;
+    assert.equal(snap.quota.tier, 'trial_max');
+    assert.equal(snap.quota.limitUsd, 20);
+    assert.equal(snap.quota.period, 'weekly');
+
+    // Trial Max unlocks flagship Astra!
+    const switchAstra = await alice.request(`/api/assistants/${aid}/model`, { model: 'gpt-6.3-astra' });
+    assert.equal(switchAstra.status, 200);
+
+    // Trial Max is capped at $20 (not $50)
+    f.app.store.recordTokenUsage(aid, {
+      harness: 'codex', model: 'gpt-6.3-astra',
+      inputTokens: 2_600_000, cachedReadTokens: 0, outputTokens: 0, totalTokens: 2_600_000, // $20.80
+    });
+    const capped = await post(alice, aid, '体验超额测试');
+    assert.equal(capped.status, 429);
+    assert.equal(capped.data.code, 'WEEKLY_QUOTA_EXCEEDED');
+    assert.match(capped.data.error, /Max 体验会员额度已用完/);
+
+    // 2. Anti-abuse: another account binding the SAME WeChat userId does NOT get trial again
+    const dupUser = await register(f, 'trialdup');
+    const dupAid = await create(dupUser, 'Dup助手');
+    await f.app.engine.runtimes.get(dupAid).channel.pair({ id: 'bot-trial-2', userId: 'wx-trial-human-1' });
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal((await dupUser.request('/api/payments/summary')).data.wallet.tier, 'free');
+    assert.equal((await dupUser.request('/api/payments/summary')).data.wallet.active, false);
+
+    // 3. Guest binding WeChat does NOT get trial until upgraded to a formal account
+    const guest = f.client();
+    await guest.request('/api/guest', {});
+    const gid = (await guest.request('/api/assistants')).data.assistants[0].id;
+    await f.app.engine.runtimes.get(gid).channel.pair({ id: 'bot-trial-guest', userId: 'wx-trial-guest-human' });
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal((await guest.request('/api/payments/summary')).data.wallet.tier, 'free');
+    const upgraded = await guest.request('/api/register', { username: 'guest2formal', password: 'Password-123456', bindGuest: true });
+    assert.equal(upgraded.status, 201);
+    const afterUpgrade = (await guest.request('/api/payments/summary')).data.wallet;
+    assert.equal(afterUpgrade.tier, 'trial_max');
+    assert.equal(afterUpgrade.remainingDays, 3);
+
+    // 4. Upgrading from trial_max to paid Pro (30d) replaces trial directly (no free-day 2:1 inflation) & unlocks external API key
+    const proBatch = await admin.request('/api/admin/payments/redeem-codes/batch', { planId: 'pro_month', count: 1 });
+    const redeemRes = await post(guest, gid, `/redeem ${proBatch.data.codes[0]}`);
+    assert.equal(redeemRes.status, 202);
+    assert.match(redeemRes.data.reply.text, /升级为正式月卡，并解锁外部 API Key/);
+    const paidWallet = (await guest.request('/api/payments/summary')).data.wallet;
+    assert.equal(paidWallet.tier, 'pro');
+    assert.equal(paidWallet.remainingDays, 30);
+    assert.equal(paidWallet.canUseExternalSubKey, true);
+  } finally {
+    await f.close();
+  }
+});
+
+test('两阶段老带新裂变 /invite：微信绑定3天→聊满3轮激活（好友7天Max体验、老客+5天）→首充月卡（双方永久加油包），防同微信重刷与自邀', async () => {
   const f = await fixture({ publicUrl: 'https://wxbot.example.com' });
   try {
+    const admin = f.client();
+    await admin.request('/api/login', { username: 'admin', password: 'Admin-test-password-731' });
+
     const inviter = await register(f, 'inviter1');
     const inviterAid = await create(inviter, 'Inviter助手');
+    const inviterUser = f.app.store.userByName('inviter1');
     const inviterRt = f.app.engine.runtimes.get(inviterAid);
     await inviterRt.channel.pair({ id: 'bot-inviter', userId: 'wx-inviter' });
+    // Clear inviter's own bind trial so we verify Free inviter receives +5d trial_max (no topup!)
+    await admin.request(`/api/admin/payments/users/${inviterUser.id}/adjust`, { clearExpiry: true });
 
-    // /invite returns code & link
+    // /invite returns code, two-stage rules & ready-to-share WeChat text
     const invCmd = await post(inviter, inviterAid, '/invite');
     assert.equal(invCmd.status, 202);
     assert.match(invCmd.data.reply.text, /INV-[2-9A-HJ-NP-Z]{6}/);
+    assert.match(invCmd.data.reply.text, /阶段一（拉新激活）/);
+    assert.match(invCmd.data.reply.text, /阶段二（好友首充）/);
     const invSummary = (await inviter.request('/api/referrals/summary')).data;
     assert.equal(invSummary.eligible, true);
+    assert.equal(invSummary.wechatBound, true);
+    assert.ok(invSummary.shareText.includes(invSummary.inviteUrl));
     const code = invSummary.code;
 
     // Public inspect works
@@ -136,35 +227,102 @@ test('老带新裂变 /invite：新客连微信双方自动发奖（新客+3天P
     assert.equal(inspect.data.valid, true);
     assert.equal(inspect.data.inviterUsername, 'inviter1');
 
-    // New user Bob registers with inviteCode
+    // New user Bob registers with inviteCode -> before WeChat pairing, still Free
     const bob = f.client();
     const regBob = await bob.request('/api/register', { username: 'inviteebob', password: 'Password-123456', inviteCode: code });
     assert.equal(regBob.status, 201);
     const bobAid = await create(bob, 'Bob助手');
-    // Before WeChat pairing, no reward yet
     assert.equal((await bob.request('/api/payments/summary')).data.wallet.active, false);
 
-    // Bob pairs WeChat -> BOTH receive rewards!
+    // Bob pairs WeChat -> gets natural 3-day trial_max immediately, NOT 7 days yet, and inviter has 0 rewards yet!
     const bobRt = f.app.engine.runtimes.get(bobAid);
     await bobRt.channel.pair({ id: 'bot-bob', userId: 'wx-shared-human' });
-    await until(() => f.app.engine.payments.walletSummary(regBob.data.user.id).active === true);
+    await until(() => f.app.engine.payments.walletSummary(regBob.data.user.id).tier === 'trial_max');
+    assert.equal((await bob.request('/api/payments/summary')).data.wallet.remainingDays, 3);
+    assert.equal((await inviter.request('/api/payments/summary')).data.wallet.active, false);
 
-    const bobWallet = (await bob.request('/api/payments/summary')).data.wallet;
-    assert.equal(bobWallet.tier, 'pro');
-    assert.equal(bobWallet.remainingDays, 3);
+    // Bob sends a slash command + 2 WeChat chat turns -> still < 3 qualifying turns, Stage 1 NOT triggered yet
+    bobRt.channel.input('/status', 'bob-cmd-1');
+    bobRt.channel.input('第一句微信聊天', 'bob-wx-1');
+    await until(() => f.app.engine.referrals.countQualifyingWechatTurns(regBob.data.user.id) >= 1);
+    bobRt.channel.input('第二句微信聊天', 'bob-wx-2');
+    await until(() => f.app.engine.referrals.countQualifyingWechatTurns(regBob.data.user.id) >= 2);
+    assert.equal((await bob.request('/api/payments/summary')).data.wallet.remainingDays, 3);
+    assert.equal((await inviter.request('/api/payments/summary')).data.wallet.active, false);
 
-    const inviterWallet = (await inviter.request('/api/payments/summary')).data.wallet;
-    assert.equal(inviterWallet.topupUsd, 3);
+    // Bob sends 3rd WeChat chat turn -> Stage 1 triggers!
+    // Bob: 3d + 4d = 7d trial_max ($20 cap, no external API key)
+    // Inviter (was Free): +5d trial_max (no topupUsd!)
+    bobRt.channel.input('第三句微信聊天', 'bob-wx-3');
+    await until(() => f.app.engine.payments.walletSummary(inviterUser.id).active === true);
 
-    // Anti-abuse: Carol registers with same code & pairs the SAME WeChat userId -> rejected!
+    const bobWalletAfterAct = (await bob.request('/api/payments/summary')).data.wallet;
+    assert.equal(bobWalletAfterAct.tier, 'trial_max');
+    assert.equal(bobWalletAfterAct.remainingDays, 7);
+    assert.equal(bobWalletAfterAct.canUseExternalSubKey, false);
+
+    const inviterWalletAfterAct = (await inviter.request('/api/payments/summary')).data.wallet;
+    assert.equal(inviterWalletAfterAct.tier, 'trial_max');
+    assert.equal(inviterWalletAfterAct.remainingDays, 5);
+    assert.equal(inviterWalletAfterAct.topupUsd, 0);
+    assert.equal(inviterWalletAfterAct.canUseExternalSubKey, false);
+
+    // Stage 2: Bob redeems his FIRST paid Pro monthly pass -> BOTH get +$8 permanent top-up!
+    const proBatch = await admin.request('/api/admin/payments/redeem-codes/batch', { planId: 'pro_month', count: 2 });
+    const bobRedeem1 = await post(bob, bobAid, `/redeem ${proBatch.data.codes[0]}`);
+    assert.equal(bobRedeem1.status, 202);
+    const bobWalletPaid = (await bob.request('/api/payments/summary')).data.wallet;
+    const inviterWalletPaid = (await inviter.request('/api/payments/summary')).data.wallet;
+    assert.equal(bobWalletPaid.tier, 'pro');
+    assert.equal(bobWalletPaid.remainingDays, 30);
+    assert.equal(bobWalletPaid.topupUsd, 8);
+    assert.equal(inviterWalletPaid.topupUsd, 8);
+
+    // Bob's second Pro redemption does NOT re-trigger Stage 2!
+    await post(bob, bobAid, `/redeem ${proBatch.data.codes[1]}`);
+    assert.equal((await bob.request('/api/payments/summary')).data.wallet.topupUsd, 8);
+    assert.equal((await inviter.request('/api/payments/summary')).data.wallet.topupUsd, 8);
+
+    // Paid inviter (now upgrade inviter to Pro) invites Dave -> Dave activates (3 turns) -> inviter's PAID Pro extends +5d!
+    // Then Dave buys Max -> BOTH get +$15 permanent top-up!
+    await admin.request(`/api/admin/payments/users/${inviterUser.id}/adjust`, { days: 30, tier: 'pro' });
+    const dave = f.client();
+    const regDave = await dave.request('/api/register', { username: 'inviteedave', password: 'Password-123456', inviteCode: code });
+    const daveAid = await create(dave, 'Dave助手');
+    const daveRt = f.app.engine.runtimes.get(daveAid);
+    await daveRt.channel.pair({ id: 'bot-dave', userId: 'wx-dave-human' });
+    for (let i = 1; i <= 3; i++) {
+      daveRt.channel.input(`Dave 微信第 ${i} 轮`, `dave-wx-${i}`);
+      await until(() => f.app.engine.referrals.countQualifyingWechatTurns(regDave.data.user.id) >= i);
+    }
+    await until(() => f.app.engine.payments.walletSummary(inviterUser.id).remainingDays === 35);
+    assert.equal(f.app.engine.payments.walletSummary(inviterUser.id).tier, 'pro'); // paid Pro extended, NOT downgraded!
+
+    const maxBatch = await admin.request('/api/admin/payments/redeem-codes/batch', { planId: 'max_month', count: 1 });
+    await post(dave, daveAid, `/redeem ${maxBatch.data.codes[0]}`);
+    assert.equal((await dave.request('/api/payments/summary')).data.wallet.topupUsd, 15);
+    assert.equal((await inviter.request('/api/payments/summary')).data.wallet.topupUsd, 23); // $8 + $15!
+
+    // Anti-abuse 1: Carol registers with same code, pairs SAME WeChat userId as Bob, chats 3 turns -> rejected!
     const carol = f.client();
     const regCarol = await carol.request('/api/register', { username: 'inviteecarol', password: 'Password-123456', inviteCode: code });
     const carolAid = await create(carol, 'Carol助手');
     const carolRt = f.app.engine.runtimes.get(carolAid);
     await carolRt.channel.pair({ id: 'bot-carol', userId: 'wx-shared-human' });
-    await new Promise(r => setTimeout(r, 80));
+    for (let i = 1; i <= 3; i++) {
+      carolRt.channel.input(`Carol 第 ${i} 轮`, `carol-wx-${i}`);
+      await until(() => f.app.engine.referrals.countQualifyingWechatTurns(regCarol.data.user.id) >= i);
+    }
+    await new Promise(r => setTimeout(r, 60));
     assert.equal((await carol.request('/api/payments/summary')).data.wallet.active, false);
-    assert.equal((await inviter.request('/api/payments/summary')).data.wallet.topupUsd, 3); // still $3, not $6!
+    assert.equal(f.app.engine.payments.walletSummary(inviterUser.id).remainingDays, 35); // unchanged!
+
+    // Anti-abuse 2: Admin dashboard reports accurate referral & trial metrics
+    const dash = (await admin.request('/api/admin/dashboard')).data;
+    assert.equal(dash.commercial.referrals.rewardedCount, 2);
+    assert.equal(dash.commercial.referrals.purchasedCount, 2);
+    assert.ok(dash.commercial.referrals.wechatTrialsGranted >= 3);
+    assert.ok(dash.commercial.recentReferrals.length >= 3);
   } finally {
     await f.close();
   }

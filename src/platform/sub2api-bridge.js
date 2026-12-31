@@ -100,6 +100,7 @@ function parseGroupConfig(env = process.env) {
     freeGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_FREE_GROUP_ID) || 16),
     proGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_PRO_GROUP_ID) || 17),
     maxGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_MAX_GROUP_ID) || 18),
+    trialMaxGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_TRIAL_MAX_GROUP_ID) || Number(env.PLATFORM_SUB2API_MAX_GROUP_ID) || 18),
     balanceGroupId: Math.max(1, Number(env.PLATFORM_SUB2API_BALANCE_GROUP_ID) || 8),
     extProWeeklyCapUsd: Math.max(0, Number(env.PLATFORM_SUB2API_EXT_PRO_WEEKLY_USD ?? 0)),
     extMaxWeeklyCapUsd: Math.max(0, Number(env.PLATFORM_SUB2API_EXT_MAX_WEEKLY_USD ?? 0)),
@@ -226,10 +227,15 @@ export class Sub2ApiBridge {
     this.managedUsageCache.clear();
   }
 
+  isExternalSubTier(tier) {
+    return tier === 'pro' || tier === 'max';
+  }
+
   groupIdForTier(tier) {
     const cfg = this.config();
     if (tier === 'max') return cfg.maxGroupId;
     if (tier === 'pro') return cfg.proGroupId;
+    if (tier === 'trial_max') return cfg.trialMaxGroupId;
     return cfg.freeGroupId;
   }
 
@@ -245,6 +251,7 @@ export class Sub2ApiBridge {
     const id = Number(groupId);
     if (id === cfg.maxGroupId) return 'max';
     if (id === cfg.proGroupId) return 'pro';
+    if (id === cfg.trialMaxGroupId) return 'trial_max';
     return 'free';
   }
 
@@ -473,7 +480,7 @@ export class Sub2ApiBridge {
       for (const rec of pausedList) {
         if (rec.key_name === 'wxbot-external-sub') {
           const link = this.db.prepare('SELECT active_tier FROM sub2api_links WHERE ext_sub_key = ? LIMIT 1').get(rec.api_key);
-          if (link && link.active_tier === 'free') {
+          if (link && !this.isExternalSubTier(link.active_tier)) {
             continue;
           }
         }
@@ -554,7 +561,9 @@ export class Sub2ApiBridge {
 
   effectiveTierFor(wxUser, wallet = null) {
     if (wxUser?.role === 'admin' || wallet?.exempt) return 'max';
-    return wallet?.active ? (wallet.tier === 'pro' ? 'pro' : 'max') : 'free';
+    if (!wallet?.active) return 'free';
+    if (wallet.tier === 'trial_max') return 'trial_max';
+    return wallet.tier === 'pro' ? 'pro' : 'max';
   }
 
   // Ensure a registered wxbot user has a linked sub2api user, 3 managed keys, and active subscription row.
@@ -629,11 +638,12 @@ export class Sub2ApiBridge {
     const extSubKey = existing?.ext_sub_key || generateSub2ApiKey();
     const balKey = existing?.bal_key || generateSub2ApiKey();
     const guardTripped = this.isExternalQuotaGuardTripped();
-    const extStatus = tier === 'free' || guardTripped ? 'inactive' : 'active';
+    const extAllowed = this.isExternalSubTier(tier);
+    const extStatus = !extAllowed || guardTripped ? 'inactive' : 'active';
     const balStatus = guardTripped ? 'inactive' : 'active';
     const extWeeklyCap = this.extWeeklyCapForTier(tier);
 
-    const allWxGroups = [cfg.freeGroupId, cfg.proGroupId, cfg.maxGroupId];
+    const allWxGroups = [...new Set([cfg.freeGroupId, cfg.proGroupId, cfg.maxGroupId, cfg.trialMaxGroupId])];
     const otherWxGroups = allWxGroups.filter(gid => gid !== targetGroupId);
 
     this.runSql(`
@@ -696,14 +706,14 @@ export class Sub2ApiBridge {
     `);
 
     // Keep paused-key tracking aligned if user synced/upgraded/downgraded while guard is tripped
-    if (tier === 'free') {
+    if (!extAllowed) {
       try {
         this.db.prepare('DELETE FROM sub2api_ext_guard_paused WHERE api_key = ?').run(extSubKey);
       } catch {}
     }
     if (guardTripped) {
       try {
-        const keysToTrack = tier === 'free' ? [balKey] : [extSubKey, balKey];
+        const keysToTrack = !extAllowed ? [balKey] : [extSubKey, balKey];
         const rows = this.queryJson(`
           SELECT coalesce(json_agg(json_build_object('id', id, 'key', key, 'user_id', user_id, 'name', name, 'group_id', group_id)), '[]'::json)
           FROM api_keys
@@ -854,8 +864,11 @@ export class Sub2ApiBridge {
       link = this.ensureUserLinked(wxUser, wallet, { forceSync: true });
     }
     if (!link) throw new AppError(503, '暂时无法初始化 API Key，请稍后重试');
-    if (targetKind === 'ext_sub' && link.active_tier === 'free') {
-      throw new AppError(403, '月卡直连 API Key 仅支持 Pro / Max 订阅用户，请先升级套餐', 'SUBSCRIPTION_REQUIRED');
+    if (targetKind === 'ext_sub' && !this.isExternalSubTier(link.active_tier)) {
+      const msg = link.active_tier === 'trial_max'
+        ? 'Max 体验会员仅限在 wxbot 内使用，升级正式月卡 Pro / Max 后即可解锁外部 API Key'
+        : '月卡直连 API Key 仅支持 Pro / Max 订阅用户，请先升级套餐';
+      throw new AppError(403, msg, 'SUBSCRIPTION_REQUIRED');
     }
 
     const oldKey = targetKind === 'balance' ? link.bal_key : link.ext_sub_key;
@@ -899,9 +912,10 @@ export class Sub2ApiBridge {
 
   syncRedeemMembership(wxUser, { tier, planExpiresAt }) {
     if (!this.enabled || !wxUser || wxUser.role === 'guest') return null;
+    const resolvedTier = ['pro', 'max', 'trial_max'].includes(tier) ? tier : 'max';
     const wallet = {
       active: Boolean(planExpiresAt && Number(planExpiresAt) > Date.now()),
-      tier: tier === 'pro' ? 'pro' : 'max',
+      tier: resolvedTier,
       planExpiresAt: Number(planExpiresAt),
     };
     return this.ensureUserLinked(wxUser, wallet, { forceSync: true });
@@ -1125,8 +1139,9 @@ export class Sub2ApiBridge {
       : null;
     const extKeyInfo = row?.ext_key || null;
     const extGuard = this.getExternalQuotaGuardStatus();
-    const extSubKeyPausedByGuard = Boolean(link.active_tier !== 'free' && extGuard.tripped && this.isKeyPausedByGuard(link.ext_sub_key));
-    const extActive = Boolean(link.active_tier !== 'free' && (extKeyInfo?.status === 'active' || extSubKeyPausedByGuard));
+    const extAllowed = this.isExternalSubTier(link.active_tier);
+    const extSubKeyPausedByGuard = Boolean(extAllowed && extGuard.tripped && this.isKeyPausedByGuard(link.ext_sub_key));
+    const extActive = Boolean(extAllowed && (extKeyInfo?.status === 'active' || extSubKeyPausedByGuard));
 
     const state = {
       enabled: true,
@@ -1138,6 +1153,7 @@ export class Sub2ApiBridge {
       baseUrl: `${cfg.publicBaseUrl}/v1`,
       portalUrl: cfg.publicBaseUrl,
       activeTier: link.active_tier,
+      isTrial: link.active_tier === 'trial_max',
       activeGroupId: link.active_group_id,
       balanceUsd,
       balanceMicroUsd: usdToMicro(balanceUsd),
@@ -1383,7 +1399,7 @@ export class Sub2ApiBridge {
     if (!link) return null;
 
     // Keep tier group in sync if membership changed or expired
-    const desiredTier = wallet?.active ? (wallet.tier === 'pro' ? 'pro' : 'max') : 'free';
+    const desiredTier = this.effectiveTierFor(wxUser, wallet);
     if (link.active_tier !== desiredTier) {
       try {
         link = this.ensureUserLinked(wxUser, wallet, { forceSync: true }) || link;

@@ -711,17 +711,27 @@ export function buildAdminDashboard(engine, { now = Date.now() } = {}) {
   let recentReferrals = [];
   try {
     const userById = new Map(adminUsers.map(u => [u.id, u.username]));
-    recentReferrals = db.prepare(
-      'SELECT inviter_user_id, invitee_user_id, code, status, reward_topup_micro_usd, invitee_trial_days, created_at, rewarded_at FROM referrals ORDER BY created_at DESC LIMIT 10'
-    ).all().map(r => ({
+    recentReferrals = db.prepare(`
+      SELECT inviter_user_id, invitee_user_id, code, status, activation_status, purchase_status, purchase_plan_tier,
+             reward_inviter_micro_usd, reward_inviter_days, reward_inviter_tier, reward_invitee_days,
+             reward_purchase_inviter_micro_usd, reward_purchase_invitee_micro_usd,
+             created_at, rewarded_at, activation_rewarded_at, purchase_rewarded_at
+      FROM referrals ORDER BY created_at DESC LIMIT 10
+    `).all().map(r => ({
       inviter: userById.get(r.inviter_user_id) || r.inviter_user_id?.slice(0, 8) || '未知',
       invitee: userById.get(r.invitee_user_id) || r.invitee_user_id?.slice(0, 8) || '未知',
       code: r.code,
       status: r.status,
-      rewardUsd: Math.round(((Number(r.reward_topup_micro_usd) || 0) / 1e6) * 100) / 100,
-      trialDays: Number(r.invitee_trial_days) || 0,
+      activationStatus: r.activation_status || r.status,
+      purchaseStatus: r.purchase_status || 'pending',
+      purchasePlanTier: r.purchase_plan_tier || null,
+      rewardDays: Number(r.reward_inviter_days) || 0,
+      rewardTier: r.reward_inviter_tier || null,
+      rewardUsd: Math.round((((Number(r.reward_inviter_micro_usd) || 0) + (Number(r.reward_purchase_inviter_micro_usd) || 0)) / 1e6) * 100) / 100,
+      trialDays: Number(r.reward_invitee_days) || 0,
       createdAt: r.created_at,
-      rewardedAt: r.rewarded_at || null,
+      rewardedAt: r.activation_rewarded_at || r.rewarded_at || null,
+      purchaseRewardedAt: r.purchase_rewarded_at || null,
     }));
   } catch {}
 

@@ -789,6 +789,43 @@ test('/apikey 命令与 GET/POST /api/payments/apikey 支持自动开通、查�
     assert.match(adminCmd.data.reply.text, /旗舰月卡 Max · 管理员\/白名单/);
     assert.ok(adminCmd.data.reply.text.includes(adminState.extSubKey));
     assert.equal(bridge.getLink(adminUser.id).active_tier, 'max');
+
+    // 6. trial_max user: internal wxbot key is active in $20 group, external subscription API key MUST stay inactive & blocked
+    const trialClient = await register(f, 'trialkeyuser');
+    const trialAid = await create(trialClient, '体验Key助手');
+    const trialUser = f.app.store.userByName('trialkeyuser');
+    const trialAdj = f.app.engine.payments.adminAdjustWallet(adminUser, trialUser.id, { days: 7, tier: 'trial_max' });
+    assert.equal(trialAdj.wallet.tier, 'trial_max');
+    assert.equal(trialAdj.wallet.canUseExternalSubKey, false);
+
+    bridge.ensureUserLinked(trialUser, trialAdj.wallet, { forceSync: true });
+    const trialLink = bridge.getLink(trialUser.id);
+    assert.equal(trialLink.active_tier, 'trial_max');
+    assert.equal(trialLink.active_group_id, 18);
+    assert.equal(fakePg.apiKeys.get(trialLink.sub_key).status, 'active');
+    assert.equal(fakePg.apiKeys.get(trialLink.ext_sub_key).status, 'inactive');
+
+    const trialState = bridge.getLiveState(trialUser, trialAdj.wallet, { forceRefresh: true });
+    assert.equal(trialState.isTrial, true);
+    assert.equal(trialState.extSubKeyActive, false);
+    assert.equal(trialState.extSubKey, null);
+
+    // /apikey command clearly explains trial_max cannot use external subscription API key
+    const trialCmd = await trialClient.request(`/api/assistants/${trialAid}/messages`, { text: '/apikey' });
+    assert.equal(trialCmd.status, 202);
+    assert.match(trialCmd.data.reply.text, /Max 体验会员，仅限在 wxbot 站内使用/);
+    assert.ok(!trialCmd.data.reply.text.includes(trialLink.ext_sub_key));
+
+    // Rotating ext_sub key is rejected for trial_max (403)
+    const trialRot = await trialClient.request('/api/payments/apikey/rotate', { kind: 'ext_sub' });
+    assert.equal(trialRot.status, 403);
+    assert.match(trialRot.data.error, /仅限在 wxbot 内使用/);
+
+    // Upgrading trial_max -> paid Pro immediately activates ext_sub_key
+    const upPaid = f.app.engine.payments.adminAdjustWallet(adminUser, trialUser.id, { days: 30, tier: 'pro' });
+    bridge.ensureUserLinked(trialUser, upPaid.wallet, { forceSync: true });
+    assert.equal(fakePg.apiKeys.get(trialLink.ext_sub_key).status, 'active');
+    assert.equal(bridge.getLiveState(trialUser, upPaid.wallet, { forceRefresh: true }).extSubKeyActive, true);
   } finally {
     await f.close();
   }

@@ -217,7 +217,7 @@ test('端到端：¥60 月卡制开启拦截、支付宝回调顺延续费、主
     publicUrl: 'https://wxbot.example.com',
     engineOptions: {
       channelFactory: customFake.options.channelFactory,
-      paymentOptions: { alipay },
+      paymentOptions: { alipay, wechatTrialDays: 0 },
       harnessFactory: () => ({
         kind: 'codex',
         model: 'gpt-6.3-astra',
@@ -344,7 +344,7 @@ test('闲鱼月卡兑换码全流程：批量生码导出、微信/免登链接�
     publicUrl: 'https://wxbot.example.com',
     engineOptions: {
       channelFactory: customFake.options.channelFactory,
-      paymentOptions: { env: { ...process.env, PLATFORM_FULFILL_TOKEN: fulfillSecret } },
+      paymentOptions: { wechatTrialDays: 0, env: { ...process.env, PLATFORM_FULFILL_TOKEN: fulfillSecret } },
     },
   });
 

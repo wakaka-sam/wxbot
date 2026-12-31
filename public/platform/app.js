@@ -410,7 +410,7 @@ function renderChat(){
  $('#guest-limit-gate').hidden=disabled||!limitReached;
  $('#billing-limit-gate').hidden=disabled||limitReached||!billingBlocked;
  $('#quota-limit-gate').hidden=disabled||limitReached||billingBlocked||!quotaBlocked;
- if(quotaBlocked&&$('#quota-limit-detail')){const pLabel=wq.period==='daily'?'今日免费额度':'本周额度';const upStr=wq.tier==='free'?`升级标准月卡（¥29/月，每周 $${Number(wq.proWeeklyUsd||20).toFixed(0)}）或购买 ¥15=$15 永久加油包可立即继续；`:'购买 ¥15=$15 永久加油包可立即继续；';$('#quota-limit-detail').textContent=`${pLabel}已用 $${Number(wq.usedUsd||0).toFixed(2)} / $${Number(wq.limitUsd||1).toFixed(2)}，将于 ${wq.resetLabel||wq.weekResetLabel}（北京时间）自动重置；${upStr}仍可发送 /quota 查看明细。`;}
+ if(quotaBlocked&&$('#quota-limit-detail')){const pLabel=wq.period==='daily'?'今日免费额度':wq.tier==='trial_max'?'Max 体验会员额度':'本周额度';const upStr=wq.tier==='free'?`升级标准月卡（¥29/月，每周 $${Number(wq.proWeeklyUsd||20).toFixed(0)}）或购买 ¥15=$15 永久加油包可立即继续；`:wq.tier==='trial_max'?'升级正式月卡 Pro（¥29/月）或 Max（¥60/月）可立即继续并解锁外部 API Key；':'购买 ¥15=$15 永久加油包可立即继续；';$('#quota-limit-detail').textContent=`${pLabel}已用 $${Number(wq.usedUsd||0).toFixed(2)} / $${Number(wq.limitUsd||1).toFixed(2)}，将于 ${wq.resetLabel||wq.weekResetLabel}（北京时间）自动重置；${upStr}仍可发送 /quota 查看明细。`;}
  updateGuestBanner(gt);
  const inputText=pendingSend?.text||$('#chat-input').value,isCmd=Boolean(parseCommand(inputText));
  $('#chat-input').disabled=disabled;$('#send').disabled=disabled||((limitReached||billingBlocked||quotaBlocked)&&!isCmd)||(!connected&&!isCmd)||sending||uploads.busy();$('#commands-open').disabled=disabled||sending||Boolean(pendingSend);
@@ -483,12 +483,12 @@ function renderUsageCard(){
  const p=selected.modelPricing,q=selected.quota||selected.weeklyQuota,wallet=selected.wallet;
  card.hidden=false;
  card.classList.toggle('is-exceeded',Boolean(q?.exceeded));
- if($('#usage-period-title'))$('#usage-period-title').textContent=q?.period==='weekly'?'每周算力额度':'今日免费额度';
+ if($('#usage-period-title'))$('#usage-period-title').textContent=q?.tier==='trial_max'?'Max 体验额度（站内）':q?.period==='weekly'?'每周算力额度':'今日免费额度';
  const mb=$('#usage-member-badge');
  if(mb){
   const active=Boolean(wallet?.active);
   mb.hidden=!active;
-  if(active)mb.textContent=`${wallet.tier==='pro'?'Pro':'Max'} · 剩${wallet.remainingDays}天`;
+  if(active)mb.textContent=`${wallet.tier==='trial_max'?'Max体验':wallet.tier==='pro'?'Pro':'Max'} · 剩${wallet.remainingDays}天`;
  }
  if($('#usage-week'))$('#usage-week').textContent=fmtUsdShort(q?.usedUsd||0);
  const limitWrap=$('#usage-limit-wrap');
@@ -618,7 +618,9 @@ function renderUsageCard(){
      statusText:subStatus,
      statusTone:s2.extSubKeyActive?(s2.extSubKeyPausedByGuard?'is-pending':'is-completed'):'is-pending',
      locked:!s2.extSubKeyActive||!s2.extSubKey,
-     lockedDesc:'升级标准月卡 Pro（$20 / 7天）或旗舰月卡 Max（$50 / 7天）后自动解锁，与微信/网页助手共用完整周期额度。',
+     lockedDesc:(w?.tier==='trial_max'||s2.isTrial)
+      ?'当前为 Max 体验会员，仅限在 wxbot 站内使用（不含外部 API Key）；升级正式标准月卡 Pro（¥29/月）或旗舰月卡 Max（¥60/月）后自动解锁。'
+      :'升级标准月卡 Pro（$20 / 7天）或旗舰月卡 Max（$50 / 7天）后自动解锁，与微信/网页助手共用完整周期额度。',
     }));
 
     // 3. Permanent Balance API Key
@@ -684,29 +686,49 @@ function renderUsageCard(){
   }
   if($('#apikey-refresh'))$('#apikey-refresh').onclick=()=>void loadApiKeyDialog({refresh:true});
   async function openInviteDialog(){
- const dlg=$('#invite-dialog'),codeEl=$('#invite-code'),statsEl=$('#invite-stats'),urlEl=$('#invite-url-preview'),recentEl=$('#invite-recent'),copyBtn=$('#invite-copy-link');
+ const dlg=$('#invite-dialog'),codeEl=$('#invite-code'),statsEl=$('#invite-stats'),urlEl=$('#invite-url-preview'),recentEl=$('#invite-recent'),copyBtn=$('#invite-copy-link'),copyShareBtn=$('#invite-copy-share'),descEl=$('#invite-desc');
  if(!dlg)return;
  codeEl.textContent='加载中…';statsEl.textContent='';urlEl.textContent='';recentEl.replaceChildren();
  if(!dlg.open)dlg.showModal();
  try{
   const data=await api('/referrals/summary');
   if(!data.eligible){codeEl.textContent='请先绑定正式账号';return;}
+  const c=data.config||{};
+  if(descEl&&c.invitedTrialTotalDays){
+   descEl.innerHTML=`<strong>阶段一（拉新激活）</strong>：好友通过专属链接注册、绑定新微信并在微信聊满 ${c.minWechatTurns??3} 轮，好友立享 <strong>${c.invitedTrialTotalDays} 天 Max 体验</strong>（$${c.trialMaxCapUsd??20} 站内封顶，不含 API Key），你得 <strong>+${c.inviterActivationDays??5} 天会员时长</strong>（本月限 ${c.monthlyCap??5} 次）。<br><strong>阶段二（好友首充）</strong>：好友首次开通 Pro / Max 月卡，双方再各得 <strong>$${c.purchaseProUsd??8} / $${c.purchaseMaxUsd??15} 永久加油包</strong>（永不过期，可用外部 API Key）。`;
+  }
   codeEl.textContent=data.code;
-  statsEl.textContent=`已邀请 ${data.totalInvited} 人 · 已发奖 ${data.rewardedCount} 人 · 累计获赠 $${Number(data.totalRewardUsd||0).toFixed(2)}（本月 ${data.monthRewardedCount}/${data.monthlyCap}）`;
+  const wxTip=data.wechatBound?'':' · 请先绑定微信以领取奖励';
+  statsEl.textContent=`已邀请 ${data.totalInvited} 人 · 已激活 ${data.rewardedCount} 人 · 已首充 ${data.purchasedCount||0} 人 · 获赠 ${data.totalRewardDays||0} 天 + $${Number(data.totalRewardUsd||0).toFixed(2)}（本月激活 ${data.monthRewardedCount}/${data.monthlyCap}${wxTip}）`;
   urlEl.textContent=`专属链接：${data.inviteUrl}`;
   copyBtn.onclick=async()=>{
    if(await copyText(data.inviteUrl))toast('已复制专属邀请链接，快发给好友体验吧');
   };
+  if(copyShareBtn){
+   copyShareBtn.onclick=async()=>{
+    if(await copyText(data.shareText||data.inviteUrl))toast('已复制推荐文案与链接，直接粘贴发给微信好友即可');
+   };
+  }
   if(!data.recent?.length){
-   const empty=document.createElement('p');empty.className='muted';empty.textContent='还没有邀请记录，复制上方链接分享给好友吧。';recentEl.replaceChildren(empty);
+   const empty=document.createElement('p');empty.className='muted';empty.textContent='还没有邀请记录，复制上方推荐文案发给微信好友吧。';recentEl.replaceChildren(empty);
   }else{
+   const minTurns=c.minWechatTurns??3;
    recentEl.replaceChildren(...data.recent.map(r=>{
     const row=document.createElement('div');row.className='usage-model-row';
     const left=document.createElement('div');
     const title=document.createElement('strong');title.textContent=r.username;
-    const tag=document.createElement('span');tag.className='usage-rate-pill';tag.textContent=r.status==='rewarded'?'已发奖':r.status==='pending'?'待连微信':'已跳过';
+    const tag=document.createElement('span');tag.className='usage-rate-pill';
+    if(r.purchaseStatus==='rewarded')tag.textContent=`已首充 ${r.purchasePlanTier==='max'?'Max':'Pro'}`;
+    else if(r.activationStatus==='rewarded')tag.textContent='已激活 · 待首充';
+    else if(String(r.activationStatus||'').startsWith('rejected_'))tag.textContent='已跳过';
+    else if(r.inviteeWechatBound)tag.textContent=`已连微信（${r.inviteeTurns||0}/${minTurns}轮）`;
+    else tag.textContent='待连微信';
     left.append(title,tag);
-    const right=document.createElement('span');right.className='usage-model-val';right.textContent=r.status==='rewarded'?`+$${Number(r.rewardUsd||0).toFixed(2)}`:'未发奖';
+    const right=document.createElement('span');right.className='usage-model-val';
+    const parts=[];
+    if(r.rewardDays>0)parts.push(`+${r.rewardDays}天`);
+    if(r.rewardUsd>0)parts.push(`+$${Number(r.rewardUsd).toFixed(2)}`);
+    right.textContent=parts.length?parts.join(' / '):'进行中';
     row.append(left,right);return row;
    }));
   }

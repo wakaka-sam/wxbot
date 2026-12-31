@@ -10,6 +10,7 @@ export const DEFAULT_CREDITS_SINCE = '2026-12-17'; // Asia/Shanghai 00:00:00
 export const DEFAULT_CREDITS_HARNESS = 'all';
 
 export const DEFAULT_FREE_DAILY_USD = 1.00;
+export const DEFAULT_TRIAL_MAX_WEEKLY_USD = 20.00;
 export const DEFAULT_PRO_WEEKLY_USD = 20.00;
 export const DEFAULT_MAX_WEEKLY_USD = 50.00;
 
@@ -27,17 +28,20 @@ export const TIER_LABELS = Object.freeze({
 export const PLAN_TIER_ORDER = Object.freeze({
   free: 0,
   pro: 1,
+  trial_max: 2,
   max: 2,
 });
 
 export const PLAN_TIER_LABELS = Object.freeze({
   free: '免费版',
+  trial_max: 'Max 体验会员',
   pro: '标准月卡 Pro',
   max: '旗舰月卡 Max',
 });
 
 export const PLAN_TIER_SHORT = Object.freeze({
   free: '免费',
+  trial_max: 'Max体验',
   pro: 'Pro',
   max: 'Max',
 });
@@ -445,16 +449,20 @@ function parseUsdEnv(raw, fallback) {
 export function resolveQuotaPolicy(store = null, env = process.env) {
   const stored = store?.get?.('billing:quota-policy');
   const baseFree = parseUsdEnv(env.PLATFORM_FREE_DAILY_USD, DEFAULT_FREE_DAILY_USD);
+  const baseTrialMax = parseUsdEnv(env.PLATFORM_TRIAL_MAX_WEEKLY_USD, DEFAULT_TRIAL_MAX_WEEKLY_USD);
   const basePro = parseUsdEnv(env.PLATFORM_PRO_WEEKLY_USD, DEFAULT_PRO_WEEKLY_USD);
   const baseMax = parseUsdEnv(env.PLATFORM_MAX_WEEKLY_USD, DEFAULT_MAX_WEEKLY_USD);
   const freeDailyUsd = stored && typeof stored.freeDailyUsd === 'number' && stored.freeDailyUsd >= 0 ? stored.freeDailyUsd : baseFree;
+  const trialMaxWeeklyUsd = stored && typeof stored.trialMaxWeeklyUsd === 'number' && stored.trialMaxWeeklyUsd >= 0 ? stored.trialMaxWeeklyUsd : baseTrialMax;
   const proWeeklyUsd = stored && typeof stored.proWeeklyUsd === 'number' && stored.proWeeklyUsd >= 0 ? stored.proWeeklyUsd : basePro;
   const maxWeeklyUsd = stored && typeof stored.maxWeeklyUsd === 'number' && stored.maxWeeklyUsd >= 0 ? stored.maxWeeklyUsd : baseMax;
   return {
     freeDailyUsd,
+    trialMaxWeeklyUsd,
     proWeeklyUsd,
     maxWeeklyUsd,
     freeDailyMicroUsd: usdToMicro(freeDailyUsd),
+    trialMaxWeeklyMicroUsd: usdToMicro(trialMaxWeeklyUsd),
     proWeeklyMicroUsd: usdToMicro(proWeeklyUsd),
     maxWeeklyMicroUsd: usdToMicro(maxWeeklyUsd),
   };
@@ -574,21 +582,24 @@ export function buildQuotaSummary(user, {
   policy,
   windows,
 } = {}) {
-  const resolvedTier = ['free', 'pro', 'max'].includes(tier) ? tier : 'free';
+  const resolvedTier = ['free', 'trial_max', 'pro', 'max'].includes(tier) ? tier : 'free';
   const isMember = resolvedTier !== 'free';
+  const isTrial = resolvedTier === 'trial_max';
   const isExempt = Boolean(exempt || user?.role === 'admin');
   const pol = policy || resolveQuotaPolicy();
   const win = windows || resolveQuotaWindows();
   const b = win.boundaries;
 
   const period = isMember ? 'weekly' : 'daily';
-  const periodLabel = isMember ? '本周' : '今日';
+  const periodLabel = isTrial ? '体验期' : (isMember ? '本周' : '今日');
   const periodKey = isMember ? `week:${b.weekKey}` : `day:${b.todayKey}`;
   const limitMicroUsd = resolvedTier === 'max'
     ? pol.maxWeeklyMicroUsd
-    : resolvedTier === 'pro'
-      ? pol.proWeeklyMicroUsd
-      : pol.freeDailyMicroUsd;
+    : resolvedTier === 'trial_max'
+      ? pol.trialMaxWeeklyMicroUsd
+      : resolvedTier === 'pro'
+        ? pol.proWeeklyMicroUsd
+        : pol.freeDailyMicroUsd;
   const usedMicroUsd = isMember ? Math.max(0, Math.round(weeklyUsedMicroUsd)) : Math.max(0, Math.round(dailyUsedMicroUsd));
   const turns = isMember ? weeklyTurns : dailyTurns;
   const topup = Math.max(0, Math.round(Number(topupMicroUsd) || 0));
@@ -611,6 +622,7 @@ export function buildQuotaSummary(user, {
     tier: resolvedTier,
     tierLabel: PLAN_TIER_LABELS[resolvedTier],
     member: isMember,
+    isTrial,
     period,
     periodLabel,
     periodKey,
@@ -633,6 +645,7 @@ export function buildQuotaSummary(user, {
     resetLabel,
     // Policy summary for UI
     freeDailyUsd: pol.freeDailyUsd,
+    trialMaxWeeklyUsd: pol.trialMaxWeeklyUsd,
     proWeeklyUsd: pol.proWeeklyUsd,
     maxWeeklyUsd: pol.maxWeeklyUsd,
     // Backwards-compatible fields
@@ -708,7 +721,7 @@ export function summarizeUserQuota(db, user, {
   quotaSince,
 } = {}) {
   const windows = resolveQuotaWindows({ now, since, harness, quotaSince });
-  const isMember = tier === 'pro' || tier === 'max';
+  const isMember = tier === 'pro' || tier === 'max' || tier === 'trial_max';
   const floorStart = isMember ? windows.weeklyFloor : windows.dailyFloor;
   let usedMicroUsd = 0;
   let turns = 0;
@@ -997,7 +1010,11 @@ export function formatUsageCommandText(summary, { currentModel, isGuest = false,
     `当前模型：${currentModel || '默认'} [${curPricing.tierLabel} · ${curPricing.priceLabel}/1M]`,
   ];
   if (q?.enabled) {
-    const periodTitle = q.period === 'daily' ? '每日免费额度' : `${q.tierLabel}每周额度`;
+    const periodTitle = q.period === 'daily'
+      ? '每日免费额度'
+      : q.tier === 'trial_max'
+        ? 'Max 体验会员额度（仅限 wxbot 站内）'
+        : `${q.tierLabel}每周额度`;
     if (q.exempt) {
       lines.push(`${periodTitle}：${q.periodLabel}已用 ${formatUsd(q.usedUsd, { smallPrecision: true })}（管理员 / 白名单不限额）`);
     } else if (q.exceeded) {

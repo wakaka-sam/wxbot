@@ -435,7 +435,8 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     const applyReferral=registeredUser=>{
      if(!registeredUser?.id)return;
      if(inviteCode)try{engine.referrals.recordPendingReferral(registeredUser.id,inviteCode);}catch{}
-     try{engine.referrals.tryFulfillReferral(engine,registeredUser.id);}catch{}
+     try{engine.tryGrantWechatBindTrial(registeredUser.id);}catch{}
+     try{engine.referrals.tryFulfillActivation(engine,registeredUser.id);}catch{}
      if(engine.sub2api?.enabled&&registeredUser.role!=='guest'){
       try{engine.sub2api.ensureUserLinked(registeredUser,engine.payments.walletSummary(registeredUser.id));}catch{}
      }
@@ -528,7 +529,8 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
      store.audit(user.id,'email-bound',email);
      return u;
     });
-    try{engine.referrals.tryFulfillReferral(engine,user.id);}catch{}
+    try{engine.tryGrantWechatBindTrial(user.id);}catch{}
+    try{engine.referrals.tryFulfillActivation(engine,user.id);}catch{}
     if(engine.sub2api?.enabled){try{engine.sub2api.ensureUserLinked(updated,engine.payments.walletSummary(user.id));}catch{}}
     return send(200,{ok:true,user:updated});
    }
