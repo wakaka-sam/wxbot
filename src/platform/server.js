@@ -7,6 +7,7 @@ import { PlatformStore, AppError } from './store.js';
 import { Auth, normalizeEmail } from './auth.js';
 import { createHash, randomInt, timingSafeEqual } from 'node:crypto';
 import { Engine } from './engine.js';
+import { renderPersonalInvitePoster } from './invite-card.js';
 import { createMailer } from './mailer.js';
 import { RUNTIME_LIMITS } from './runtime-limits.js';
 import { listHarnessModels, switchAssistantModel, switchAssistantEffort, assistantModel, defaultModel, defaultReasoningEffort, harnessKindFor, canSwitchModel, setUserModelSwitchAccess, modelSwitchPolicy, resolveUserTierAccess } from './models.js';
@@ -551,6 +552,28 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
     const base=(publicUrl||`http://${req.headers.host}`).replace(/\/+$/,'');
     return send(200,engine.referrals.userSummary(user,base));
+   }
+   if(path==='/api/referrals/poster'){
+    if(req.method!=='GET')throw new AppError(405,'请求方法不支持');
+    if(user.role==='guest')throw new AppError(403,'请先绑定正式账号后再生成个人专属邀请海报','GUEST_BIND_REQUIRED');
+    const base=(publicUrl||`http://${req.headers.host}`).replace(/\/+$/,'');
+    const summary=engine.referrals.userSummary(user,base);
+    const png=await renderPersonalInvitePoster({
+     code:summary.code,
+     inviteUrl:summary.inviteUrl,
+     inviterName:user.username,
+     config:summary.config,
+    });
+    const download=url.searchParams.get('download')==='1';
+    res.writeHead(200,{
+     ...headers,
+     'Content-Type':'image/png',
+     'Content-Length':png.length,
+     'Cache-Control':'private, max-age=300',
+     ...(download?{'Content-Disposition':`attachment; filename="clawbot-invite-${summary.code}.png"`}:{}),
+    });
+    res.end(png);
+    return;
    }
    if(path==='/api/payments/summary'){
     if(req.method!=='GET')throw new AppError(405,'请求方法不支持');

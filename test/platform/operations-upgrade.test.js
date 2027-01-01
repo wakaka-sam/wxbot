@@ -328,6 +328,69 @@ test('两阶段老带新裂变 /invite：微信绑定3天→聊满3轮激活（�
   }
 });
 
+test('微信 /invite 与 wxbot-cmd invite poster 同步下发个人专属二维码海报，且 /api/referrals/poster 返回真实 PNG', async () => {
+  const f = await fixture({ publicUrl: 'https://wxbot.example.com' });
+  try {
+    const alice = await register(f, 'posteralice');
+    const aid = await create(alice, 'Poster助手');
+    const rt = f.app.engine.runtimes.get(aid);
+    // Equip mock channel with stageAttachment (mirrors real WechatChannel)
+    rt.channel.stageAttachment = async att => ({
+      id: randomUUID(),
+      name: att.name,
+      kind: att.kind || 'image',
+      mime: 'image/png',
+      size: Buffer.from(att.data, 'base64').length,
+    });
+    await rt.channel.pair({ id: 'bot-poster', userId: 'wx-poster-owner' });
+
+    // 1. /help invite shows updated two-stage rules (no legacy $3/3d Pro copy)
+    const helpCmd = await post(alice, aid, '/help invite');
+    assert.equal(helpCmd.status, 202);
+    assert.match(helpCmd.data.reply.text, /7 天 Max 体验/);
+    assert.match(helpCmd.data.reply.text, /\+\$8 \/ \+\$15 永久加油包/);
+    assert.doesNotMatch(helpCmd.data.reply.text, /3 天标准月卡 Pro/);
+
+    // 2. WeChat /invite sends BOTH text reply AND personal QR invite poster PNG attachment
+    const sentBefore = f.fake.sent.length;
+    rt.channel.input('/invite', 'wx-invite-cmd-1');
+    await until(() => f.fake.sent.slice(sentBefore).some(s => s.attachment?.kind === 'image' && /^clawbot-invite-INV-/.test(s.attachment.name)));
+    const newSends = f.fake.sent.slice(sentBefore);
+    assert.ok(newSends.some(s => s.text && s.text.includes('个人专属二维码邀请海报')));
+    const imgSend = newSends.find(s => s.attachment?.kind === 'image');
+    assert.ok(imgSend.attachment.size > 1000);
+
+    // 3. Natural-language tool call: wxbot-cmd invite --args "poster" sends poster directly & returns posterSent: true
+    const sentBeforeTool = f.fake.sent.length;
+    let toolRes = null;
+    rt.harness.run = async ({ onCommand, onEvent }) => {
+      toolRes = await onCommand({ command: 'invite', args: 'poster' });
+      onEvent({ type: 'message', itemId: 'ans-inv', text: '专属邀请海报和链接已经发给你啦！', phase: 'final_answer' });
+      return { text: '专属邀请海报和链接已经发给你啦！' };
+    };
+    rt.channel.input('我想邀请朋友用，发我专属邀请海报和链接', 'wx-nl-invite-1');
+    await until(() => toolRes && f.fake.sent.slice(sentBeforeTool).some(s => s.attachment?.kind === 'image'));
+    assert.equal(toolRes.ok, true);
+    assert.equal(toolRes.posterSent, true);
+    assert.match(toolRes.text, /INV-[2-9A-HJ-NP-Z]{6}/);
+
+    // 4. Web GET /api/referrals/poster returns real PNG for formal user & 403 for guest
+    const pngResp = await fetch(`${f.base}/api/referrals/poster?download=1`, { headers: { Cookie: alice.cookie } });
+    assert.equal(pngResp.status, 200);
+    assert.equal(pngResp.headers.get('content-type'), 'image/png');
+    assert.match(pngResp.headers.get('content-disposition') || '', /clawbot-invite-INV-/);
+    const pngBuf = Buffer.from(await pngResp.arrayBuffer());
+    assert.deepEqual(pngBuf.subarray(0, 4), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    const guest = f.client();
+    await guest.request('/api/guest', {});
+    const guestPoster = await fetch(`${f.base}/api/referrals/poster`, { headers: { Cookie: guest.cookie } });
+    assert.equal(guestPoster.status, 403);
+  } finally {
+    await f.close();
+  }
+});
+
 test('留存自动化邮件（到期提醒/周报/7天唤醒）与运营平台人群包+邮件双通道触达', async () => {
   const sentEmails = [];
   const f = await fixture({

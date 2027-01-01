@@ -13,6 +13,7 @@ import {Payments} from './payments.js';
 import {BotmuxBilling} from './botmux-billing.js';
 import {Sub2ApiBridge} from './sub2api-bridge.js';
 import {Referrals} from './referrals.js';
+import {renderPersonalInvitePoster} from './invite-card.js';
 import {RetentionMailer} from './retention-emails.js';
 import {notificationPreferences,isQuiet,notificationKind,buildDigests,tickWindowReminders,windowReminderInvalid} from './notification-preferences.js';
 import {Organizer} from './organizer.js';
@@ -922,6 +923,46 @@ export class Engine extends EventEmitter {
       }
       this.publish(a.id,'assistant',this.snapshot(a.id));
     }
+  }
+  async sendInvitePoster(id,{user=null,requestKey=null,baseUrl=null}={}){
+    const a=this.store.assistant(id);
+    if(!a||!a.active)return {sent:false,reason:'inactive'};
+    const owner=user||this.store.user(a.user_id);
+    if(!owner||owner.role==='guest')return {sent:false,reason:'guest'};
+    const r=this.runtimes.get(id);
+    if(!r?.channel||typeof r.channel.stageAttachment!=='function')return {sent:false,reason:'unsupported_channel'};
+    const binding=r.channel.snapshot()?.account||this.store.get(`assistant-binding:${id}`);
+    if(!binding?.id||!binding?.userId)return {sent:false,reason:'not_connected'};
+    const summary=this.referrals.userSummary(owner,baseUrl||this.publicUrl);
+    if(!summary.eligible)return {sent:false,reason:'ineligible'};
+    const sourceKey=requestKey?`invite-poster:${requestKey}`:null;
+    if(sourceKey){
+      const existing=this.store.db.prepare('SELECT id FROM messages WHERE assistant_id=? AND source_key=?').get(id,sourceKey);
+      if(existing)return {sent:true,duplicate:true,code:summary.code,inviteUrl:summary.inviteUrl,messageId:existing.id};
+    }
+    const pngBytes=await renderPersonalInvitePoster({
+      code:summary.code,
+      inviteUrl:summary.inviteUrl,
+      inviterName:owner.username,
+      config:summary.config,
+    });
+    const staged=await r.channel.stageAttachment({
+      name:`clawbot-invite-${summary.code}.png`,
+      kind:'image',
+      data:pngBytes.toString('base64'),
+    });
+    const deliveryId=sourceKey?uuidFor(`invite-poster:${id}:${sourceKey}`):randomUUID();
+    const payload={text:'',binding:{accountId:binding.id,userId:binding.userId},attachment:staged,notice:'direct'};
+    const message=this.store.tx(()=>{
+      const dup=sourceKey&&this.store.db.prepare('SELECT id FROM messages WHERE assistant_id=? AND source_key=?').get(id,sourceKey);
+      if(dup)return this.store.message(dup.id);
+      const m=this.store.addMessage(id,{id:deliveryId,role:'system',kind:'command',source:'command',sourceKey,text:'',attachments:[staged]});
+      this.store.queueDelivery(deliveryId,id,payload);
+      return m;
+    });
+    this.publish(id,'message',message);
+    this.deliver(id);
+    return {sent:true,code:summary.code,inviteUrl:summary.inviteUrl,messageId:message.id};
   }
   tryGrantWechatBindTrial(userId,{wechatUserId=null,assistantId=null,now=Date.now()}={}){
     if(!userId)return {granted:false,reason:'no_user'};

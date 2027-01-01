@@ -513,3 +513,9 @@ dialog{width:min(440px,calc(100vw - 32px));max-height:90dvh;overflow:auto;border
 .dash-inline-link{color:#176848;font-weight:550;text-decoration:none}
 .dash-inline-link:hover{text-decoration:underline}
 .dash-infra-meter-group{display:grid;gap:6px;padding:8px 10px;border-radius:10px;background:#faf9f5;border:1px solid #ece9e2}
+.auth-referral-banner{margin:0 0 12px;padding:10px 12px;border-radius:10px;background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;font-size:13px;line-height:1.5;font-weight:600}
+.invite-poster-wrap{display:flex;gap:14px;align-items:center;margin:12px 0;padding:12px;border-radius:12px;background:#f8faf9;border:1px solid #dce9e3}
+.invite-poster-img{width:118px;height:auto;border-radius:10px;border:1px solid #d1e3db;box-shadow:0 4px 12px rgba(15,23,42,.08);flex-shrink:0}
+.invite-poster-actions{display:flex;flex-direction:column;gap:8px;align-items:flex-start}
+.invite-poster-actions p{margin:0;font-size:13px;line-height:1.45}
+@media (max-width:520px){.invite-poster-wrap{flex-direction:column;align-items:stretch}.invite-poster-img{width:160px;align-self:center}}

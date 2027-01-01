@@ -35,7 +35,7 @@ const invalid=message=>{throw new AppError(400,message);};
 function help(name='',{canSwitchModel=false}={}){
  const available=visibleCommands({canSwitchModel});
  name=name.replace(/^\//,'').toLowerCase();name=COMMAND_ALIASES[name]||name;
- if(name){const all=visibleCommands({canSwitchModel,includeHidden:true});const c=all.find(c=>c.name===name);if(!c)invalid('没有这个命令。发送 /help 查看常用命令。');return `${c.summary}\n用法：${c.usage}\n示例：${c.example}`+(name==='task'?'\nID 支持至少 8 位的唯一前缀，先用 /tasks 查询。run 会真实执行并发送结果，不改变原计划；cancel 取消整个规则，pause 暂停后可恢复。history 返回最近 3 次执行，带游标可翻页。':name==='stop'?'\n保留会话和文件；周期规则仍启用，暂停周期请用 /task ID pause。已经产生的外部操作不会撤销。':name==='remind'?'\n默认北京时间。m=分钟，h=小时，d=天。workdays 仅周一至周五，不判断法定节假日。正文原样发送，不调用模型。':name==='settings'?(canSwitchModel?'\n参数只读，不能通过 /settings 修改；切换模型请用 /model 与 /modellist。':'\n参数只读，不能通过 /settings 修改。'):name==='model'?'\n支持输入模型 ID、显示名或 /modellist 中的编号；/model default 恢复默认模型。切换不打断当前回复，从下一轮对话生效并保留上下文。':name==='modellist'?'\n默认缓存 5 分钟；加 refresh（/modellist refresh）可立即重新拉取，并展示各模型 OpenRouter 美元单价与解锁档位。':name==='effort'?`\n可选 low（低）、medium（中）、high（高）、xhigh（极高）或 default（当前默认：${formatEffortLabel(defaultReasoningEffort())}）；别名 /think。切换不打断当前回复，从下一轮生效。`:name==='feedback'?'\n直接将建议、Bug 或体验问题提交给管理员；别名 /fb。':name==='invite'?'\n获取专属邀请链接与邀请码：好友注册并绑定微信后，好友获赠 3 天标准月卡 Pro 体验，你获赠 +$3.00 永久加油包（每月上限 10 次）。':name==='usage'?'\n查看免费每日额度（$1.00/天）、月卡每周额度（Pro $20/周 · Max $50/周）、永久加油包余额及各模型美元消耗明细。别名：/quota、/credits。':name==='pay'?'\n查看标准月卡（¥29）、旗舰月卡（¥60）、永久加油包（¥15=$15）与闲鱼购码入口。别名：/recharge、/billing、/topup。':name==='apikey'?'\n获取第三方工具（Codex CLI、Cursor、Cherry Studio、OpenAI SDK 等）直连所需的接口地址（Base URL）与 API Key，与当前账号共用同一份额度，无需访问其他网站。如 Key 泄露可发送 /apikey rotate（重置月卡 Key）或 /apikey rotate balance（重置加油包 Key）。别名：/key、/api。':name==='redeem'?'\n输入月卡或加油包兑换码秒到账（支持直接粘贴整段闲鱼发货消息自动识别）。别名：/code、/cdk。':'');}
+ if(name){const all=visibleCommands({canSwitchModel,includeHidden:true});const c=all.find(c=>c.name===name);if(!c)invalid('没有这个命令。发送 /help 查看常用命令。');return `${c.summary}\n用法：${c.usage}\n示例：${c.example}`+(name==='task'?'\nID 支持至少 8 位的唯一前缀，先用 /tasks 查询。run 会真实执行并发送结果，不改变原计划；cancel 取消整个规则，pause 暂停后可恢复。history 返回最近 3 次执行，带游标可翻页。':name==='stop'?'\n保留会话和文件；周期规则仍启用，暂停周期请用 /task ID pause。已经产生的外部操作不会撤销。':name==='remind'?'\n默认北京时间。m=分钟，h=小时，d=天。workdays 仅周一至周五，不判断法定节假日。正文原样发送，不调用模型。':name==='settings'?(canSwitchModel?'\n参数只读，不能通过 /settings 修改；切换模型请用 /model 与 /modellist。':'\n参数只读，不能通过 /settings 修改。'):name==='model'?'\n支持输入模型 ID、显示名或 /modellist 中的编号；/model default 恢复默认模型。切换不打断当前回复，从下一轮对话生效并保留上下文。':name==='modellist'?'\n默认缓存 5 分钟；加 refresh（/modellist refresh）可立即重新拉取，并展示各模型 OpenRouter 美元单价与解锁档位。':name==='effort'?`\n可选 low（低）、medium（中）、high（高）、xhigh（极高）或 default（当前默认：${formatEffortLabel(defaultReasoningEffort())}）；别名 /think。切换不打断当前回复，从下一轮生效。`:name==='feedback'?'\n直接将建议、Bug 或体验问题提交给管理员；别名 /fb。':name==='invite'?'\n获取专属邀请海报、邀请码与专属链接：\n· 阶段一（拉新激活）：好友通过你的专属海报/链接注册、绑定新微信并在微信聊满 3 轮，好友立享 7 天 Max 体验（自然 3 天 + 激活加赠 4 天，$20 站内封顶，不含外部 API Key），你得 +5 天会员时长（付费月卡直接顺延，免费用户送站内 Max 体验，月限 5 次）。\n· 阶段二（好友首充）：好友首次开通 Pro（¥29）或 Max（¥60）正式月卡，双方再各得 +$8 / +$15 永久加油包（永不过期，可用外部 API Key）。\n直接发 /invite 会同步发送你的专属二维码邀请海报（长按可转发好友或朋友圈）；发 /invite text 仅返回文字与战绩。别名：/ref、/yaoqing。':name==='usage'?'\n查看免费每日额度（$1.00/天）、月卡每周额度（Pro $20/周 · Max $50/周）、永久加油包余额及各模型美元消耗明细。别名：/quota、/credits。':name==='pay'?'\n查看标准月卡（¥29）、旗舰月卡（¥60）、永久加油包（¥15=$15）与闲鱼购码入口。别名：/recharge、/billing、/topup。':name==='apikey'?'\n获取第三方工具（Codex CLI、Cursor、Cherry Studio、OpenAI SDK 等）直连所需的接口地址（Base URL）与 API Key，与当前账号共用同一份额度，无需访问其他网站。如 Key 泄露可发送 /apikey rotate（重置月卡 Key）或 /apikey rotate balance（重置加油包 Key）。别名：/key、/api。':name==='redeem'?'\n输入月卡或加油包兑换码秒到账（支持直接粘贴整段闲鱼发货消息自动识别）。别名：/code、/cdk。':'');}
  return '常用快捷命令\n'+available.map(c=>`/${c.displayName||c.name} — ${c.summary}`).join('\n')+'\n\n/help 命令名 查看示例；例如 /help remind。\n命令请单独发送，不携带附件。查询不会打断当前回复。\n如需把 / 开头的内容当普通聊天，使用双斜杠，例如 //status。';
 }
 function resolveTask(engine,id,ref){
@@ -162,8 +162,12 @@ function perform(engine,id,command,requestId,now,source){
   const quotaLine=q?.enabled&&!q.exempt?`\n${q.tierLabel}每周额度：${formatUsd(q.limitUsd)}/周（首次使用起 7 天重置，发送 /quota 查看）`:'';
   return {text:`✅ 月卡兑换成功：${res.redeemed.planName}（+${res.redeemed.durationDays} 天）${conv}\n兑换码：${res.redeemed.codePreview}\n当前等级：${res.wallet.tierLabel} · 到期时间：${res.wallet.planExpiresLabel||'已生效'}（剩余 ${res.wallet.remainingDays} 天）${quotaLine}\n现在可以直接切换对应模型继续使用了。`};
  }
- if(['status','usage','pay','invite','settings','whoami','account','stop','new'].includes(name)&&args)invalid(help(name));
+ if(['status','usage','pay','settings','whoami','account','stop','new'].includes(name)&&args)invalid(help(name));
  if(name==='invite'){
+  const modeArg=(args||'').trim().toLowerCase();
+  const isPosterArg=['poster','qr','card','image','img','海报','二维码','图片'].includes(modeArg);
+  const isTextArg=['text','link','stats','status','文字','仅文字','战绩'].includes(modeArg);
+  if(modeArg&&!isPosterArg&&!isTextArg)invalid(help('invite'));
   const u=engine.store.user(a.user_id);
   const summary=engine.referrals.userSummary(u,engine.publicUrl);
   if(!summary.eligible){
@@ -172,7 +176,23 @@ function perform(engine,id,command,requestId,now,source){
   }
   const c=summary.config;
   const wxTip=summary.wechatBound?'':'\n⚠️ 请先完成微信绑定，好友达标后奖励才能正常发放。';
-  return {text:`🎁 邀请好友 · 两阶段阶梯奖励${wxTip}\n你的专属邀请码：${summary.code}\n专属邀请链接：\n${summary.inviteUrl}\n\n奖励规则：\n1️⃣ 阶段一（拉新激活）：好友通过链接注册（邮箱验证）+ 绑定新微信 + 在微信聊满 ${c.minWechatTurns} 轮有效对话\n   · 好友立享：${c.invitedTrialTotalDays} 天 Max 体验会员（自然绑定 ${c.naturalTrialDays} 天 + 激活加赠 ${c.inviteeBonusDays} 天，封顶 $${c.trialMaxCapUsd}，仅限 wxbot 站内）\n   · 你立得：+${c.inviterActivationDays} 天会员时长（付费 Pro/Max 直接顺延，免费用户送站内 Max 体验；本月已领 ${summary.monthRewardedCount}/${summary.monthlyCap} 次）\n2️⃣ 阶段二（好友首充）：好友首次付费开通 Pro（¥29）或 Max（¥60）月卡\n   · 双方各得：Pro +$${c.purchaseProUsd} / Max +$${c.purchaseMaxUsd} 永久加油包（永不过期，可用于 wxbot 与外部 API Key）\n\n我的战绩：已邀请 ${summary.totalInvited} 人 · 已激活 ${summary.rewardedCount} 人 · 已首充 ${summary.purchasedCount} 人 · 累计获赠 ${summary.totalRewardDays} 天 + ${formatUsd(summary.totalRewardUsd)} 加油包\n\n📋 可直接复制转发给微信好友：\n${summary.shareText}`};
+  const wantsPoster=isPosterArg||(source==='wechat'&&!isTextArg);
+  const canSendPoster=Boolean(wantsPoster&&typeof runtime?.channel?.stageAttachment==='function'&&(runtime?.channel?.snapshot?.()?.account||engine.store.get(`assistant-binding:${id}`)));
+  const posterTip=canSendPoster?'\n🖼️ 你的「个人专属二维码邀请海报」已同步发送，长按图片即可直接转发微信好友或朋友圈。':'';
+  const recentLines=(summary.recent||[]).slice(0,5).map(r=>{
+   if(r.purchaseStatus==='rewarded')return `  · ${r.username}：已首充 ${r.purchasePlanTier==='max'?'Max':'Pro'}（+${r.rewardDays}天 / +$${Number(r.rewardUsd||0).toFixed(2)}）`;
+   if(r.activationStatus==='rewarded')return `  · ${r.username}：已激活（+${r.rewardDays}天，待首充）`;
+   if(String(r.activationStatus||'').startsWith('rejected_'))return `  · ${r.username}：未通过防重校验`;
+   if(r.inviteeWechatBound)return `  · ${r.username}：已绑微信（微信对话 ${r.inviteeTurns||0}/${c.minWechatTurns} 轮）`;
+   return `  · ${r.username}：已注册（待绑定微信）`;
+  });
+  const recentBlock=recentLines.length?`\n\n最近邀请进度：\n${recentLines.join('\n')}`:'';
+  return {
+   text:`🎁 邀请好友 · 两阶段阶梯奖励${wxTip}${posterTip}\n你的专属邀请码：${summary.code}\n专属邀请链接：\n${summary.inviteUrl}\n\n奖励规则：\n1️⃣ 阶段一（拉新激活）：好友通过你的专属海报/链接注册（邮箱验证）+ 绑定新微信 + 在微信聊满 ${c.minWechatTurns} 轮有效对话\n   · 好友立享：${c.invitedTrialTotalDays} 天 Max 体验会员（自然绑定 ${c.naturalTrialDays} 天 + 激活加赠 ${c.inviteeBonusDays} 天，封顶 $${c.trialMaxCapUsd}，仅限 wxbot 站内）\n   · 你立得：+${c.inviterActivationDays} 天会员时长（付费 Pro/Max 直接顺延，免费用户送站内 Max 体验；本月已领 ${summary.monthRewardedCount}/${summary.monthlyCap} 次）\n2️⃣ 阶段二（好友首充）：好友首次付费开通 Pro（¥29）或 Max（¥60）月卡\n   · 双方各得：Pro +$${c.purchaseProUsd} / Max +$${c.purchaseMaxUsd} 永久加油包（永不过期，可用于 wxbot 与外部 API Key）\n\n我的战绩：已邀请 ${summary.totalInvited} 人 · 已激活 ${summary.rewardedCount} 人 · 已首充 ${summary.purchasedCount} 人 · 累计获赠 ${summary.totalRewardDays} 天 + ${formatUsd(summary.totalRewardUsd)} 加油包${recentBlock}\n\n📋 也可直接复制下方推荐文案发给好友：\n${summary.shareText}`,
+   sendInvitePoster:canSendPoster,
+   inviteUser:u,
+   afterCommit:canSendPoster&&source!=='tool'?()=>{void engine.sendInvitePoster(id,{user:u,requestKey:requestId}).catch(()=>{});}:undefined,
+  };
  }
  if(name==='pay'){
   const u=engine.store.user(a.user_id);
@@ -414,5 +434,12 @@ export async function executeCommandFromTool(engine,id,rawRequest,{scheduled=fal
  });
  outcome.afterCommit?.();
  if(mutating)engine.publish(id,'assistant',engine.snapshot(id));
- return {ok:true,command:name,text:outcome.text};
+ let posterSent=false;
+ if(outcome.sendInvitePoster){
+  try{
+   const p=await engine.sendInvitePoster(id,{user:outcome.inviteUser,requestKey:`tool:${requestId}`});
+   posterSent=Boolean(p?.sent);
+  }catch{}
+ }
+ return {ok:true,command:name,text:outcome.text,...(outcome.sendInvitePoster?{posterSent}:{})};
 }
