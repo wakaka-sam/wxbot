@@ -183,11 +183,11 @@ def render_card(payload):
     draw_rounded_rect(draw, (card_x0, cta_y0, card_x1, cta_y1), 22, fill=(10, 42, 31))
 
     draw.text((64, cta_y0 + 30), '微信长按识别 / 扫码注册', font=f_sec, fill=(255, 255, 255))
-    draw.text((64, cta_y0 + 66), '自动绑定好友邀请关系，无需手动复制链接', font=f_card_b, fill=(167, 243, 208))
+    draw.text((64, cta_y0 + 66), '扫码打开注册页，注册时填写下方推荐码即可', font=f_card_b, fill=(167, 243, 208))
 
     # Invite Code Box
     draw_rounded_rect(draw, (64, cta_y0 + 108, 434, cta_y0 + 190), 14, fill=(18, 68, 50), outline=(52, 211, 153), width=1)
-    draw.text((82, cta_y0 + 118), '我的专属邀请码（注册页也可手动填写）', font=f_small, fill=(167, 243, 208))
+    draw.text((82, cta_y0 + 118), '我的专属推荐码（注册页填写生效）', font=f_small, fill=(167, 243, 208))
     draw.text((82, cta_y0 + 142), code, font=f_code, fill=(253, 230, 138))
 
     draw.text((64, cta_y0 + 214), f'官网：{site_label}', font=f_card_b, fill=(209, 250, 229))
@@ -205,7 +205,7 @@ def render_card(payload):
         qr_x = qr_card[0] + (qr_card[2] - qr_card[0] - qr_size) // 2
         qr_y = qr_card[1] + 12
         img.paste(qr_img, (qr_x, qr_y))
-    cap = '微信扫一扫立即领'
+    cap = '微信扫一扫去注册'
     cw, _ = text_size(draw, cap, f_pill)
     cx = qr_card[0] + (qr_card[2] - qr_card[0] - cw) // 2
     draw.text((cx, qr_card[3] - 32), cap, font=f_pill, fill=(11, 43, 32))

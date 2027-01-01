@@ -219,9 +219,10 @@ test('两阶段老带新裂变 /invite：微信绑定3天→聊满3轮激活（�
     const invSummary = (await inviter.request('/api/referrals/summary')).data;
     assert.equal(invSummary.eligible, true);
     assert.equal(invSummary.wechatBound, true);
-    assert.match(invSummary.inviteUrl, /\/c\/[2-9a-hj-np-z]{6}$/);
+    assert.equal(invSummary.inviteUrl, 'https://wxbot.example.com/register');
     assert.ok(!invSummary.inviteUrl.includes('?ref='));
     assert.ok(invSummary.shareText.includes(invSummary.inviteUrl));
+    assert.ok(invSummary.shareText.includes(invSummary.code));
     const code = invSummary.code;
     const slug = code.replace(/^INV-/, '').toLowerCase();
 

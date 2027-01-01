@@ -528,9 +528,8 @@ export class Referrals {
   buildShareText(code, inviteUrl, cfg = this.config()) {
     return [
       `推荐我一直在用的微信 AI 助手，直接在微信里就能用旗舰大模型查资料、读文档、写代码、设定时提醒，不用折腾 API。`,
-      `点我专属链接注册并绑定微信，在微信里聊满 ${cfg.minWechatTurns} 轮立享 ${cfg.invitedTrialTotalDays} 天 Max 旗舰体验（$${cfg.trialMaxCapUsd} 站内额度），首充月卡双方最高再各得 $${cfg.purchaseMaxUsd} 永久加油包：`,
+      `打开注册页填写我的推荐码「${code}」注册并绑定微信，在微信里聊满 ${cfg.minWechatTurns} 轮立享 ${cfg.invitedTrialTotalDays} 天 Max 旗舰体验（$${cfg.trialMaxCapUsd} 站内额度），首充月卡双方最高再各得 $${cfg.purchaseMaxUsd} 永久加油包：`,
       inviteUrl,
-      `（也可在注册页填写邀请码：${code}）`,
     ].join('\n');
   }
 
@@ -540,9 +539,8 @@ export class Referrals {
       return { eligible: false, reason: '绑定正式账号后即可获取专属邀请链接', config: cfg };
     }
     const code = this.getOrCreateCode(user.id);
-    const slug = inviteCodeSlug(code);
     const base = String(publicUrl || '').replace(/\/+$/, '');
-    const inviteUrl = base ? `${base}/c/${encodeURIComponent(slug)}` : `/c/${encodeURIComponent(slug)}`;
+    const inviteUrl = base ? `${base}/register` : '/register';
     const wechatBound = Boolean(this.userWechatBinding(user.id));
     const { monthStart } = shanghaiBoundaries();
     const agg = this.db.prepare(`

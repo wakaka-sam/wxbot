@@ -732,12 +732,12 @@ function renderUsageCard(){
   if(!data.eligible){codeEl.textContent='请先绑定正式账号';return;}
   const c=data.config||{};
   if(descEl){
-   descEl.textContent='将下方专属链接或二维码卡片分享给朋友，完成注册并绑定微信后即可自动关联；完整说明可在微信对话中发送 /invite 查看。';
+   descEl.textContent='将注册页链接与你的推荐码（或二维码卡片）发给朋友，注册时填写推荐码即可自动关联；完整说明可在微信对话中发送 /invite 查看。';
   }
   codeEl.textContent=data.code;
   const wxTip=data.wechatBound?'':' · 建议先绑定微信';
   statsEl.textContent=`已关联 ${data.totalInvited} 人 · 已激活 ${data.rewardedCount} 人 · 已开通 ${data.purchasedCount||0} 人${wxTip}`;
-  urlEl.textContent=`专属链接：${data.inviteUrl}`;
+  urlEl.textContent=`注册页链接：${data.inviteUrl}`;
   if(posterWrap&&posterImg){
    posterImg.src=`/api/referrals/poster?code=${encodeURIComponent(data.code)}`;
    if(posterDl)posterDl.download=`clawbot-invite-${data.code}.png`;

@@ -29,10 +29,19 @@ function siteLabelFromUrl(url) {
   }
 }
 
+function registerUrlFrom(url) {
+  try {
+    const u = new URL(url);
+    return `${u.origin}/register`;
+  } catch {
+    return 'https://wxbot.wakaka007.cn/register';
+  }
+}
+
 export async function renderPersonalInvitePoster({ code, inviteUrl, inviterName = '', config = {} }) {
   const safeCode = String(code || '').trim();
-  const safeUrl = String(inviteUrl || '').trim();
-  if (!safeCode || !safeUrl) throw new Error('缺少邀请码或邀请链接');
+  const safeUrl = registerUrlFrom(String(inviteUrl || '').trim());
+  if (!safeCode || !safeUrl) throw new Error('缺少邀请码或注册页链接');
 
   const inviterLabel = maskInviterLabel(inviterName);
   const cacheKey = JSON.stringify([
