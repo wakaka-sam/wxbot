@@ -467,7 +467,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onOpenOps, on
       addKv(comKv, '已核销卡密 + 直连估算营收', `¥${Number(rev.totalEstimatedRevenueCny || 0).toFixed(0)}（卡密 ¥${Number(rev.redeemedRevenueCny || 0).toFixed(0)} · 直连 ¥${Number(rev.directPaidCny || 0).toFixed(0)}）`);
       addKv(comKv, '近 7 / 30 日 API 消耗（按拆包约折合成本）', `$${Number(rev.apiBurn7dUsd || 0).toFixed(2)}（≈¥${Number(rev.estUpstreamCost7dCny || 0).toFixed(0)}） / $${Number(rev.apiBurn30dUsd || 0).toFixed(2)}（≈¥${Number(rev.estUpstreamCost30dCny || 0).toFixed(0)}）`);
       addKv(comKv, '永久加油包持有人 / 未兑付负债', `${liab.topupHolders || 0} 人 · $${Number(liab.unspentTopupUsd || 0).toFixed(2)}（已消耗 $${Number(liab.totalTopupSpentUsd || 0).toFixed(2)}）`);
-      addKv(comKv, '老带新裂变（/invite）', `邀请 ${ref.totalInvited || 0} · 激活 ${ref.rewardedCount || 0} · 首充 ${ref.purchasedCount || 0} · 发放 ${ref.totalTrialDays || 0} 天 + $${Number(ref.totalRewardUsd || 0).toFixed(2)}（微信新人体验 ${ref.wechatTrialsGranted || 0} 人）`);
+      addKv(comKv, '推荐关联（/invite）', `关联 ${ref.totalInvited || 0} · 激活 ${ref.rewardedCount || 0} · 开通 ${ref.purchasedCount || 0} · 权益 ${ref.totalTrialDays || 0} 天 + $${Number(ref.totalRewardUsd || 0).toFixed(2)}（微信新人体验 ${ref.wechatTrialsGranted || 0} 人）`);
       addKv(comKv, 'Sub2API 额度互通', com.sub2api?.enabled ? `已启用 · 已打通 ${com.sub2api.linkedUsers || 0} 位用户` : '未启用');
       addKv(comKv, '留存邮件累计触达', `${rem.totalSent || 0} 封（到期 ${(rem.byKind?.expiry_3d?.count || 0) + (rem.byKind?.expiry_1d?.count || 0)} · 周报 ${rem.byKind?.weekly_digest?.count || 0} · 召回 ${rem.byKind?.inactive_7d?.count || 0}）`);
       comCard.append(comHead, comKv);
@@ -564,7 +564,7 @@ export function createAdminDashboard({ container, api, onOpenUser, onOpenOps, on
           count: coh.inactive7dCount || 0,
           tone: (coh.inactive7dCount || 0) > 0 ? 'green' : 'neutral',
           items: (coh.inactive7d || []).map(x => ({ id: x.id, label: x.username })),
-          ops: { segment: 'inactive_7d', sendEmail: true, templateKey: 'invite_campaign' },
+          ops: { segment: 'inactive_7d', sendEmail: true, templateKey: 'wakeup_7d' },
         },
       ];
       for (const spec of cohortSpecs) {

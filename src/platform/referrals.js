@@ -44,6 +44,12 @@ export function normalizeInviteCode(raw) {
   return null;
 }
 
+export function inviteCodeSlug(raw) {
+  const norm = normalizeInviteCode(raw);
+  if (!norm) return '';
+  return norm.replace(/^INV-/, '').toLowerCase();
+}
+
 function parseNonNegInt(raw, fallback) {
   if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
   const n = Math.floor(Number(raw));
@@ -534,8 +540,9 @@ export class Referrals {
       return { eligible: false, reason: '绑定正式账号后即可获取专属邀请链接', config: cfg };
     }
     const code = this.getOrCreateCode(user.id);
+    const slug = inviteCodeSlug(code);
     const base = String(publicUrl || '').replace(/\/+$/, '');
-    const inviteUrl = base ? `${base}/register?ref=${encodeURIComponent(code)}` : `/register?ref=${encodeURIComponent(code)}`;
+    const inviteUrl = base ? `${base}/c/${encodeURIComponent(slug)}` : `/c/${encodeURIComponent(slug)}`;
     const wechatBound = Boolean(this.userWechatBinding(user.id));
     const { monthStart } = shanghaiBoundaries();
     const agg = this.db.prepare(`

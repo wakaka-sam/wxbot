@@ -321,6 +321,32 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
     }
     return send(404,{error:'接口不存在'});
    }
+   // Clean path redirect for personal referral links (/c/<slug> -> HttpOnly cookie -> 302 /register)
+   const refJumpMatch=req.method==='GET'?url.pathname.match(/^\/c\/([A-Za-z0-9_-]{4,24})\/?$/):null;
+   if(refJumpMatch){
+    const ip=req.socket.remoteAddress||'unknown';
+    auth.rate(`ref-jump:${ip}`,120,60000);
+    const info=engine.referrals.inspectCode(refJumpMatch[1]);
+    const jumpHeaders={...headers,'Location':'/register','Cache-Control':'no-store'};
+    if(info)jumpHeaders['Set-Cookie']=`wxbot_ref=${info.code}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800${auth.secure?'; Secure':''}`;
+    res.writeHead(302,jumpHeaders);
+    res.end();
+    return;
+   }
+   // Strip legacy ?ref= query parameter via 302 redirect while silently preserving attribution in cookie
+   if(req.method==='GET'&&url.pathname==='/register'&&url.searchParams.has('ref')){
+    const ip=req.socket.remoteAddress||'unknown';
+    auth.rate(`ref-jump:${ip}`,120,60000);
+    const info=engine.referrals.inspectCode(url.searchParams.get('ref')||'');
+    const cleanSearch=new URLSearchParams(url.searchParams);
+    cleanSearch.delete('ref');
+    const qs=cleanSearch.toString();
+    const jumpHeaders={...headers,'Location':qs?`/register?${qs}`:'/register','Cache-Control':'no-store'};
+    if(info)jumpHeaders['Set-Cookie']=`wxbot_ref=${info.code}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800${auth.secure?'; Secure':''}`;
+    res.writeHead(302,jumpHeaders);
+    res.end();
+    return;
+   }
    // External links may load the public shell. Never exempt API requests or writes.
    const publicGet=req.method==='GET'&&(Object.hasOwn(publicFiles,url.pathname)||isAppRoute(url.pathname));
    if(!publicGet){
@@ -432,9 +458,16 @@ export async function createPlatform({dir=resolve(process.env.PLATFORM_DATA_DIR|
    }
    if(path==='/api/register'&&req.method==='POST'){
     const bindToken=typeof body.bindToken==='string'&&body.bindToken.trim()?body.bindToken.trim():null;
-    const inviteCode=typeof body.inviteCode==='string'&&body.inviteCode.trim()?body.inviteCode.trim():null;
+    const cookieRefMatch=(req.headers.cookie||'').match(/(?:^|;\s*)wxbot_ref=([A-Za-z0-9_-]{4,24})(?:;|$)/);
+    const rawCookieRef=cookieRefMatch?.[1]||null;
+    const inviteCode=(typeof body.inviteCode==='string'&&body.inviteCode.trim()?body.inviteCode.trim():null)||rawCookieRef;
     const applyReferral=registeredUser=>{
      if(!registeredUser?.id)return;
+     if(rawCookieRef){
+      const clearRef=`wxbot_ref=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${auth.secure?'; Secure':''}`;
+      const prev=res.getHeader('Set-Cookie');
+      res.setHeader('Set-Cookie',!prev?clearRef:(Array.isArray(prev)?[...prev,clearRef]:[prev,clearRef]));
+     }
      if(inviteCode)try{engine.referrals.recordPendingReferral(registeredUser.id,inviteCode);}catch{}
      try{engine.tryGrantWechatBindTrial(registeredUser.id);}catch{}
      try{engine.referrals.tryFulfillActivation(engine,registeredUser.id);}catch{}

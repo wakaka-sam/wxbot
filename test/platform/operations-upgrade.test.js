@@ -219,18 +219,47 @@ test('两阶段老带新裂变 /invite：微信绑定3天→聊满3轮激活（�
     const invSummary = (await inviter.request('/api/referrals/summary')).data;
     assert.equal(invSummary.eligible, true);
     assert.equal(invSummary.wechatBound, true);
+    assert.match(invSummary.inviteUrl, /\/c\/[2-9a-hj-np-z]{6}$/);
+    assert.ok(!invSummary.inviteUrl.includes('?ref='));
     assert.ok(invSummary.shareText.includes(invSummary.inviteUrl));
     const code = invSummary.code;
+    const slug = code.replace(/^INV-/, '').toLowerCase();
+
+    // Clean path jump /c/<slug> sets HttpOnly wxbot_ref cookie and 302-redirects to /register (no ?ref= query)
+    const jumpRes = await fetch(`${f.base}/c/${slug}`, { redirect: 'manual' });
+    assert.equal(jumpRes.status, 302);
+    assert.equal(jumpRes.headers.get('location'), '/register');
+    const jumpCookies = jumpRes.headers.getSetCookie ? jumpRes.headers.getSetCookie() : [jumpRes.headers.get('set-cookie') || ''];
+    const refCookieHeader = jumpCookies.find(c => c.startsWith(`wxbot_ref=${code};`));
+    assert.ok(refCookieHeader, 'expected HttpOnly wxbot_ref cookie from /c/<slug>');
+    assert.match(refCookieHeader, /HttpOnly/i);
+    assert.match(refCookieHeader, /SameSite=Lax/i);
+
+    // Legacy /register?ref=... also 302-redirects to clean /register and sets wxbot_ref cookie
+    const legacyJump = await fetch(`${f.base}/register?ref=${encodeURIComponent(code)}`, { redirect: 'manual' });
+    assert.equal(legacyJump.status, 302);
+    assert.equal(legacyJump.headers.get('location'), '/register');
+
+    // Public /register HTML contains zero WeChat Rule 2.1 referral/forwarding triggers
+    const regHtml = await (await fetch(`${f.base}/register`)).text();
+    for (const forbidden of ['两阶段阶梯奖励', '转发好友或朋友圈', '双方再各得', 'auth-referral-banner']) {
+      assert.ok(!regHtml.includes(forbidden), `register HTML should not include ${forbidden}`);
+    }
 
     // Public inspect works
     const inspect = await f.client().request(`/api/referrals/inspect?code=${encodeURIComponent(code)}`);
     assert.equal(inspect.data.valid, true);
     assert.equal(inspect.data.inviterUsername, 'inviter1');
 
-    // New user Bob registers with inviteCode -> before WeChat pairing, still Free
+    // New user Bob registers using ONLY the wxbot_ref cookie from /c/<slug> (no inviteCode in body!) -> before WeChat pairing, still Free
     const bob = f.client();
-    const regBob = await bob.request('/api/register', { username: 'inviteebob', password: 'Password-123456', inviteCode: code });
+    const regBob = await bob.request('/api/register', { username: 'inviteebob', password: 'Password-123456' }, { Cookie: `wxbot_ref=${code}` });
     assert.equal(regBob.status, 201);
+    const bobSetCookies = regBob.headers.getSetCookie ? regBob.headers.getSetCookie() : [regBob.headers.get('set-cookie') || ''];
+    assert.ok(bobSetCookies.some(c => c.startsWith('wxplatform=')), 'wxplatform session cookie must be preserved when clearing wxbot_ref');
+    assert.ok(bobSetCookies.some(c => /^wxbot_ref=;.*Max-Age=0/i.test(c)), 'wxbot_ref cookie should be cleared on register');
+    assert.ok(bob.cookie.includes('wxplatform='));
+    assert.ok(!bob.cookie.includes('wxbot_ref='));
     const bobAid = await create(bob, 'Bob助手');
     assert.equal((await bob.request('/api/payments/summary')).data.wallet.active, false);
 

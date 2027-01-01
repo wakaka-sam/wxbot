@@ -110,7 +110,7 @@ $('#notifications-open').onclick=()=>{setSidebar(false);void withGuestAction(()=
 $('#webhooks-open').onclick=()=>{setSidebar(false);void withGuestAction(()=>{if(selected&&!readOnly&&mode==='workspace')return navigate({view:'workspace',dialog:'webhooks'});});};
 $('#billing-open').onclick=()=>{setSidebar(false);if(!user){void navigate({view:'auth',tab:'login'});return;}void navigate({view:'workspace',dialog:'billing'});};
 $('#apikey-open').onclick=()=>{setSidebar(false);if(!user){void navigate({view:'auth',tab:'login'});return;}if(user.role==='guest'){toast('绑定正式账号后即可获取第三方工具直连 API Key');void navigate({view:'auth',tab:'register'});return;}void navigate({view:'workspace',dialog:'apikey'});};
-$('#invite-open').onclick=()=>{setSidebar(false);if(!user||user.role==='guest'){toast('绑定正式账号后即可获取专属邀请链接');void navigate({view:'auth',tab:'register'});return;}void openInviteDialog();};
+$('#invite-open').onclick=()=>{setSidebar(false);if(!user||user.role==='guest'){toast('绑定正式账号后即可获取专属推荐链接');void navigate({view:'auth',tab:'register'});return;}void openInviteDialog();};
 $('#billing-limit-topup').onclick=()=>{void navigate({view:'workspace',dialog:'billing'});};
 $('#quota-limit-view').onclick=()=>{void openUsageDialog();};
 for(const card of document.querySelectorAll('.starter-card')){
@@ -149,34 +149,26 @@ function renderRegEmailCooldown(){
 }
 let lastInspectedRef='';
 async function inspectRegisterInviteCode(rawCode,{quiet=false}={}){
- const banner=$('#auth-referral-banner'),status=$('#reg-invite-status');
+ const status=$('#reg-invite-status');
  const code=String(rawCode||'').trim().toUpperCase();
  if(!code){
   lastInspectedRef='';
-  if(banner){banner.hidden=true;banner.textContent='';}
   if(status){status.hidden=true;status.textContent='';}
   return;
  }
- if(code===lastInspectedRef&&!banner?.hidden)return;
+ if(code===lastInspectedRef&&!status?.hidden)return;
  try{
   const data=await api(`/referrals/inspect?code=${encodeURIComponent(code)}`);
   if(data?.valid){
    lastInspectedRef=data.code;
    if($('#reg-invite-code')&&$('#reg-invite-code').value.trim().toUpperCase()===code)$('#reg-invite-code').value=data.code;
-   const c=data.config||{};
-   const totalDays=c.invitedTrialTotalDays??7,minTurns=c.minWechatTurns??3,capUsd=c.trialMaxCapUsd??20,maxUsd=c.purchaseMaxUsd??15;
-   if(banner){
-    banner.hidden=false;
-    banner.textContent=`🎁 受好友「${data.inviterUsername}」邀请：注册并绑定新微信聊满 ${minTurns} 轮，立享 ${totalDays} 天 Max 旗舰体验（$${capUsd} 站内封顶），首充最高双方再各得 $${maxUsd} 永久加油包`;
-   }
-   if(status){status.hidden=false;status.textContent=`✓ 已识别好友「${data.inviterUsername}」的邀请码（${data.code}）`;}
+   if(status){status.hidden=false;status.textContent=`✓ 推荐码有效（${data.code}）`;}
   }else{
    lastInspectedRef='';
-   if(banner){banner.hidden=true;banner.textContent='';}
-   if(status&&!quiet){status.hidden=false;status.textContent='未识别到有效邀请码（不影响正常注册，可留空）';}
+   if(status&&!quiet){status.hidden=false;status.textContent='未识别到有效推荐码（不影响正常注册，可留空）';}
   }
  }catch{
-  if(banner){banner.hidden=true;banner.textContent='';}
+  if(status){status.hidden=true;status.textContent='';}
  }
 }
 function authTab(register){
@@ -196,7 +188,7 @@ function authTab(register){
   $('#username').placeholder='输入邮箱或用户名';
   $('#username').removeAttribute('pattern');
   $('#username').maxLength=120;
-  if($('#auth-referral-banner'))$('#auth-referral-banner').hidden=true;
+  if($('#reg-invite-status'))$('#reg-invite-status').hidden=true;
  }else if(!useEmailReg){
   $('#username-label').textContent='用户名';
   $('#username').placeholder='3–32 位字母、数字、点或下划线';
@@ -739,12 +731,12 @@ function renderUsageCard(){
   const data=await api('/referrals/summary');
   if(!data.eligible){codeEl.textContent='请先绑定正式账号';return;}
   const c=data.config||{};
-  if(descEl&&c.invitedTrialTotalDays){
-   descEl.innerHTML=`<strong>阶段一（拉新激活）</strong>：好友通过专属海报或链接注册、绑定新微信并在微信聊满 ${c.minWechatTurns??3} 轮，好友立享 <strong>${c.invitedTrialTotalDays} 天 Max 体验</strong>（$${c.trialMaxCapUsd??20} 站内封顶，不含 API Key），你得 <strong>+${c.inviterActivationDays??5} 天会员时长</strong>（本月限 ${c.monthlyCap??5} 次）。<br><strong>阶段二（好友首充）</strong>：好友首次开通 Pro / Max 月卡，双方再各得 <strong>$${c.purchaseProUsd??8} / $${c.purchaseMaxUsd??15} 永久加油包</strong>（永不过期，可用外部 API Key）。`;
+  if(descEl){
+   descEl.textContent='将下方专属链接或二维码卡片分享给朋友，完成注册并绑定微信后即可自动关联；完整说明可在微信对话中发送 /invite 查看。';
   }
   codeEl.textContent=data.code;
-  const wxTip=data.wechatBound?'':' · 请先绑定微信以领取奖励';
-  statsEl.textContent=`已邀请 ${data.totalInvited} 人 · 已激活 ${data.rewardedCount} 人 · 已首充 ${data.purchasedCount||0} 人 · 获赠 ${data.totalRewardDays||0} 天 + $${Number(data.totalRewardUsd||0).toFixed(2)}（本月激活 ${data.monthRewardedCount}/${data.monthlyCap}${wxTip}）`;
+  const wxTip=data.wechatBound?'':' · 建议先绑定微信';
+  statsEl.textContent=`已关联 ${data.totalInvited} 人 · 已激活 ${data.rewardedCount} 人 · 已开通 ${data.purchasedCount||0} 人${wxTip}`;
   urlEl.textContent=`专属链接：${data.inviteUrl}`;
   if(posterWrap&&posterImg){
    posterImg.src=`/api/referrals/poster?code=${encodeURIComponent(data.code)}`;
@@ -752,15 +744,15 @@ function renderUsageCard(){
    posterWrap.hidden=false;
   }
   copyBtn.onclick=async()=>{
-   if(await copyText(data.inviteUrl))toast('已复制专属邀请链接，快发给好友体验吧');
+   if(await copyText(data.inviteUrl))toast('已复制专属链接');
   };
   if(copyShareBtn){
    copyShareBtn.onclick=async()=>{
-    if(await copyText(data.shareText||data.inviteUrl))toast('已复制推荐文案与链接，直接粘贴发给微信好友即可');
+    if(await copyText(data.shareText||data.inviteUrl))toast('已复制介绍文案与链接');
    };
   }
   if(!data.recent?.length){
-   const empty=document.createElement('p');empty.className='muted';empty.textContent='还没有邀请记录，复制上方推荐文案发给微信好友吧。';recentEl.replaceChildren(empty);
+   const empty=document.createElement('p');empty.className='muted';empty.textContent='暂无关联记录。';recentEl.replaceChildren(empty);
   }else{
    const minTurns=c.minWechatTurns??3;
    recentEl.replaceChildren(...data.recent.map(r=>{

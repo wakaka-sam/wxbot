@@ -11,7 +11,7 @@ export const COMMANDS=[
  {name:'pay',summary:'查看月卡套餐、永久加油包与闲鱼购码',usage:'/pay',example:'/pay'},
  {name:'apikey',summary:'获取第三方工具直连 API Key 与接口地址',usage:'/apikey；/apikey rotate [sub|balance]',example:'/apikey'},
  {name:'redeem',summary:'输入月卡或加油包兑换码秒到账',usage:'/redeem <兑换码>',example:'/redeem WX-A3K9-M7Q2-8N4P'},
- {name:'invite',summary:'获取专属邀请海报、链接与两阶段奖励进度',usage:'/invite [poster|text]',example:'/invite'},
+ {name:'invite',summary:'获取专属推荐链接与二维码卡片',usage:'/invite [poster|text]',example:'/invite'},
  {name:'remind',summary:'创建定时提醒',usage:'/remind <30m|2h|1d> <内容>；或 /remind daily <HH:mm> <内容>',example:'/remind 30m 该喝水了'},
  {name:'tasks',summary:'查看我的定时任务',usage:'/tasks [页码]',example:'/tasks'},
  {name:'status',summary:'查看连接、运行与额度状态',usage:'/status',example:'/status'},
